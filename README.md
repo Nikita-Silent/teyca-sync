@@ -4,27 +4,24 @@ Webhook-to-Postgres sync service for Teyca CRM loyalty. Replaces n8n Current-Loy
 
 See [AGENTS.md](AGENTS.md), [docs/roadmap.md](docs/roadmap.md), and [docs/db-flow.md](docs/db-flow.md).
 
-## Run
+## Запуск
+
+Сервис — Go (`go/`). Python-код в корне остался для справки и в `compose.yaml` не запускается.
 
 ```bash
-make up
-# POST ${WEBHOOK:-/webhook} with Authorization header token and body {"type": "CREATE", "pass": {"user_id": 1}}
-# make up запускает:
-# - migrate (alembic upgrade head)
-# - app (FastAPI: принимает webhook, пишет в webhook_inbox)
-# - worker (все фоновые задачи в одном процессе, см. Process Flow)
+git pull
+cp .env.example .env   # первый раз; дальше сверять .env с .env.example
+docker compose up -d --build
+curl -s localhost:8000/health
 ```
 
-- Для безопасного локального smoke-run можно переопределить env-файл: `COMPOSE_ENV_FILE=.env.safe docker compose up -d --build`.
+- `migrate` (разовый) применяет миграции; на базе Python при первом запуске — takeover, разовый приём его фоновых задач. Затем `app`: `POST ${WEBHOOK:-/webhook}`, `/live`, `/ready`, `/health`, все фоновые задачи.
+- Первое переключение с Python — по `docs/specs/switch/README.md` (до `git pull` остановить Python worker, после запуска сменить `TEYCA_TOKEN`).
+- Логи — stdout контейнера: `docker compose logs app`.
+- Другой env-файл: `COMPOSE_ENV_FILE=.env.safe docker compose up -d --build`.
+- Подробности Go-версии — `go/README.md`.
 
-## Migrations
-
-```bash
-make migrate
-```
-
-- `make migrate` запускает `docker compose run --rm --build app alembic upgrade head`.
-- `--build` обязателен: Alembic работает внутри Docker-образа, и без пересборки контейнер может не увидеть свежие файлы в `migrations/versions`.
+Ниже — описание прежней Python-версии (справка).
 
 ## Test
 

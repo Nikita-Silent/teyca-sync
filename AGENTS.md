@@ -89,9 +89,9 @@ async def test_<сценарий>():
 **Роль:** Управляет инфраструктурой: Docker, Alembic-миграции, конфигурация, Makefile.
 
 **Зона ответственности:**
-- `compose.yaml` — 3 сервиса: `migrate` (одноразовый `alembic upgrade head`),
-  `app` (FastAPI), `worker` (все фоновые задачи одним процессом,
-  `app/workers/run_worker.py`)
+- `compose.yaml` — Go, 2 сервиса: `migrate` (одноразовый, миграции goose и разовый
+  takeover у Python) и `app` (HTTP и все фоновые задачи); Python-сервисов нет
+  (`docs/specs/switch/README.md`)
 - `Dockerfile`
 - `Makefile`
 - `migrations/` — Alembic env и версии

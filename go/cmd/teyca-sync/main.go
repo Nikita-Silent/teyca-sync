@@ -1,5 +1,5 @@
 // Command teyca-sync: migrate — миграции схемы; serve — HTTP и воркеры; replay-dead — вернуть dead-строки
-// webhook_inbox в очередь; takeover и rollback-export — переключение и откат (спека, раздел 5);
+// webhook_inbox в очередь; takeover — план разового приёма задач у Python (записывает migrate, спека, раздел 5);
 // healthcheck — проверка /live для Docker (в образе distroless нет curl).
 package main
 
@@ -43,11 +43,12 @@ func main() {
 }
 
 func run(args []string, addr string) error {
-	usage := diag.Safef("usage: teyca-sync migrate|serve|healthcheck|replay-dead|takeover|rollback-export [flags]")
+	usage := diag.Safef("usage: teyca-sync migrate|serve|healthcheck|replay-dead|takeover [flags]")
 	if len(args) == 0 {
 		return usage
 	}
 	var tool func(context.Context, *pgxpool.Pool) error // разовая команда над БД
+	var plan *takeoverArgs                              // план takeover: до migrate, пока Python работает
 	switch args[0] {
 	case "migrate", "serve":
 		if len(args) != 1 {
@@ -62,17 +63,10 @@ func run(args []string, addr string) error {
 		}
 		tool = r.run
 	case "takeover":
-		t, err := parseTakeover(args[1:])
-		if err != nil {
+		var err error
+		if plan, err = parseTakeover(args[1:]); err != nil {
 			return err
 		}
-		tool = t.run
-	case "rollback-export":
-		e, err := parseExport(args[1:])
-		if err != nil {
-			return err
-		}
-		tool = e.run
 	default:
 		return usage
 	}
@@ -99,6 +93,9 @@ func run(args []string, addr string) error {
 	defer func() { _ = conn.Close() }()
 	if args[0] == "migrate" {
 		return db.Migrate(ctx, conn)
+	}
+	if plan != nil {
+		return plan.run(ctx, conn)
 	}
 	if err := db.CheckSchema(ctx, conn); err != nil {
 		return err

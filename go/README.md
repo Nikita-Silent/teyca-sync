@@ -1,13 +1,12 @@
 # teyca-sync на Go
 
-Спека: `docs/specs/go-rewrite.md` (PR #28). Python-прод в корне репозитория не трогаем до переключения.
+Спека: `docs/specs/go-rewrite.md` (PR #28). Единственная версия: Python-код в корне — только для справки, отката на него нет. Запуск — `README.md` в корне.
 
 ```sh
-DATABASE_URL=postgres://... go run ./cmd/teyca-sync migrate  # миграции goose
+DATABASE_URL=postgres://... go run ./cmd/teyca-sync migrate  # миграции goose; 0002 — разовый takeover (TAKEOVER_NOT_SENT)
 DATABASE_URL=postgres://... go run ./cmd/teyca-sync serve    # :8000: POST $WEBHOOK, /live, /ready, /health; inbox-воркеры
 DATABASE_URL=postgres://... go run ./cmd/teyca-sync replay-dead [--since 2026-08-28T00:00:00] [--event-type CREATE] [--batch-size 200] [--apply]
-DATABASE_URL=postgres://... go run ./cmd/teyca-sync takeover [--not-sent consent:12,merge:15] [--import FILE] [--apply]  # этап 1 переключения
-DATABASE_URL=postgres://... go run ./cmd/teyca-sync rollback-export --out FILE  # откат: записи на разбор в файл
+DATABASE_URL=postgres://... go run ./cmd/teyca-sync takeover [--not-sent consent:12,merge:15]  # только план takeover, до migrate
 go run ./cmd/teyca-sync healthcheck  # GET :8000/live, для HEALTHCHECK в образе distroless
 TEST_DATABASE_URL=postgres://postgres:...@localhost:5432/postgres?sslmode=disable go test -race ./...
 ```
@@ -19,20 +18,21 @@ TEST_DATABASE_URL=postgres://postgres:...@localhost:5432/postgres?sslmode=disabl
 ## /health, watchdog
 
 - `/live` — процесс жив (для Docker healthcheck), `/ready` — БД доступна, `/health` — для Uptime Kuma. `/health` отдаёт 503, если есть записи журнала бонусов на разборе, новые `dead` в inbox или outbox за `HEALTH_DEAD_WINDOW_SECONDS` (по умолчанию сутки), самая старая задача в очереди стоит без движения дольше `OUTBOX_PENDING_MAX_AGE_SECONDS` / `INBOX_PENDING_MAX_AGE_SECONDS` (час / 15 минут) или молчит фоновый цикл. Счётчики в ответе отдаются и при 503. Возраст строки inbox считается от того, когда она стала доступна (`next_retry_at`), поэтому повтор на максимальной паузе не мигает. Задачи outbox, отложенные пустым бюджетом Teyca до конца окна, краснят `/health` через час — так и задумано (Н2): бюджет кончился, это надо видеть.
-- Циклы (inbox, outbox, consent-sync, reconcile) отмечаются перед каждым прогоном. Порог молчания — самый долгий прогон плюс пауза (inbox 2 мин, outbox 10 мин, consent-sync и reconcile — интервал + 30 мин). Если цикл молчит втрое дольше порога, watchdog останавливает сервис штатно (HTTP закрывается, outbox дорабатывает захваченную задачу, чтобы POST бонуса не ушёл на разбор) и завершает процесс с кодом 1; если остановка не уложилась в 3 минуты — жёсткий выход. Перезапускает Docker: `restart: unless-stopped` у сервиса `go-app` (`compose.yaml`, шаг переключения). Без этой политики watchdog останавливает Go насовсем.
+- Циклы (inbox, outbox, consent-sync, reconcile) отмечаются перед каждым прогоном. Порог молчания — самый долгий прогон плюс пауза (inbox 2 мин, outbox 10 мин, consent-sync и reconcile — интервал + 30 мин). Если цикл молчит втрое дольше порога, watchdog останавливает сервис штатно (HTTP закрывается, outbox дорабатывает захваченную задачу, чтобы POST бонуса не ушёл на разбор) и завершает процесс с кодом 1; если остановка не уложилась в 3 минуты — жёсткий выход. Перезапускает Docker: `restart: unless-stopped` у сервиса `app` (`compose.yaml`). Без этой политики watchdog останавливает Go насовсем.
 - `replay-dead` — как `service_workers/run_replay_dead_webhook_inbox.py`: без `--apply` только план, с ним dead-строки под фильтрами возвращаются в `pending` с нулевым счётчиком попыток. В лог идут id, тип, попытки и время, без payload и `last_error`. Отличие от Python: событие пользователя, по которому позже обработан DELETE, не переигрывается (иначе удалённый клиент вернулся бы в `users` и Listmonk без журнала бонусов) — оно идёт в лог `replay_dead_webhook_inbox_skipped_deleted_user` и остаётся `dead`. `--since` принимает те же форматы, что `datetime.fromisoformat`; без зоны — UTC.
 
-Разовый прогон перед переключением — `docs/specs/replay/README.md`. Переключение и откат — `docs/specs/switch/README.md`.
+Разовый прогон перед переключением — `docs/specs/replay/README.md`. Переключение (одностороннее) — `docs/specs/switch/README.md`.
 
 ## Образ
 
-`go/Dockerfile`: сборка на `golang:1.27.5-bookworm`, запуск на `gcr.io/distroless/static-debian12:nonroot` (Б4). В `compose.yaml` образ подключён как сервис `go-app` в профиле `go` (порт 8001): обычный `docker compose up` его не запускает.
+`go/Dockerfile`: сборка на `golang:1.27.5-bookworm`, запуск на `gcr.io/distroless/static-debian12:nonroot` (Б4). В `compose.yaml` — сервисы `migrate` (разовый, от root: читает пульс Python для takeover) и `app` (порт 8000).
 
 ## Схема
 
 - `migrate` и `serve` сначала проверяют Python-схему: если есть `public.alembic_version`, в ней ровно одна строка `c1a2f7e9b4d6` и есть `webhook_inbox`, `external_call_outbox`. Иначе — отказ без записей в БД.
 - `migrate` на пустой БД создаёт схему из `internal/db/schema.sql`; на БД прода таблицы прода не трогает, но создаёт служебную `goose_db_version` (журнал миграций goose) — нужно право `CREATE` в схеме `public`. Параллельные `migrate` сериализуются advisory-блокировкой goose.
 - `serve` только читает: при отсутствии `goose_db_version` или другой версии — отказ с подсказкой «run migrate».
+- Миграция 0002 — разовый takeover (`internal/handover`, `docs/specs/switch/README.md`): ждёт остановки Python worker по его пульсу (`HEARTBEAT_DIR`, по умолчанию `/var/run/teyca-sync`), под блокировкой отправляет незавершённые начисления Python на разбор, кроме `TAKEOVER_NOT_SENT`.
 - Снимок `schema.sql` — ревизия Alembic `c1a2f7e9b4d6`, Alembic заморожен. Пересборка (из корня репозитория, на одноразовом Postgres 18):
   ```sh
   docker run -d --rm --name schema-pg -e POSTGRES_PASSWORD=pg -p 55432:5432 postgres:18

@@ -9,12 +9,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/Nikita-Silent/teyca-sync/go/internal/handover"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/db"
 )
 
 // healthcheck: 200 на /live — успех, иначе и без ответа — ошибка (Docker перезапустит контейнер).
@@ -41,35 +42,27 @@ func TestHealthcheck(t *testing.T) {
 	}
 }
 
-// Флаги takeover и rollback-export проверяются до обращения к БД.
-func TestHandoverArgs(t *testing.T) {
-	dir := t.TempDir()
-	good := filepath.Join(dir, "export.jsonl")
-	if err := os.WriteFile(good, []byte(`{"format":"teyca-sync-rollback-export/2"}`+"\n"+
-		`{"key":"merge:2","reason":"merge_old_db","user_id":2,"state":"sending"}`+"\n"+`{"records":1}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ta, err := parseTakeover([]string{"--not-sent", "consent:1, merge:2", "--import", good, "--apply"})
-	if err != nil || !ta.apply || len(ta.notSent) != 2 || !ta.notSent["merge:2"] || len(ta.imported) != 1 {
+// Флаги takeover проверяются до обращения к БД.
+func TestTakeoverArgs(t *testing.T) {
+	ta, err := parseTakeover([]string{"--not-sent", "consent:1, merge:2"})
+	if err != nil || len(ta.notSent) != 2 || !ta.notSent["merge:2"] || !ta.notSent["consent:1"] {
 		t.Fatalf("takeover = %+v, %v", ta, err)
 	}
-	for _, bad := range [][]string{{"--bogus"}, {"extra"}, {"--import", filepath.Join(dir, "missing")}} {
+	for _, bad := range [][]string{{"--bogus"}, {"extra"}, {"--apply"}, {"--import", "x"}} {
 		if _, err := parseTakeover(bad); err == nil {
 			t.Fatalf("%v accepted", bad)
 		}
 	}
-	if _, err := parseExport(nil); err == nil {
-		t.Fatal("rollback-export without --out accepted")
-	}
-	// Существующая выгрузка не затирается.
-	if err := (&exportArgs{out: good}).run(t.Context(), nil); err == nil {
-		t.Fatal("existing export overwritten")
+	for _, gone := range []string{"rollback-export", "--help"} {
+		if err := run([]string{gone, "--out", "x"}, ""); err == nil || !strings.Contains(err.Error(), "usage") {
+			t.Fatalf("%s: %v", gone, err)
+		}
 	}
 }
 
-// rollback-export: файл появляется под итоговым именем только целиком, .partial не остаётся; повтор в тот
-// же файл отказывает; оставшийся от сбоя .partial не даёт писать молча.
-func TestRollbackExportAtomic(t *testing.T) {
+// План takeover работает до migrate (Python-схема без goose) и отказывает после: миграция 0002 уже приняла
+// задачи, и строки Go pending выглядели бы кандидатами.
+func TestTakeoverPlanBeforeMigrateOnly(t *testing.T) {
 	admin := os.Getenv("TEST_DATABASE_URL")
 	if admin == "" {
 		t.Skip("TEST_DATABASE_URL not set")
@@ -88,35 +81,39 @@ func TestRollbackExportAtomic(t *testing.T) {
 	u, _ := url.Parse(admin)
 	u.Path = "/" + name
 	t.Setenv("DATABASE_URL", u.String())
-	if err := run([]string{"migrate"}, ""); err != nil {
-		t.Fatal(err)
-	}
-	out := filepath.Join(t.TempDir(), "rollback.jsonl")
-	if err := run([]string{"rollback-export", "--out", out}, ""); err != nil {
-		t.Fatal(err)
-	}
-	f, err := os.Open(out)
+	t.Setenv("HEARTBEAT_DIR", filepath.Join(t.TempDir(), "none"))
+	p, err := pgxpool.New(ctx, u.String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = f.Close() }()
-	if _, err := handover.ReadExport(f); err != nil {
-		t.Fatalf("export unreadable: %v", err)
-	}
-	if _, err := os.Stat(out + ".partial"); !os.IsNotExist(err) {
-		t.Fatalf(".partial left: %v", err)
-	}
-	if err := run([]string{"rollback-export", "--out", out}, ""); err == nil {
-		t.Fatal("existing export overwritten")
-	}
-	other := filepath.Join(filepath.Dir(out), "other.jsonl")
-	if err := os.WriteFile(other+".partial", nil, 0o600); err != nil {
+	defer p.Close()
+	// Python-прод до переключения: схема на замороженной ревизии Alembic, без goose_db_version.
+	schema, err := os.ReadFile("../../internal/db/schema.sql")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := run([]string{"rollback-export", "--out", other}, ""); err == nil {
-		t.Fatal("stale .partial ignored")
+	if _, err := p.Exec(ctx, string(schema)+`;
+		CREATE TABLE alembic_version (version_num varchar(32) PRIMARY KEY);
+		INSERT INTO alembic_version VALUES ('`+db.AlembicHead+`');
+		INSERT INTO users (user_id, created_at, updated_at, version) VALUES (1, now(), now(), 1);
+		INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
+		VALUES (1, 'email_consent', 'email_consent:1', 'processing', '{"bonus_done": false}', now(), now())`); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(other); !os.IsNotExist(err) {
-		t.Fatalf("export published despite stale .partial: %v", err)
+	if err := run([]string{"takeover"}, ""); err != nil {
+		t.Fatalf("plan before migrate: %v", err)
+	}
+	var state *string
+	if err := p.QueryRow(ctx, `SELECT payload->>'state' FROM bonus_accrual_log`).Scan(&state); err != nil || state != nil {
+		t.Fatalf("plan wrote: %v, %v", state, err)
+	}
+	if err := run([]string{"migrate"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.QueryRow(ctx, `SELECT payload->>'state' FROM bonus_accrual_log`).Scan(&state); err != nil || state == nil || *state != "needs_review" {
+		t.Fatalf("migrate takeover: %v, %v", state, err)
+	}
+	if err := run([]string{"takeover"}, ""); err == nil || !strings.Contains(err.Error(), "already applied") {
+		t.Fatalf("plan after migrate: %v", err)
 	}
 }

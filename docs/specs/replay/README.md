@@ -23,8 +23,9 @@ psql "$PY_URL" -f prepare.sql
 psql "$GO_URL" -f prepare.sql
 # бинарники собираются заранее: модуль Go — в каталоге go/, а kill -9 в шаге 5 бьёт по PID самого процесса
 (cd go && go build -o ../teyca-sync ./cmd/teyca-sync && go build -o ../stub ../docs/specs/replay/stub.go)
-# Go: служебная таблица goose (схему прода не меняет)
-DATABASE_URL="$GO_URL" ./teyca-sync migrate
+# Go: служебная таблица goose и разовый takeover (миграция 0002), как при переключении. HEARTBEAT_DIR —
+# несуществующий каталог: Python на этой машине к копии отношения не имеет
+DATABASE_URL="$GO_URL" HEARTBEAT_DIR=/nonexistent ./teyca-sync migrate
 ```
 
 ## 2. Заглушки, по экземпляру на версию
@@ -93,18 +94,17 @@ curl -s localhost:18091/stub/cards > go.cards; curl -s localhost:18081/stub/card
 - `outbox.payload` у `merge_finalize`: у Go есть `old_sums`.
 - Устаревшие события (Н3): у Go статус `done` с отметкой `stale`, данные не перезаписаны.
 - Точки обрыва: у Python несколько POST, у Go один и запись в `== needs_review` (`sending` или `needs_review`).
+- Кандидаты takeover из бэкапа A (незавершённые начисления Python, `migrate` в шаге 1): у Go на разборе (`needs_review`, POST нет), у Python отправлены. Список — в логе `takeover_candidate` миграции.
 - Email-ремонт, где у проигравшего уже новый email: у Go нет `email:null`.
 - Сверка Listmonk по решениям владельца: уже связанный пользователь не перепривязывается; привязка blocklisted ставит `teyca_block_consent`.
 
 Всё остальное — расхождение, которое надо разобрать до переключения.
 
-## 5. Цикл переходов Go → Python → Go
+## 5. Обрыв Go посреди POST и перезапуск
 
-На копии Go после сравнения, по шагам `docs/specs/switch/README.md`, но бинарниками из шага 1 вместо compose (`kill -9` — по PID `pgrep -x teyca-sync`). Заглушка Go перезапускается с `-hang $HANG`: на этом `user_id` она примет POST бонуса и не ответит.
+Отката на Python нет, поэтому проверяется обрыв самого Go: на копии Go после сравнения, бинарниками из шага 1 (`kill -9` — по PID `pgrep -x teyca-sync`). Заглушка Go перезапускается с `-hang $HANG`: на этом `user_id` она примет POST бонуса и не ответит.
 
 1. В `webhook_inbox` копии добавить новый UPDATE (с бонусом для `$HANG`) и DELETE другого пользователя; запустить `serve`. Когда в журнале заглушки появится POST `$HANG` с `"hang":true`, выполнить `kill -9` процесса `serve`. Журнал Go остаётся в `sending`.
-2. Откат: `DATABASE_URL="$GO_URL" ./teyca-sync rollback-export --out rollback.jsonl`. Число строк должно совпасть с `count(*)` `sending` и `needs_review`.
-3. Python `worker` на копии Go (заглушка Python): он не должен отправить POST для `$HANG` и для записей из выгрузки — проверить по журналу заглушки.
-4. Остановить Python и вернуться на Go: `takeover --apply --import rollback.jsonl`, затем `serve`.
+2. Запустить `serve` снова (заглушка без `-hang`) и дождаться пустых очередей.
 
-Что проверяется: в журналах заглушек на каждый `(тип, user_id)` не больше одного POST за весь цикл, кроме точек обрыва Python; `$HANG` и записи из выгрузки после возврата снова в `needs_review`; DELETE-пользователь не получил ни одного запроса после удаления; PUT сумм на пользователя не больше одного, итоговые четыре поля карт (`/stub/cards`) — исходные плюс история один раз, в том числе после DELETE и принятого запроса с оборванным ответом.
+Что проверяется: в журналах заглушек на каждый `(тип, user_id)` не больше одного POST за весь цикл; `$HANG` после перезапуска в `needs_review`, второго POST нет; DELETE-пользователь не получил ни одного запроса после удаления; PUT сумм на пользователя не больше одного, итоговые четыре поля карт (`/stub/cards`) — исходные плюс история один раз, в том числе после DELETE и принятого запроса с оборванным ответом.

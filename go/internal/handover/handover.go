@@ -1,18 +1,18 @@
-// Package handover — передача фоновых задач между Python и Go (спека, раздел 5): этап 1 (takeover)
-// и выгрузка записей на разбор при откате (export).
+// Package handover — разовый приём фоновых задач у Python (спека, раздел 5, этап 1). Отката на Python нет:
+// takeover выполняется один раз, миграцией 0002 (Apply), перед первым запуском Go.
 package handover
 
 import (
-	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"io/fs"
+	"log/slog"
+	"os"
+	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 )
@@ -27,8 +27,8 @@ type Candidate struct {
 // ID — «kind:user_id», как в --not-sent.
 func (c Candidate) ID() string { return fmt.Sprintf("%s:%d", c.Kind, c.UserID) }
 
-// candidatesSQL — SELECT этапа 1 из спеки. consent в pending тоже кандидат: Go оставил её pending до отката,
-// а Python смотрит только на bonus_done и мог отправить POST, не успев записать флаг.
+// candidatesSQL — SELECT этапа 1 из спеки: незавершённые начисления, которые Python мог отправить, не успев
+// записать bonus_done. consent со state pending (из --not-sent прошлого плана или ручной правки) — тоже.
 const candidatesSQL = `SELECT 'consent' kind, user_id, NULL::numeric amount FROM bonus_accrual_log
 	WHERE idempotency_key LIKE 'email_consent:%' -- строки Go merge: и merge_sums: тоже бывают в pending
 	  AND coalesce((payload->>'bonus_done')::bool,false) = false AND coalesce(payload->>'state','pending') = 'pending'
@@ -38,65 +38,54 @@ const candidatesSQL = `SELECT 'consent' kind, user_id, NULL::numeric amount FROM
 	  AND coalesce((payload->>'bonus_done')::bool,false) = false
 	  AND coalesce((payload->>'old_bonus_value')::numeric,0) > 0`
 
-// Record — запись журнала на разборе или в sending: строка выгрузки отката.
-type Record struct {
-	Key       string          `json:"key"`
-	Reason    string          `json:"reason"`
-	UserID    int64           `json:"user_id"`
-	State     string          `json:"state"`
-	Amount    json.RawMessage `json:"amount,omitempty"`
-	UpdatedAt time.Time       `json:"updated_at"`
-}
-
 // Report — итог takeover.
 type Report struct {
 	Candidates  []Candidate
 	NeedsReview int // кандидатов на разбор
 	Pending     int // кандидатов с доказательством «запроса не было»
-	Reimported  int // записей из выгрузки отката снова на разборе
-	Restored    int // из них восстановлено из выгрузки: строку удалил DELETE Python
-	// Маркеры оплаченного (done) из выгрузки: строку удалил DELETE Python — восстановлена как done.
-	MarkersRestored int
-	// Оплачено Go до отката, а Python строку удалил, создал заново и снова начислил — на разбор.
-	PythonRepaid int
 }
 
-// Takeover — этап 1, шаги 2–5, одной транзакцией. Все кандидаты становятся needs_review, кроме
-// перечисленных в notSent («consent:12», «merge:15» — полное доказательство, что HTTP-запроса не было):
-// они становятся pending. Записи выгрузки отката без решения владельца (resolution) снова на разборе.
-// Без apply транзакция откатывается: Report — план.
-func Takeover(ctx context.Context, pool *pgxpool.Pool, notSent map[string]bool, imported []Record, apply bool) (Report, error) {
+// ParseNotSent — «consent:12, merge:15» (флаг --not-sent плана и TAKEOVER_NOT_SENT).
+func ParseNotSent(s string) map[string]bool {
+	m := map[string]bool{}
+	for _, id := range strings.Split(s, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			m[id] = true
+		}
+	}
+	return m
+}
+
+// Takeover — этап 1, шаги 2–4, в транзакции tx (фиксирует или откатывает вызывающий). Все кандидаты
+// становятся needs_review, кроме перечисленных в notSent («consent:12», «merge:15» — полное доказательство,
+// что HTTP-запроса не было): они становятся pending. Если у пользователя кандидаты обоих видов, «не ушло»
+// не принимается: Python мог отправить оба в одном POST, а по сумме их не различить — оба на разбор.
+func Takeover(ctx context.Context, tx *sql.Tx, notSent map[string]bool) (Report, error) {
 	var r Report
-	tx, err := pool.Begin(ctx)
+	rows, err := tx.QueryContext(ctx, candidatesSQL)
 	if err != nil {
 		return r, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	// Python worker остановлен, Go ещё не запущен; блокировка — на случай ошибки в порядке шагов.
-	// План только читает и блокировку не берёт: на этапе 0 Python ещё работает.
-	if apply {
-		if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
-			return r, err
-		}
-		if _, err := tx.Exec(ctx, `LOCK TABLE bonus_accrual_log, external_call_outbox IN SHARE ROW EXCLUSIVE MODE`); err != nil {
-			return r, err
-		}
-	}
-	rows, err := tx.Query(ctx, candidatesSQL)
-	if err != nil {
-		return r, err
-	}
-	r.Candidates, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (Candidate, error) {
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
 		var c Candidate
-		err := row.Scan(&c.Kind, &c.UserID, &c.Amount)
-		return c, err
-	})
-	if err != nil {
+		if err := rows.Scan(&c.Kind, &c.UserID, &c.Amount); err != nil {
+			return r, err
+		}
+		r.Candidates = append(r.Candidates, c)
+	}
+	if err := rows.Err(); err != nil {
 		return r, err
 	}
-	known := map[string]bool{}
+	known, users := map[string]bool{}, map[int64]int{}
 	for _, c := range r.Candidates {
 		known[c.ID()] = true
+		users[c.UserID]++
+	}
+	for _, c := range r.Candidates {
+		if notSent[c.ID()] && users[c.UserID] > 1 {
+			return r, diag.Safef("not-sent %s: user also has a candidate of the other kind (one POST may carry both)", c.ID())
+		}
 	}
 	for id := range notSent {
 		if !known[id] {
@@ -112,70 +101,132 @@ func Takeover(ctx context.Context, pool *pgxpool.Pool, notSent map[string]bool, 
 		switch {
 		case err != nil:
 			return r, err
-		case !changed: // строка уже done, на разборе или с решением владельца — план показывает правду
+		case !changed: // строка уже done, на разборе или с решением владельца — отчёт показывает правду
 		case state == "pending":
 			r.Pending++
 		default:
 			r.NeedsReview++
 		}
 	}
-	for _, rec := range imported {
-		if rec.State == "done" {
-			if err := restoreMarker(ctx, tx, rec, &r); err != nil {
-				return r, err
-			}
+	return r, nil
+}
+
+// Пульс Python worker: файлы задач в HEARTBEAT_DIR (volume heartbeat-data), которые Python переписывает
+// каждые несколько секунд. app.json — пульс Python app: он принимает webhook до замены на Go и фоновых задач
+// не ведёт. Каталог Python создаёт с правами 0700, поэтому migrate запускается от root. var — для теста.
+var (
+	pythonFresh = 90 * time.Second // пульс моложе — Python worker жив
+	pythonWait  = 3 * time.Minute  // сколько ждать его остановки
+	pythonPoll  = 5 * time.Second
+)
+
+// workerHeartbeatAge — возраст самого свежего файла задач Python worker; ok=false — файлов нет.
+func workerHeartbeatAge(dir string) (time.Duration, bool, error) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, diag.Stage("takeover: read heartbeat dir", err)
+	}
+	var newest time.Time
+	for _, e := range entries {
+		if strings.Contains(e.Name(), "app.json") {
 			continue
 		}
-		// Python не знает state: строку мог переписать, а его DELETE — удалить (Go строки журнала хранит).
-		// Удалённая строка восстанавливается из выгрузки. Решение владельца (resolution) не трогаем.
-		var amount any
-		if len(rec.Amount) > 0 && string(rec.Amount) != "null" {
-			amount = string(rec.Amount)
-		}
-		var restored bool
-		err := tx.QueryRow(ctx, `INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, error_text,
-				created_at, updated_at)
-			VALUES ($2, $3, $1, 'needs_review', jsonb_strip_nulls(jsonb_build_object('state', 'needs_review', 'bonus_done', true,
-				'amount', $4::jsonb)), 'rollback export: unresolved', now(), now())
-			ON CONFLICT ON CONSTRAINT uq_bonus_accrual_idempotency_key DO UPDATE SET status = 'needs_review', updated_at = now(),
-				error_text = EXCLUDED.error_text,
-				payload = coalesce(bonus_accrual_log.payload, '{}') || '{"state":"needs_review","bonus_done":true}'
-			WHERE bonus_accrual_log.payload->>'resolution' IS NULL
-			RETURNING xmax = 0`, rec.Key, rec.UserID, rec.Reason, amount).Scan(&restored)
-		if errors.Is(err, pgx.ErrNoRows) {
-			continue // решение владельца
+		info, err := e.Info()
+		if errors.Is(err, fs.ErrNotExist) { // временный файл уже переименован
+			continue
 		}
 		if err != nil {
-			return r, err
+			return 0, false, diag.Stage("takeover: stat heartbeat", err)
 		}
-		if restored {
-			r.Restored++
+		if info.ModTime().After(newest) {
+			newest = info.ModTime()
 		}
-		// Флаг задачи merge здесь не нужен: открытая задача с bonus_done=false — уже кандидат выше.
-		r.Reimported++
 	}
-	if !apply {
-		return r, nil
+	if newest.IsZero() {
+		return 0, false, nil
 	}
-	return r, tx.Commit(ctx)
+	return time.Since(newest), true, nil
+}
+
+// waitPythonStopped ждёт, пока пульс Python worker не устареет. Нет каталога или файлов задач — Python здесь
+// не работал.
+func waitPythonStopped(ctx context.Context, dir string) error {
+	deadline := time.Now().Add(pythonWait)
+	for {
+		age, found, err := workerHeartbeatAge(dir)
+		if err != nil || !found || age >= pythonFresh {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return diag.Safef("takeover: python worker is still running (heartbeat %ds old): stop it — docker compose up -d --remove-orphans", int(age.Seconds()))
+		}
+		slog.Warn("takeover_waiting_python_stop", "heartbeat_age_seconds", int(age.Seconds()))
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pythonPoll):
+		}
+	}
+}
+
+// Apply — миграция 0002: takeover один раз и под блокировкой. Python worker к этому моменту должен быть
+// остановлен (ждём устаревания пульса), а Go ещё не запущен: serve требует применённой 0002. Блокировка
+// журнала и outbox ждёт открытых транзакций не дольше 5 с (55P03 — кто-то ещё пишет). Список «не ушло» —
+// TAKEOVER_NOT_SENT; ошибка в нём (не кандидат) откатывает миграцию целиком.
+func Apply(ctx context.Context, tx *sql.Tx) error {
+	dir := os.Getenv("HEARTBEAT_DIR")
+	if dir == "" {
+		dir = "/var/run/teyca-sync"
+	}
+	if err := waitPythonStopped(ctx, dir); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE bonus_accrual_log, external_call_outbox IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return err
+	}
+	notSent := ParseNotSent(os.Getenv("TAKEOVER_NOT_SENT"))
+	r, err := Takeover(ctx, tx, notSent)
+	if err != nil {
+		return err
+	}
+	Log(r, notSent, true)
+	return nil
+}
+
+// Log пишет кандидатов и итог: план (apply=false) и миграцию — одинаково.
+func Log(r Report, notSent map[string]bool, apply bool) {
+	for _, c := range r.Candidates {
+		amount := ""
+		if c.Amount != nil {
+			amount = *c.Amount
+		}
+		slog.Info("takeover_candidate", "kind", c.Kind, "user_id", c.UserID, "amount", amount, "not_sent", notSent[c.ID()])
+	}
+	slog.Info("takeover_plan", "apply", apply, "candidates", len(r.Candidates), "needs_review", r.NeedsReview, "pending", r.Pending)
 }
 
 // mark — этап 1, шаг 4. consent: state в строке журнала (needs_review — и bonus_done=true).
 // merge: строка merge:{user_id} с тем же состоянием (needs_review — и bonus_done=true в задаче).
 // changed — строка журнала записана.
-func mark(ctx context.Context, tx pgx.Tx, c Candidate, state string) (bool, error) {
+func mark(ctx context.Context, tx *sql.Tx, c Candidate, state string) (bool, error) {
 	done := state == "needs_review"
 	if c.Kind == "consent" {
-		tag, err := tx.Exec(ctx, `UPDATE bonus_accrual_log SET status = $2::text, updated_at = now(),
+		res, err := tx.ExecContext(ctx, `UPDATE bonus_accrual_log SET status = $2::text, updated_at = now(),
 			error_text = CASE WHEN $3 THEN 'takeover: python may have sent' END,
 			payload = coalesce(payload, '{}') || jsonb_build_object('state', $2::text, 'bonus_done', $3::bool)
 			WHERE user_id = $1 AND idempotency_key LIKE 'email_consent:%' AND coalesce(payload->>'state', 'pending') = 'pending'
 				AND coalesce((payload->>'bonus_done')::bool, false) = false`,
 			c.UserID, state, done)
-		return tag.RowsAffected() > 0, err
+		return changed(res, err)
 	}
-	// Строка merge:{user_id} могла остаться от прошлого периода Go (pending): Python после неё мог
-	// отправить POST, поэтому она переписывается. done и решение владельца не трогаются.
+	// Строка merge:{user_id} уже есть (ручная правка до переключения): pending переписывается — Python мог
+	// отправить POST; done, sending, needs_review и решение владельца не трогаются.
 	payload := map[string]any{"state": state, "bonus_done": done, "key1_done": false}
 	if c.Amount != nil {
 		payload["amount"] = json.Number(*c.Amount)
@@ -184,7 +235,7 @@ func mark(ctx context.Context, tx pgx.Tx, c Candidate, state string) (bool, erro
 	if err != nil {
 		return false, diag.Safef("takeover payload encode failed")
 	}
-	tag, err := tx.Exec(ctx, `INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, error_text,
+	res, err := tx.ExecContext(ctx, `INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, error_text,
 			created_at, updated_at)
 		VALUES ($1, 'merge_old_db', 'merge:' || $1::bigint, $2, $3, CASE WHEN $4 THEN 'takeover: python may have sent' END, now(), now())
 		ON CONFLICT ON CONSTRAINT uq_bonus_accrual_idempotency_key DO UPDATE
@@ -196,122 +247,20 @@ func mark(ctx context.Context, tx pgx.Tx, c Candidate, state string) (bool, erro
 				AND NOT (EXCLUDED.payload->>'state' = 'pending'
 					AND bonus_accrual_log.payload->>'state' IN ('sending', 'needs_review'))`, c.UserID, state, string(b), done)
 	if err != nil || !done {
-		return tag.RowsAffected() > 0, err
+		return changed(res, err)
 	}
-	_, err = tx.Exec(ctx, `UPDATE external_call_outbox SET payload = payload || '{"bonus_done":true}', updated_at = now()
+	_, err = tx.ExecContext(ctx, `UPDATE external_call_outbox SET payload = payload || '{"bonus_done":true}', updated_at = now()
 		WHERE operation = 'merge_finalize' AND status <> 'done' AND user_id = $1`, c.UserID)
-	return tag.RowsAffected() > 0, err
-}
-
-// restoreMarker — денежный маркер done из выгрузки (Н1: «операция + user_id» оплачена). Нет строки (DELETE
-// Python) — восстанавливается done. Строка pending (Python создал заново, флаг не ставил; или --not-sent) —
-// done: Go уже начислил. Строка Python без state с bonus_done=true — Python начислил второй раз: на разбор.
-// sending, needs_review, done Go и решение владельца не трогаются.
-func restoreMarker(ctx context.Context, tx pgx.Tx, rec Record, r *Report) error {
-	var amount any
-	if len(rec.Amount) > 0 && string(rec.Amount) != "null" {
-		amount = string(rec.Amount)
-	}
-	var inserted bool
-	var state string
-	err := tx.QueryRow(ctx, `INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, error_text,
-			processed_at, created_at, updated_at)
-		VALUES ($2, $3, $1, 'done', jsonb_strip_nulls(jsonb_build_object('state', 'done', 'bonus_done', true, 'amount', $4::jsonb)),
-			'rollback export: paid marker restored', now(), now(), now())
-		ON CONFLICT ON CONSTRAINT uq_bonus_accrual_idempotency_key DO UPDATE SET updated_at = now(),
-			status = CASE WHEN bonus_accrual_log.payload->>'state' IS NULL THEN 'needs_review' ELSE 'done' END,
-			error_text = CASE WHEN bonus_accrual_log.payload->>'state' IS NULL
-				THEN 'rollback export: paid by go, recreated and paid again by python' ELSE 'rollback export: paid by go' END,
-			payload = coalesce(bonus_accrual_log.payload, '{}') || jsonb_build_object('bonus_done', true,
-				'state', CASE WHEN bonus_accrual_log.payload->>'state' IS NULL THEN 'needs_review' ELSE 'done' END)
-		WHERE bonus_accrual_log.payload->>'resolution' IS NULL AND (bonus_accrual_log.payload->>'state' = 'pending'
-			OR bonus_accrual_log.payload->>'state' IS NULL AND coalesce((bonus_accrual_log.payload->>'bonus_done')::bool, false))
-		RETURNING xmax = 0, payload->>'state'`, rec.Key, rec.UserID, rec.Reason, amount).Scan(&inserted, &state)
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		return nil
-	case err != nil:
-		return err
-	case inserted:
-		r.MarkersRestored++
-	case state == "needs_review":
-		r.PythonRepaid++
-	}
-	return nil
-}
-
-// exportFormat — первая строка выгрузки; последняя — {"records": N}. Без них файл неполный.
-const exportFormat = "teyca-sync-rollback-export/2"
-
-type exportHeader struct {
-	Format string `json:"format"`
-}
-
-type exportFooter struct {
-	Records *int `json:"records"`
-}
-
-// Export — откат, шаг 2: записи sending и needs_review и денежные маркеры done (оплаченное Go или Python —
-// Python DELETE их удалит, а вернуть их нужно при возврате) строками JSON в w, с заголовком формата и
-// итоговой строкой. Возвращает число записей на разборе (sending, needs_review) — сверить с SELECT count(*).
-func Export(ctx context.Context, pool *pgxpool.Pool, w io.Writer) (int, error) {
-	rows, err := pool.Query(ctx, `SELECT idempotency_key, reason, user_id, coalesce(payload->>'state', 'done'),
-			payload->'amount', updated_at
-		FROM bonus_accrual_log WHERE payload->>'state' IN ('sending', 'needs_review', 'done')
-			OR payload->>'state' IS NULL AND coalesce((payload->>'bonus_done')::bool, false) ORDER BY id`)
 	if err != nil {
-		return 0, err
+		return false, err
 	}
-	enc := json.NewEncoder(w)
-	if err := enc.Encode(exportHeader{exportFormat}); err != nil {
-		rows.Close()
-		return 0, err
-	}
-	n, review := 0, 0
-	var rec Record
-	var amount []byte
-	_, err = pgx.ForEachRow(rows, []any{&rec.Key, &rec.Reason, &rec.UserID, &rec.State, &amount, &rec.UpdatedAt}, func() error {
-		rec.Amount = amount
-		n++
-		if rec.State != "done" {
-			review++
-		}
-		return enc.Encode(rec)
-	})
-	if err != nil {
-		return 0, err
-	}
-	return review, enc.Encode(exportFooter{&n})
+	return changed(res, nil)
 }
 
-// ReadExport читает выгрузку Export: заголовок формата, записи, итоговая строка с их числом.
-func ReadExport(r io.Reader) ([]Record, error) {
-	var lines [][]byte
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	for sc.Scan() {
-		if len(sc.Bytes()) > 0 {
-			lines = append(lines, append([]byte(nil), sc.Bytes()...))
-		}
+func changed(res sql.Result, err error) (bool, error) {
+	if err != nil {
+		return false, err
 	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	var h exportHeader
-	if len(lines) < 2 || json.Unmarshal(lines[0], &h) != nil || h.Format != exportFormat {
-		return nil, diag.Safef("export: unknown format or empty file (want %s)", exportFormat)
-	}
-	var f exportFooter
-	if json.Unmarshal(lines[len(lines)-1], &f) != nil || f.Records == nil || *f.Records != len(lines)-2 {
-		return nil, diag.Safef("export: incomplete file (no final line or wrong record count)")
-	}
-	out := make([]Record, 0, len(lines)-2)
-	for i, l := range lines[1 : len(lines)-1] {
-		var rec Record
-		if err := json.Unmarshal(l, &rec); err != nil || rec.Key == "" {
-			return nil, diag.Safef("export line %d: not a record", i+2)
-		}
-		out = append(out, rec)
-	}
-	return out, nil
+	n, err := res.RowsAffected()
+	return n > 0, err
 }

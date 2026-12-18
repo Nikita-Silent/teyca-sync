@@ -11,6 +11,7 @@ import (
 	"github.com/pressly/goose/v3/lock"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/handover"
 )
 
 // AlembicHead — ревизия Alembic, снимок которой лежит в schema.sql (Alembic заморожен).
@@ -21,6 +22,8 @@ var schemaSQL string
 
 var migrations = []*goose.Migration{
 	goose.NewGoMigration(1, &goose.GoFunc{RunTx: upInitial}, nil),
+	// Разовый приём фоновых задач у Python (спека, раздел 5): goose гарантирует ровно один раз.
+	goose.NewGoMigration(2, &goose.GoFunc{RunTx: handover.Apply}, nil),
 }
 
 type querier interface {
