@@ -180,11 +180,12 @@ func (h *Handler) handleDelete(ctx context.Context, tx pgx.Tx, ev event) (*int64
 			return nil, err
 		}
 	}
-	// Журнал бонусов в sending/needs_review не удаляется: он нужен для ручного разбора (Н1, Н2).
+	// Журнал бонусов не удаляется (в отличие от Python, delete_user.py:61-64): его строка — денежный маркер
+	// «вид операции + user_id». Профиль может вернуться (запоздалый UPDATE, повторный CREATE), право на
+	// бонус и перенос сумм — нет (Н1).
 	for _, q := range []string{
 		`DELETE FROM listmonk_users WHERE user_id = $1`,
 		`DELETE FROM merge_log WHERE user_id = $1`,
-		`DELETE FROM bonus_accrual_log WHERE user_id = $1 AND coalesce(payload->>'state', '') NOT IN ('sending', 'needs_review')`,
 		`DELETE FROM users WHERE user_id = $1`,
 	} {
 		if _, err := tx.Exec(ctx, q, ev.userID); err != nil {
