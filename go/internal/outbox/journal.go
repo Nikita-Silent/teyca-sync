@@ -22,6 +22,9 @@ const (
 	stateNeedsReview = "needs_review"
 )
 
+// errNotSent — денежный запрос не отправлен: перед HTTP захват или попытка оказались не нашими.
+var errNotSent = errors.New("money request skipped: claim or attempt changed")
+
 // errJournalMoved — CAS pending→sending не прошёл при сохранённом захвате: журнал сменили.
 var errJournalMoved = errors.New("journal state changed")
 
@@ -101,12 +104,25 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 		c.Payload["bonus_done"] = true
 	}
 
-	sendErr := s.send(ctx, amount)
+	// Перед HTTP — ещё раз захват и своя попытка (Н1): после коммита CAS их могли сменить.
+	// Сменили — запрос не отправляется и дальше идёт как «не ушёл».
+	var live bool
+	sendErr := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM external_call_outbox WHERE id = $1 AND status = 'processing'
+		AND locked_by = $2) AND EXISTS(SELECT 1 FROM bonus_accrual_log WHERE idempotency_key = $3
+		AND payload->>'state' = 'sending' AND payload->>'attempt_id' = $4)`, c.ID, c.Token, s.key, attempt).Scan(&live)
+	switch {
+	case sendErr != nil: // проверка не удалась — запрос не отправлялся
+		sendErr = errors.Join(errNotSent, sendErr)
+	case !live:
+		sendErr = errNotSent
+	default:
+		sendErr = s.send(ctx, amount)
+	}
 	var te *teyca.Error
 	switch {
 	case sendErr == nil:
 		return d.finishAttempt(ctx, s.key, attempt, stateDone, "")
-	case errors.As(sendErr, &te) && te.NotSent:
+	case errors.Is(sendErr, errNotSent), errors.As(sendErr, &te) && te.NotSent:
 		// Доказано, что запрос не ушёл: pending и bonus_done=false в обеих записях одной транзакцией.
 		// Захват потерян — флаг задачи не вернуть, и pending с bonus_done=true выглядел бы как
 		// начисление Python; такую запись оставляем на разбор.
@@ -145,15 +161,12 @@ func (d *Dispatcher) finishAttempt(ctx context.Context, key, attempt, state, err
 	return err
 }
 
-// loadState читает или создаёт запись журнала. Строка Python без state: bonus_done=true — done,
-// иначе Python мог отправить POST — needs_review. sending вне активной попытки — тоже needs_review.
+// loadState создаёт запись журнала, если её нет, и читает состояние. Строка Python без state:
+// bonus_done=true — done, иначе Python мог отправить POST — needs_review. sending вне активной
+// попытки — тоже needs_review. Для шага с флагом Python done и needs_review в той же транзакции
+// ставят bonus_done=true в задаче: иначе Python после отката отправит POST по ложному флагу.
 func (d *Dispatcher) loadState(ctx context.Context, c claim, s moneyStep) (string, error) {
-	var raw []byte
-	err := d.Pool.QueryRow(ctx, `SELECT coalesce(payload, '{}') FROM bonus_accrual_log WHERE idempotency_key = $1`, s.key).Scan(&raw)
-	if errors.Is(err, pgx.ErrNoRows) {
-		if s.pythonFlag && payloadBool(c.Payload, "bonus_done") {
-			return stateDone, nil // шаг уже сделал Python
-		}
+	if !s.pythonFlag || !payloadBool(c.Payload, "bonus_done") { // иначе шаг уже сделал Python: строку не создаём
 		initial := map[string]any{"state": statePending, "bonus_done": false, "key1_done": false}
 		if s.amount != nil {
 			initial["amount"] = s.amount
@@ -162,34 +175,53 @@ func (d *Dispatcher) loadState(ctx context.Context, c claim, s moneyStep) (strin
 		if err != nil {
 			return "", diag.Safef("journal %s: payload encode failed", s.reason)
 		}
-		_, err = d.Pool.Exec(ctx, `INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
+		if _, err = d.Pool.Exec(ctx, `INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
 			VALUES ($1, $2, $3, 'pending', $4, now(), now())
-			ON CONFLICT ON CONSTRAINT uq_bonus_accrual_idempotency_key DO NOTHING`, c.UserID, s.reason, s.key, string(b))
-		if err != nil {
+			ON CONFLICT ON CONSTRAINT uq_bonus_accrual_idempotency_key DO NOTHING`, c.UserID, s.reason, s.key, string(b)); err != nil {
 			return "", err
 		}
-		return d.loadState(ctx, c, moneyStep{key: s.key})
 	}
-	if err != nil {
-		return "", err
+	var state string
+	err := d.fenced(ctx, c, func(tx pgx.Tx, task map[string]any) error {
+		var raw []byte
+		err := tx.QueryRow(ctx, `SELECT coalesce(payload, '{}') FROM bonus_accrual_log WHERE idempotency_key = $1 FOR UPDATE`,
+			s.key).Scan(&raw)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows): // флаг Python уже стоит (строки нет) или её удалил DELETE
+			state = stateDone
+			return nil
+		case err != nil:
+			return err
+		}
+		var p map[string]any
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return diag.Safef("journal payload is not an object")
+		}
+		st, hasState := p["state"].(string)
+		state = st
+		switch {
+		case !hasState && payloadBool(p, "bonus_done"):
+			state = stateDone
+		case !hasState, st == stateSending:
+			const why = "unknown outcome of an earlier attempt"
+			slog.Error("money_step_needs_review", "key", s.key, "user_id", c.UserID, "reason", why)
+			if _, err := tx.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'needs_review', error_text = $2, updated_at = now(),
+				payload = payload || '{"state":"needs_review","bonus_done":true}' WHERE idempotency_key = $1`, s.key, why); err != nil {
+				return err
+			}
+			state = stateNeedsReview
+		}
+		if !s.pythonFlag || state == statePending || payloadBool(task, "bonus_done") {
+			return nil
+		}
+		_, err = tx.Exec(ctx, `UPDATE external_call_outbox SET payload = payload || '{"bonus_done":true}', updated_at = now()
+			WHERE id = $1`, c.ID)
+		return err
+	})
+	if err == nil && s.pythonFlag && state != statePending {
+		c.Payload["bonus_done"] = true
 	}
-	var p map[string]any
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return "", diag.Safef("journal payload is not an object")
-	}
-	state, hasState := p["state"].(string)
-	switch {
-	case !hasState && payloadBool(p, "bonus_done"):
-		return stateDone, nil
-	case !hasState, state == stateSending:
-		const why = "unknown outcome of an earlier attempt"
-		slog.Error("money_step_needs_review", "key", s.key, "user_id", c.UserID, "reason", why)
-		_, err := d.Pool.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'needs_review', error_text = $2, updated_at = now(),
-			payload = payload || '{"state":"needs_review","bonus_done":true}'
-			WHERE idempotency_key = $1 AND (payload->>'state' IS NULL OR payload->>'state' = 'sending')`, s.key, why)
-		return stateNeedsReview, err
-	}
-	return state, nil
+	return state, err
 }
 
 // NeedsReview — число записей журнала на ручном разборе (Н1: /health красный, пока они есть).

@@ -209,8 +209,12 @@ func (d *Dispatcher) guard(ctx context.Context, c claim) error {
 
 // fenced — запись результатов в транзакции, которая держит строку задачи (FOR UPDATE) по токену
 // захвата: если захват потерян, ничего не пишется (Н2). fn получает актуальный payload задачи.
+// Порядок блокировок как у inbox (users, затем outbox): иначе встречная замена задачи даёт deadlock.
 func (d *Dispatcher) fenced(ctx context.Context, c claim, fn func(tx pgx.Tx, payload map[string]any) error) error {
 	return pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE user_id = $1 FOR NO KEY UPDATE`, c.UserID); err != nil {
+			return err
+		}
 		var raw []byte
 		err := tx.QueryRow(ctx, `SELECT coalesce(payload, '{}') FROM external_call_outbox
 			WHERE id = $1 AND status = 'processing' AND locked_by = $2 FOR UPDATE`, c.ID, c.Token).Scan(&raw)

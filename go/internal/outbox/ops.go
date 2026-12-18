@@ -211,8 +211,8 @@ func (d *Dispatcher) oldSums(ctx context.Context, c claim, phone *string) (map[s
 // sumsTarget читает карту и считает абсолютные значения «Teyca + старая база» точно, без float.
 // Поля нет в ответе — ошибка: без текущего значения PUT затёр бы данные Teyca.
 func (d *Dispatcher) sumsTarget(ctx context.Context, c claim, old map[string]*big.Rat) (any, error) {
-	// GET и PUT резервируются вместе: иначе при одном вызове на окно GET съедал бы слот каждый раз.
-	if err := d.Budget.Reserve(ctx, 2); err != nil {
+	// Каждый вызов резервируется в окне, где он уходит: GET — сейчас, PUT — после GET, перед CAS.
+	if err := d.Budget.Reserve(ctx, 1); err != nil {
 		return nil, err
 	}
 	if err := d.guard(ctx, c); err != nil {
@@ -247,7 +247,7 @@ func (d *Dispatcher) sumsTarget(ctx context.Context, c claim, old map[string]*bi
 		}
 		target[f] = json.Number(pynum.Canonical(sum))
 	}
-	return target, nil
+	return target, d.Budget.Reserve(ctx, 1) // слот PUT; занят — повтор, состояние журнала не менялось
 }
 
 // cardNumber — число карты: JSON-число, строка с числом, null или пустая строка (= 0).

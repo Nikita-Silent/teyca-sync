@@ -2,6 +2,8 @@ package teyca
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net"
@@ -39,22 +41,48 @@ func TestNotSentOnlyWhenRequestNotWritten(t *testing.T) {
 	}
 }
 
-// Повторяемы только ошибки до записи запроса: DNS, dial, TLS. Остальное — исход неизвестен.
-func TestPreSendClassification(t *testing.T) {
+// TLS: сбой handshake — соединения для HTTP не было, NotSent; обрыв TLS-соединения после handshake
+// (запрос уже мог уйти) — исход неизвестен.
+func TestTLSNotSentOnlyBeforeConn(t *testing.T) {
+	bad, _ := net.Listen("tcp", "127.0.0.1:0") // не TLS: handshake падает с RecordHeaderError
+	defer func() { _ = bad.Close() }()
+	go func() {
+		for {
+			conn, err := bad.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\n\r\n")
+			_ = conn.Close()
+		}
+	}()
+	dropped := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		conn, _, _ := w.(http.Hijacker).Hijack()
+		_ = conn.Close()
+	}))
+	defer dropped.Close()
+	// После handshake и приёма запроса — мусор мимо TLS: у клиента RecordHeaderError, но запрос ушёл.
+	garbage := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		conn, _, _ := w.(http.Hijacker).Hijack()
+		_, _ = io.WriteString(conn.(*tls.Conn).NetConn(), "garbage-not-tls")
+		_ = conn.Close()
+	}))
+	defer garbage.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(dropped.Certificate())
+	pool.AddCert(garbage.Certificate())
+	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}, Timeout: 5 * time.Second}
 	for _, tc := range []struct {
-		err     error
-		class   string
+		url     string
 		notSent bool
-	}{
-		{&net.DNSError{Err: "no such host"}, "dns", true},
-		{&net.OpError{Op: "dial", Err: errors.New("refused")}, "dial", true},
-		{&net.OpError{Op: "read", Err: errors.New("reset")}, "other", false},
-		{context.DeadlineExceeded, "timeout", false},
-		{context.Canceled, "canceled", false},
-		{io.ErrUnexpectedEOF, "other", false},
-	} {
-		if class, notSent := preSend(tc.err); class != tc.class || notSent != tc.notSent {
-			t.Errorf("%v: got %s/%v", tc.err, class, notSent)
+	}{{"https://" + bad.Addr().String(), true}, {dropped.URL, false}, {garbage.URL, false}} {
+		c := &Client{BaseURL: tc.url, Token: "tok", HTTP: hc}
+		err := c.AccrueBonus(context.Background(), 1, "1.0")
+		var te *Error
+		if !errors.As(err, &te) || te.NotSent != tc.notSent {
+			t.Fatalf("%s: err = %v", tc.url, err)
 		}
 	}
 }

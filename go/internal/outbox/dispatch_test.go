@@ -454,19 +454,19 @@ func TestSumsMissingFieldIsError(t *testing.T) {
 	}
 }
 
-// Бюджет 2 вызова в секунду: бонус (1) и суммы (GET+PUT, 2) не помещаются в одно окно.
-// Суммы резервируют оба вызова сразу, поэтому каждое окно даёт прогресс, а бонус не повторяется.
+// Бюджет 2 вызова в секунду: бонус, GET и PUT не помещаются в одно окно. Задача откладывается
+// и в следующих окнах доходит до конца; бонус не повторяется.
 func TestBudgetTwoPerWindowMakesProgress(t *testing.T) {
 	e := newEnv(t)
 	e.d.Budget.Limits = teyca.Limits{2, 100, 100, 100}
 	e.s.card = `{"visits":1}`
 	e.merge(150.0, map[string]any{"visits": 3})
-	e.runOnce() // POST бонуса; на GET+PUT слотов не хватает
+	e.runOnce() // POST и GET; слота на PUT в этом окне нет
 	if got := e.val(`SELECT status || '/' || attempts || '/' || (next_retry_at > now()) FROM external_call_outbox`); got != "pending/1/true" {
 		t.Fatalf("task = %v", got)
 	}
-	if e.state("merge:1") != stateDone || e.s.count("GET", "") != 0 {
-		t.Fatalf("state = %s, GET = %d", e.state("merge:1"), e.s.count("GET", ""))
+	if e.state("merge:1") != stateDone || e.s.count("PUT", "") != 0 {
+		t.Fatalf("state = %s, calls = %+v", e.state("merge:1"), e.s.calls)
 	}
 	for i := 0; e.val(`SELECT status FROM external_call_outbox`) != "done"; i++ {
 		if i > 3 {
@@ -476,7 +476,7 @@ func TestBudgetTwoPerWindowMakesProgress(t *testing.T) {
 		e.exec(`UPDATE external_call_outbox SET next_retry_at = NULL`)
 		e.runOnce()
 	}
-	if e.s.count("POST", "/bonuses") != 1 || e.s.count("GET", "") != 1 || e.s.find("PUT", "visits").body != `{"visits":4}` {
+	if e.s.count("POST", "/bonuses") != 1 || e.s.count("PUT", "") != 2 || e.s.find("PUT", "visits").body != `{"visits":4}` {
 		t.Fatalf("calls = %+v", e.s.calls)
 	}
 	// Пустой бюджет: задачи не захватываются.
@@ -631,5 +631,109 @@ func TestEmailRepairWinnerStepSaved(t *testing.T) {
 	e.runOnce()
 	if e.s.count("PUT", "passes/2") != 1 || e.s.count("PUT", "passes/1") != 1 {
 		t.Fatalf("calls = %+v", e.s.calls)
+	}
+}
+
+// PUT сумм учитывается в окне, где он уходит: GET пересёк границу окна — PUT и key2 считаются в новом.
+func TestBudgetPutCountedInItsWindow(t *testing.T) {
+	e := newEnv(t)
+	e.d.Budget.Limits = teyca.Limits{2, 100, 100, 100}
+	e.s.card = `{"visits":1}`
+	e.s.handle = func(w http.ResponseWriter, r *http.Request, c call) bool {
+		if r.Method == http.MethodGet {
+			time.Sleep(1100 * time.Millisecond)
+		}
+		return false
+	}
+	e.merge(0, map[string]any{"visits": 3})
+	e.runOnce()
+	if got := e.val(`SELECT (SELECT status FROM external_call_outbox) || '/' || used_count FROM teyca_call_budget
+		WHERE window_kind = 'second'`); got != "done/2" {
+		t.Fatalf("task/used in the new window = %v, calls = %+v", got, e.s.calls)
+	}
+}
+
+// P1 второго круга: строка Python без state и bonus_done=false уходит в needs_review — флаг задачи
+// тоже true, иначе Python после отката отправит POST. Проверяется при сбое key2 (задача не закрыта).
+func TestLegacyNeedsReviewSetsTaskFlag(t *testing.T) {
+	e := newEnv(t)
+	e.s.handle = func(w http.ResponseWriter, r *http.Request, c call) bool {
+		if r.Method == http.MethodPut {
+			w.WriteHeader(http.StatusInternalServerError)
+			return true
+		}
+		return false
+	}
+	e.merge(150.0, map[string]any{})
+	e.exec(`INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
+		VALUES (1, 'merge_old_db', 'merge:1', 'pending', '{"bonus_done":false,"key1_done":false}', now(), now())`)
+	e.runOnce()
+	if got := e.val(`SELECT status || '/' || (payload->>'bonus_done') || '/' || (payload->>'key2_done')
+		FROM external_call_outbox`); got != "failed/true/false" || e.state("merge:1") != stateNeedsReview {
+		t.Fatalf("task = %v, journal = %s", got, e.state("merge:1"))
+	}
+	if e.s.count("POST", "") != 0 {
+		t.Fatalf("POST sent: %+v", e.s.calls)
+	}
+}
+
+// P2 второго круга: захват сменился после CAS, но до HTTP — денежный запрос не уходит.
+func TestClaimLostBetweenCASAndPost(t *testing.T) {
+	e := newEnv(t)
+	e.merge(150.0, map[string]any{})
+	e.exec(`CREATE FUNCTION steal() RETURNS trigger AS $$ BEGIN
+		IF NEW.payload->>'state' = 'sending' THEN
+			UPDATE external_call_outbox SET locked_by = 'other';
+		END IF; RETURN NEW; END $$ LANGUAGE plpgsql`)
+	// Срабатывает в транзакции CAS: к моменту HTTP захват уже чужой.
+	e.exec(`CREATE TRIGGER steal AFTER UPDATE ON bonus_accrual_log FOR EACH ROW EXECUTE FUNCTION steal()`)
+	e.runOnce()
+	if n := e.s.count("POST", ""); n != 0 {
+		t.Fatalf("POST count = %d", n)
+	}
+	if got := e.state("merge:1"); got != stateNeedsReview {
+		t.Fatalf("journal = %s", got)
+	}
+}
+
+// P3 второго круга: запись результата блокирует users раньше строки задачи — тот же порядок, что у inbox
+// (users, затем EnqueueLatest). Параллельная замена задачи не ждёт детектора deadlock.
+func TestResultWriteLockOrderMatchesInbox(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	inboxTx := make(chan pgx.Tx, 1)
+	e.s.handle = func(w http.ResponseWriter, r *http.Request, c call) bool {
+		if r.Method == http.MethodPut {
+			tx, err := e.pool.Begin(ctx) // inbox: обновил users и держит строку
+			if err == nil {
+				_, err = tx.Exec(ctx, `UPDATE users SET updated_at = now() WHERE user_id = 1`)
+			}
+			if err != nil {
+				t.Error(err)
+			}
+			inboxTx <- tx
+		}
+		return false
+	}
+	e.enqueue(OpTeycaBlockInvalidEmail, KeyInvalidEmailBlock(1), map[string]any{"status": "blocked"})
+	done := make(chan error, 1)
+	go func() { _, err := e.d.RunOnce(ctx); done <- err }()
+	tx := <-inboxTx
+	time.Sleep(300 * time.Millisecond) // диспетчер дошёл до записи результата
+	start := time.Now()
+	err := EnqueueLatest(ctx, tx, Task{Operation: OpTeycaBlockInvalidEmail, DedupeKey: KeyInvalidEmailBlock(1), UserID: 1,
+		Payload: map[string]any{"status": "blocked"}})
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil || time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("inbox enqueue: %v after %v", err, time.Since(start))
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// Устаревший прогон не записал результат: задача снова pending, отметка key1 не поставлена.
+	if got := e.val(`SELECT status || '/' || coalesce((SELECT teyca_key1_sent FROM users), '-') FROM external_call_outbox`); got != "pending/-" {
+		t.Fatalf("got %v", got)
 	}
 }

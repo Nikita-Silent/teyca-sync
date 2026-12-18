@@ -51,9 +51,8 @@ func (e *Error) Unwrap() error { return e.Err }
 
 func fail(e *Error) error { return diag.Safe(e) }
 
-// preSend — положительное доказательство, что запрос не начал уходить: DNS, установка TCP или TLS.
-// Остальное (запись, чтение, таймаут ответа) — исход неизвестен.
-func preSend(err error) (class string, notSent bool) {
+// errClass — класс транспортной ошибки для логов. Повторяемость решает не он, а GotConn (см. do).
+func errClass(err error) string {
 	var dns *net.DNSError
 	var op *net.OpError
 	var cert *tls.CertificateVerificationError
@@ -61,17 +60,17 @@ func preSend(err error) (class string, notSent bool) {
 	var alert tls.AlertError
 	switch {
 	case errors.As(err, &dns):
-		return "dns", true
+		return "dns"
 	case errors.As(err, &op) && op.Op == "dial":
-		return "dial", true
+		return "dial"
 	case errors.As(err, &cert), errors.As(err, &rh), errors.As(err, &alert):
-		return "tls", true
+		return "tls"
 	case errors.Is(err, context.DeadlineExceeded):
-		return "timeout", false
+		return "timeout"
 	case errors.Is(err, context.Canceled):
-		return "canceled", false
+		return "canceled"
 	}
-	return "other", false
+	return "other"
 }
 
 // AccrueBonus — POST /v1/{token}/passes/{id}/bonuses с одной операцией.
@@ -101,8 +100,10 @@ func (c *Client) do(ctx context.Context, action, method, path string, body any) 
 		}
 		rd = bytes.NewReader(b)
 	}
-	var wrote atomic.Bool // вызывается из горутины транспорта
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) }})
+	// GotConn транспорт вызывает до записи запроса, когда соединение (TCP и TLS handshake) уже готово.
+	// Не вызван — соединения для HTTP не было, запрос точно не ушёл. Вызван — исход неизвестен.
+	var gotConn atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) }})
 	// Токен в пути URL: в ошибки и логи URL не попадает (О3/Б1).
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.BaseURL, "/")+"/v1/"+url.PathEscape(c.Token)+path, rd)
 	if err != nil {
@@ -118,10 +119,7 @@ func (c *Client) do(ctx context.Context, action, method, path string, body any) 
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := hc.Do(req)
 	if err != nil {
-		class, pre := preSend(err)
-		// Хук WroteRequest мог не успеть сработать до возврата Do, поэтому он не доказательство;
-		// pending только по сбою до HTTP-обмена и при молчащем хуке.
-		return nil, fail(&Error{Action: action, NotSent: pre && !wrote.Load(), Class: class, Err: err})
+		return nil, fail(&Error{Action: action, NotSent: !gotConn.Load(), Class: errClass(err), Err: err})
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))

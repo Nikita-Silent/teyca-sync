@@ -61,7 +61,7 @@ func Load() (Config, error) {
 		if c.TeycaLimits[i], err = strconv.Atoi(env(kv[0], kv[1])); err != nil {
 			return Config{}, fmt.Errorf("%s: not an integer", kv[0])
 		}
-		if c.TeycaLimits[i] < 2 { // суммы слияния резервируют GET+PUT разом
+		if c.TeycaLimits[i] < 2 { // суммы слияния: GET и PUT подряд должны помещаться в окно
 			return Config{}, fmt.Errorf("%s: must be at least 2", kv[0])
 		}
 	}
