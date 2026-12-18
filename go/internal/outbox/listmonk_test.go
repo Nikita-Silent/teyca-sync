@@ -353,8 +353,8 @@ func TestHealthOutboxAge(t *testing.T) {
 	}
 }
 
-// P2: захват потерян между CAS и POST бонуса за согласие — запрос точно не ушёл, флага Python нет,
-// поэтому журнал возвращается в pending, а не на разбор.
+// P2: захват потерян между CAS и POST бонуса за согласие — запрос точно не ушёл, поэтому журнал
+// возвращается в pending, а не на разбор.
 func TestConsentClaimLostBeforePostBackToPending(t *testing.T) {
 	e := newEnv(t)
 	e.exec(`CREATE FUNCTION steal() RETURNS trigger AS $$ BEGIN
@@ -363,7 +363,7 @@ func TestConsentClaimLostBeforePostBackToPending(t *testing.T) {
 		CREATE TRIGGER steal AFTER UPDATE ON bonus_accrual_log FOR EACH ROW EXECUTE FUNCTION steal()`)
 	e.upsert(nil)
 	e.runOnce()
-	if got := e.val(`SELECT status || '/' || (payload->>'state') || '/' || (payload->>'bonus_done') FROM bonus_accrual_log`); got != "pending/pending/false" {
+	if got := e.val(`SELECT status || '/' || (payload->>'state') FROM bonus_accrual_log`); got != "pending/pending" {
 		t.Fatalf("journal = %v", got)
 	}
 	if e.s.count("POST", "") != 0 {
