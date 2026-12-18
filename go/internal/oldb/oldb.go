@@ -51,12 +51,12 @@ func (d *Data) HasMergeData() bool {
 }
 
 // Алиасы колонок по приоритету (old_db.py:72-80). Решение владельца: check_sum — общая сумма покупок,
-// идёт в summ и summ_all (в Python — в check_summ, который не переносится); check_count — визиты;
-// average_check (summ_last) не переносится.
+// идёт в summ и summ_all (в Python — в check_summ, который не переносится); check_count — визиты,
+// так же в visits и visits_all; average_check (summ_last) не переносится.
 var aliases = map[string][]string{
 	"bonus": {"bonus", "balance"}, "summ": {"summ", "check_sum"}, "summ_all": {"summ_all", "check_sum"},
 	"summ_last": {"summ_last", "average_check"}, "check_summ": {"check_summ"},
-	"visits": {"check_count", "visits"}, "visits_all": {"visits_all"},
+	"visits": {"check_count", "visits"}, "visits_all": {"visits_all", "check_count"},
 }
 
 const timeout = 15 * time.Second
