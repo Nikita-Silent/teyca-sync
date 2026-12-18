@@ -299,6 +299,30 @@ func TestBonusSuccessBodyAndNoRepeat(t *testing.T) {
 	}
 }
 
+// Остановка (watchdog, SIGTERM) посреди POST бонуса: захваченная задача дорабатывается, журнал done,
+// а не needs_review после рестарта.
+func TestCancelMidPostFinishesTask(t *testing.T) {
+	e := newEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	e.s.handle = func(_ http.ResponseWriter, r *http.Request, _ call) bool {
+		if r.Method == http.MethodPost {
+			cancel()
+			time.Sleep(200 * time.Millisecond)
+		}
+		return false
+	}
+	e.merge(150.0, map[string]any{})
+	if worked, err := e.d.RunOnce(ctx); err != nil || !worked {
+		t.Fatalf("RunOnce = %v, %v", worked, err)
+	}
+	if got := e.state("merge:1"); got != stateDone {
+		t.Fatalf("state = %s", got)
+	}
+	if got := e.val(`SELECT status FROM external_call_outbox`); got != "done" {
+		t.Fatalf("task = %v", got)
+	}
+}
+
 // failPUT не отправляет PUT: соединение не открывается, запрос не записан.
 type failMethod struct {
 	method string
@@ -871,6 +895,18 @@ func TestPythonTaskSumsFromOwnerOldDB(t *testing.T) {
 	e.runOnce()
 	if put := e.s.find("PUT", "summ"); put.body != `{"summ":3250,"summ_all":3350,"visits":9,"visits_all":12}` {
 		t.Fatalf("PUT = %+v", put)
+	}
+}
+
+// Цикл отмечается для watchdog и /health и на пустой очереди.
+func TestDispatcherBeats(t *testing.T) {
+	e := newEnv(t)
+	n := 0
+	e.d.Beat = func() { n++ }
+	ctx, cancel := context.WithTimeout(context.Background(), pollInterval+time.Second)
+	defer cancel()
+	if err := e.d.Run(ctx); err != nil || n < 2 {
+		t.Fatalf("beats = %d, err = %v", n, err)
 	}
 }
 

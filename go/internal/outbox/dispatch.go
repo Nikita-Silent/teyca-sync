@@ -53,6 +53,7 @@ type Dispatcher struct {
 	Listmonk *listmonk.Client
 	// ConsentBonus — CONSENT_BONUS_AMOUNT, строкой как str(Decimal) в Python.
 	ConsentBonus string
+	Beat         func() // отметка для watchdog и /health; nil — без отметок
 	lastReap     time.Time
 }
 
@@ -74,6 +75,9 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		return err
 	}
 	for ctx.Err() == nil {
+		if d.Beat != nil {
+			d.Beat()
+		}
 		worked, err := d.RunOnce(ctx)
 		if err != nil && ctx.Err() == nil {
 			slog.Error("outbox_loop_error", "error", diag.String(err))

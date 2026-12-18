@@ -5,12 +5,21 @@
 ```sh
 DATABASE_URL=postgres://... go run ./cmd/teyca-sync migrate  # миграции goose
 DATABASE_URL=postgres://... go run ./cmd/teyca-sync serve    # :8000: POST $WEBHOOK, /live, /ready, /health; inbox-воркеры
+DATABASE_URL=postgres://... go run ./cmd/teyca-sync replay-dead [--since 2026-08-28T00:00:00] [--event-type CREATE] [--batch-size 200] [--apply]
 TEST_DATABASE_URL=postgres://postgres:...@localhost:5432/postgres?sslmode=disable go test -race ./...
 ```
 
 ## Окружение
 
 Имена — как у Python-прода (`app/config.py`), значения по умолчанию те же: `DATABASE_URL` (обязательна; DSN `postgresql+asyncpg://` тоже принимается), `WEBHOOK`, `WEBHOOK_AUTH_ENABLED`, `WEBHOOK_AUTH_TOKEN`, `WEBHOOK_MAX_BODY_BYTES`, `WEBHOOK_INBOX_MAX_CONCURRENCY`, `EXPORT_DB_URL`, `LISTMONK_LIST_IDS`. Политики повтора inbox — константы со значениями прода (`internal/inbox/worker.go`).
+
+## /health, watchdog
+
+- `/live` — процесс жив (для Docker healthcheck), `/ready` — БД доступна, `/health` — для Uptime Kuma. `/health` отдаёт 503, если есть записи журнала бонусов на разборе, новые `dead` в inbox или outbox за `HEALTH_DEAD_WINDOW_SECONDS` (по умолчанию сутки), самая старая задача в очереди стоит без движения дольше `OUTBOX_PENDING_MAX_AGE_SECONDS` / `INBOX_PENDING_MAX_AGE_SECONDS` (час / 15 минут) или молчит фоновый цикл. Счётчики в ответе отдаются и при 503. Возраст строки inbox считается от того, когда она стала доступна (`next_retry_at`), поэтому повтор на максимальной паузе не мигает. Задачи outbox, отложенные пустым бюджетом Teyca до конца окна, краснят `/health` через час — так и задумано (Н2): бюджет кончился, это надо видеть.
+- Циклы (inbox, outbox, consent-sync, reconcile) отмечаются перед каждым прогоном. Порог молчания — самый долгий прогон плюс пауза (inbox 2 мин, outbox 10 мин, consent-sync и reconcile — интервал + 30 мин). Если цикл молчит втрое дольше порога, watchdog останавливает сервис штатно (HTTP закрывается, outbox дорабатывает захваченную задачу, чтобы POST бонуса не ушёл на разбор) и завершает процесс с кодом 1; если остановка не уложилась в 3 минуты — жёсткий выход. Перезапускает Docker: `restart: unless-stopped` у сервиса `go-app` (`compose.yaml`, шаг переключения). Без этой политики watchdog останавливает Go насовсем.
+- `replay-dead` — как `service_workers/run_replay_dead_webhook_inbox.py`: без `--apply` только план, с ним dead-строки под фильтрами возвращаются в `pending` с нулевым счётчиком попыток. В лог идут id, тип, попытки и время, без payload и `last_error`. Отличие от Python: событие пользователя, по которому позже обработан DELETE, не переигрывается (иначе удалённый клиент вернулся бы в `users` и Listmonk без журнала бонусов) — оно идёт в лог `replay_dead_webhook_inbox_skipped_deleted_user` и остаётся `dead`. `--since` принимает те же форматы, что `datetime.fromisoformat`; без зоны — UTC.
+
+Разовый прогон перед переключением — `docs/specs/replay/README.md`.
 
 ## Схема
 

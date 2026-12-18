@@ -41,6 +41,7 @@ var eventTimeout = 30 * time.Second
 type Worker struct {
 	H           *Handler
 	Concurrency int
+	Beat        func() // отметка для watchdog и /health; nil — без отметок
 }
 
 // Run работает до отмены ctx; начатое событие дорабатывается не дольше eventTimeout.
@@ -72,6 +73,11 @@ func (w *Worker) Run(ctx context.Context) {
 
 func (w *Worker) loop(ctx context.Context) {
 	for ctx.Err() == nil {
+		if w.Beat != nil {
+			// Отметка общая на Concurrency горутин: зависшую одну маскируют остальные. Допустимо — каждая
+			// обработка ограничена eventTimeout, а /health видит застрявшую строку по возрасту inbox.
+			w.Beat()
+		}
 		worked, err := w.RunOnce(ctx)
 		if err != nil && ctx.Err() == nil {
 			slog.Error("webhook_inbox_loop_error", "error", diag.String(err))

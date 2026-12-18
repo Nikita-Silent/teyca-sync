@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -566,10 +567,22 @@ func TestReconcileMapsByTrimmedEmail(t *testing.T) {
 func TestLoopPausesBetweenBusyRuns(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
-	runs := 0
-	Loop(ctx, "t", time.Hour, func(context.Context) (int, error) { runs++; return 1, nil })
-	if runs != 2 {
-		t.Fatalf("runs = %d", runs)
+	runs, beats, oks := 0, 0, 0
+	Loop(ctx, "t", time.Hour, func() { beats++ }, func() { oks++ }, func(context.Context) (int, error) { runs++; return 1, nil })
+	if runs != 2 || beats != 2 || oks != 2 {
+		t.Fatalf("runs = %d, beats = %d, oks = %d", runs, beats, oks)
+	}
+}
+
+// Прогон с ошибкой (Listmonk недоступен): цикл жив, но отметки успеха нет.
+func TestLoopFailedRunNoSuccessBeat(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	beats, oks := 0, 0
+	Loop(ctx, "t", 50*time.Millisecond, func() { beats++ }, func() { oks++ },
+		func(context.Context) (int, error) { return 0, errors.New("listmonk down") })
+	if beats < 2 || oks != 0 {
+		t.Fatalf("beats = %d, oks = %d", beats, oks)
 	}
 }
 
