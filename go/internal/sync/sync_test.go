@@ -47,6 +47,10 @@ type fakeLM struct {
 	next    int64
 	gets    int
 	failGet bool
+	posts   int
+	postErr int    // != 0: ответ на POST; -1 — оборвать соединение
+	perCap  int    // != 0: Listmonk урезает per_page
+	onGet   func() // после ответа на GET
 }
 
 var t0 = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
@@ -82,6 +86,9 @@ func (f *fakeLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		f.gets++
+		if f.onGet != nil {
+			defer f.onGet()
+		}
 		if f.failGet {
 			w.WriteHeader(http.StatusBadGateway)
 			return
@@ -106,9 +113,22 @@ func (f *fakeLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sort.Slice(res, func(i, j int) bool { return res[i].UpdatedAt.After(res[j].UpdatedAt) })
 		page, _ := strconv.Atoi(q.Get("page"))
 		per, _ := strconv.Atoi(q.Get("per_page"))
+		if f.perCap != 0 {
+			per = min(per, f.perCap)
+		}
 		from, to := min((page-1)*per, len(res)), min(page*per, len(res))
 		write(map[string]any{"total": len(res), "results": res[from:to]})
 	case http.MethodPost:
+		f.posts++
+		if f.postErr == -1 {
+			c, _, _ := w.(http.Hijacker).Hijack()
+			_ = c.Close()
+			return
+		}
+		if f.postErr != 0 {
+			w.WriteHeader(f.postErr)
+			return
+		}
 		for _, s := range f.subs {
 			if s.Email == in.Email {
 				w.WriteHeader(http.StatusConflict)
@@ -401,5 +421,104 @@ func TestReconcileListmonkDown(t *testing.T) {
 	}
 	if e.val(`SELECT subscriber_id FROM listmonk_users`) != int64(11) {
 		t.Fatal("mapping changed")
+	}
+}
+
+// Пользователя удалили, пока шла проверка в Listmonk: подписчик не пересоздаётся и не считается восстановленным.
+func TestReconcileSkipsUserDeletedDuringCheck(t *testing.T) {
+	e := newEnv(t)
+	e.user(1, "a@ok.test", 11)
+	e.lm.onGet = func() { // первый GET — фаза 1, второй — проверка пакета в фазе 2
+		if e.lm.gets == 2 {
+			e.exec(`DELETE FROM listmonk_users WHERE user_id = 1`)
+		}
+	}
+	if n, err := e.r.Reconcile(context.Background()); err != nil || n != 0 || e.lm.posts != 0 {
+		t.Fatalf("restored = %d, posts = %d, err = %v", n, e.lm.posts, err)
+	}
+	if e.watermark(sourceConsistency) != "-/1" {
+		t.Fatalf("watermark = %s", e.watermark(sourceConsistency))
+	}
+}
+
+// Обрыв соединения на восстановлении останавливает проход (закладка — до последнего успешного);
+// ответ 4xx по одной строке — нет.
+func TestReconcileRestoreTransportErrorStops(t *testing.T) {
+	e := newEnv(t)
+	e.user(1, "a@ok.test", 11)
+	e.user(2, "b@ok.test", 12)
+	e.user(3, "c@ok.test", 13)
+	e.lm.add(11, "a@ok.test", "enabled", t0, target)
+	e.lm.postErr = -1
+	if n, err := e.r.Reconcile(context.Background()); err != nil || n != 0 || e.lm.posts != 1 {
+		t.Fatalf("restored = %d, posts = %d, err = %v", n, e.lm.posts, err)
+	}
+	if e.watermark(sourceConsistency) != "-/1" {
+		t.Fatalf("watermark = %s", e.watermark(sourceConsistency))
+	}
+	e.lm.posts, e.lm.postErr = 0, http.StatusUnprocessableEntity
+	if _, err := e.r.Reconcile(context.Background()); err != nil || e.lm.posts != 2 {
+		t.Fatalf("posts = %d, err = %v", e.lm.posts, err)
+	}
+}
+
+// Из большого пакета в Listmonk не нашлось ни одного — сбой выдачи, а не массовое удаление: без восстановления.
+func TestReconcileAllMissingSuspicious(t *testing.T) {
+	e := newEnv(t)
+	for i := int64(1); i <= suspiciousBatch; i++ {
+		e.user(i, fmt.Sprintf("u%d@ok.test", i), 100+i)
+	}
+	if n, err := e.r.Reconcile(context.Background()); err != nil || n != 0 || e.lm.posts != 0 {
+		t.Fatalf("restored = %d, posts = %d, err = %v", n, e.lm.posts, err)
+	}
+	if e.watermark(sourceConsistency) != "-/-1" {
+		t.Fatalf("watermark = %s", e.watermark(sourceConsistency))
+	}
+}
+
+// Listmonk урезал per_page, а страницы сдвинулись между запросами: читаем до total по факту, без повторов.
+func TestUpdatedShortPagesNoDuplicates(t *testing.T) {
+	e := newEnv(t)
+	for i := int64(1); i <= 3; i++ {
+		e.lm.add(i, fmt.Sprintf("u%d@ok.test", i), "enabled", t0.Add(time.Duration(i)*time.Second), target)
+	}
+	e.lm.perCap = 2
+	ds, err := e.r.Listmonk.Updated(context.Background(), 1, nil, 0, 1000)
+	if err != nil || len(ds) != 3 || e.lm.gets != 2 {
+		t.Fatalf("deltas = %d, gets = %d, err = %v", len(ds), e.lm.gets, err)
+	}
+	e.lm.gets = 0
+	e.lm.onGet = func() { e.lm.subs[1].UpdatedAt = t0.Add(time.Hour) } // 1 уходит в начало: 2 попадёт на вторую страницу снова
+	ds, err = e.r.Listmonk.Updated(context.Background(), 1, nil, 0, 1000)
+	seen := map[int64]bool{}
+	for _, d := range ds {
+		if seen[d.ID] {
+			t.Fatalf("duplicate %d in %+v", d.ID, ds)
+		}
+		seen[d.ID] = true
+	}
+	if err != nil || e.lm.gets != 2 {
+		t.Fatalf("gets = %d, err = %v", e.lm.gets, err)
+	}
+}
+
+// Email в users с пробелами по краям находится по выражению уникального индекса lower(trim(email)).
+func TestReconcileMapsByTrimmedEmail(t *testing.T) {
+	e := newEnv(t)
+	e.user(1, " C@ok.test ", 0)
+	e.lm.add(31, "c@ok.test", "enabled", t0, target)
+	if _, err := e.r.Reconcile(context.Background()); err != nil || e.val(`SELECT count(*) FROM listmonk_users WHERE user_id = 1`) != int64(1) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// Прогон с работой не идёт подряд без паузы.
+func TestLoopPausesBetweenBusyRuns(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	runs := 0
+	Loop(ctx, "t", time.Hour, func(context.Context) (int, error) { runs++; return 1, nil })
+	if runs != 2 {
+		t.Fatalf("runs = %d", runs)
 	}
 }

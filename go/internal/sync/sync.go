@@ -26,10 +26,18 @@ const (
 	sourceReconcile   = "listmonk_reconcile"
 	sourceConsistency = "listmonk_consistency"
 	subscriberLock    = 2002 // pg_advisory_xact_lock по subscriber_id, как в outbox и Python
+	suspiciousBatch   = 10   // пакет, в котором «все пропали» считается сбоем выдачи
 )
 
 // errMappingConflict — subscriber_id или email заняты другим пользователем: маппинг не пишется.
 var errMappingConflict = errors.New("listmonk mapping conflict")
+
+// errMappingGone — пользователя удалили или его маппинг сменился за время прогона: ничего не пишется
+// и восстановленным не считается.
+var errMappingGone = errors.New("listmonk mapping gone")
+
+// minPause — пауза между прогонами с работой: бэклог не превращается в полные обходы Listmonk подряд.
+const minPause = time.Second
 
 // Runner — общие настройки обеих сверок.
 type Runner struct {
@@ -47,12 +55,13 @@ func Loop(ctx context.Context, name string, interval time.Duration, run func(con
 			slog.Error(name+"_failed", "error", diag.String(err))
 			n = 0
 		}
+		pause := interval
 		if n > 0 {
-			continue
+			pause = minPause
 		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(interval):
+		case <-time.After(pause):
 		}
 	}
 }
@@ -248,7 +257,9 @@ func (r *Runner) reconcileDelta(ctx context.Context, d listmonk.Delta, listID in
 	}
 	if email := strings.ToLower(strings.TrimSpace(d.Email)); userID == 0 && email != "" {
 		source = "email"
-		rows, err := r.Pool.Query(ctx, `SELECT user_id FROM users WHERE lower(email) = $1 ORDER BY user_id LIMIT 2`, email)
+		// Выражение уникального индекса users: поиск по нему, а не перебором таблицы.
+		rows, err := r.Pool.Query(ctx, `SELECT user_id FROM users WHERE lower(trim(email)) = $1 AND trim(email) <> ''
+			ORDER BY user_id LIMIT 2`, email)
 		if err != nil {
 			return false, err
 		}
@@ -270,6 +281,10 @@ func (r *Runner) reconcileDelta(ctx context.Context, d listmonk.Delta, listID in
 		return false, nil
 	}
 	err = r.writeMapping(ctx, userID, d.ID, d.Email, d.Status, d.ListIDs, d.Attribs, nil)
+	if errors.Is(err, errMappingGone) {
+		log.Info("listmonk_reconcile_user_deleted", "user_id", userID)
+		return false, nil
+	}
 	if errors.Is(err, errMappingConflict) {
 		// В Python исключение обрывало прогон, и сверка вставала на этом подписчике навсегда.
 		log.Error("listmonk_reconcile_mapping_conflict", "user_id", userID, "error", diag.String(err))
@@ -337,6 +352,12 @@ func (r *Runner) consistency(ctx context.Context) (int, error) {
 		slog.Error("listmonk_reconcile_state_check_batch_failed", "count", len(batch), "error", diag.String(err))
 		return 0, nil
 	}
+	// Ни одного из большого пакета — скорее сбой выдачи, чем массовое удаление: восстановление
+	// перезаписало бы статусы живых подписчиков. Закладка стоит, проверка повторится.
+	if len(live) == 0 && len(batch) >= suspiciousBatch {
+		slog.Error("listmonk_reconcile_all_missing_suspicious", "count", len(batch))
+		return 0, nil
+	}
 	restored := 0
 	for _, x := range batch {
 		if live[x.subID] {
@@ -354,13 +375,33 @@ func (r *Runner) consistency(ctx context.Context) (int, error) {
 			}
 		}
 		log := slog.With("user_id", x.userID, "old_subscriber_id", x.subID)
+		// Пакет прочитан до HTTP: пользователя могли удалить (DELETE) — тогда подписчика не пересоздаём.
+		var current int64
+		err := r.Pool.QueryRow(ctx, `SELECT subscriber_id FROM listmonk_users WHERE user_id = $1`, x.userID).Scan(&current)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && current != x.subID {
+			log.Info("listmonk_reconcile_consistency_mapping_changed")
+			last = x.userID
+			continue
+		}
+		if err != nil {
+			return restored, err
+		}
 		st, err := r.Listmonk.Restore(ctx, deref(x.email), lists, attribs, deref(x.status))
-		if err != nil { // одна строка не обрывает проход
-			log.Error("listmonk_reconcile_restore_failed", "error", diag.String(err))
+		if err != nil {
+			var le *listmonk.Error
+			if !errors.As(err, &le) || le.Status == 0 { // нет ответа: не ждать таймаут на каждой строке
+				log.Error("listmonk_reconcile_restore_aborted", "error", diag.String(err))
+				break
+			}
+			log.Error("listmonk_reconcile_restore_failed", "error", diag.String(err)) // ответ по одной строке проход не обрывает
 			continue
 		}
 		err = r.writeMapping(ctx, x.userID, st.ID, deref(x.email), st.Status, st.ListIDs, attribs, &x.subID)
 		switch {
+		case errors.Is(err, errMappingGone):
+			log.Warn("listmonk_reconcile_consistency_mapping_changed_after_restore", "new_subscriber_id", st.ID)
+			last = x.userID
+			continue
 		case errors.Is(err, errMappingConflict):
 			log.Error("listmonk_reconcile_mapping_conflict", "error", diag.String(err))
 			continue
@@ -392,7 +433,7 @@ func (r *Runner) writeMapping(ctx context.Context, userID, subID int64, email, s
 		var one int
 		err := tx.QueryRow(ctx, `SELECT 1 FROM users WHERE user_id = $1 FOR NO KEY UPDATE`, userID).Scan(&one)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil // пользователя удалили
+			return errMappingGone // пользователя удалили
 		}
 		if err != nil {
 			return err
@@ -401,8 +442,7 @@ func (r *Runner) writeMapping(ctx context.Context, userID, subID int64, email, s
 			var current int64
 			err := tx.QueryRow(ctx, `SELECT subscriber_id FROM listmonk_users WHERE user_id = $1 FOR UPDATE`, userID).Scan(&current)
 			if errors.Is(err, pgx.ErrNoRows) || err == nil && current != *expectSub {
-				slog.Warn("listmonk_reconcile_consistency_mapping_changed", "user_id", userID, "old_subscriber_id", *expectSub)
-				return nil
+				return errMappingGone
 			}
 			if err != nil {
 				return err

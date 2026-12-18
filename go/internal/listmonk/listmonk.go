@@ -231,6 +231,9 @@ func emailQuery(email string) string {
 	return "subscribers.email='" + strings.ReplaceAll(email, "'", "''") + "'"
 }
 
+// maxBody — предел тела ответа: страница из 500 подписчиков с полными attribs весит до нескольких МиБ.
+const maxBody = 32 << 20
+
 var conflictMarkers = []string{"duplicate key value violates unique constraint", "subscribers_email_key",
 	"e-mail already exists", "email already exists"}
 
@@ -260,9 +263,12 @@ func (c *Client) do(ctx context.Context, action, method, path string, body, out 
 		return fail(&Error{Action: action, Err: err})
 	}
 	defer func() { _ = resp.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return fail(&Error{Action: action, Err: errors.New("read body")})
+	}
+	if len(data) > maxBody { // обрезанное тело дало бы «invalid JSON» без причины
+		return fail(&Error{Action: action, Err: errors.New("response too large")})
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		// Listmonk сообщает о занятом email то 409, то 500 с текстом ошибки Postgres (listmonk.py:1171).
@@ -357,12 +363,14 @@ func (c *Client) Updated(ctx context.Context, listID int64, wmTime *time.Time, w
 		return nil, err
 	}
 	out := []Delta{}
+	seen := map[int64]bool{} // страницы сдвигаются при одновременных изменениях — без повторов
 	for _, s := range subs {
 		id, ok := s.id()
 		status := normalizeStatus(s.Status)
-		if !ok || status == "" {
+		if !ok || status == "" || seen[id] {
 			continue
 		}
+		seen[id] = true
 		at := time.Time{} // datetime.min: без дат подписчик идёт первым
 		switch {
 		case s.UpdatedAt != nil:
@@ -466,7 +474,8 @@ func (c *Client) all(ctx context.Context, action string, listID int64, query str
 			return nil, err
 		}
 		out = append(out, resp.Data.Results...)
-		if 500*page >= resp.Data.Total || len(resp.Data.Results) == 0 {
+		// По числу полученных, а не 500·page: Listmonk может урезать per_page.
+		if len(out) >= resp.Data.Total || len(resp.Data.Results) == 0 {
 			return out, nil
 		}
 	}
