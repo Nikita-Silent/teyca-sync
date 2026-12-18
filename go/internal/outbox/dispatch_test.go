@@ -773,3 +773,33 @@ func TestBudgetWindowPassedWhileWaitingForLock(t *testing.T) {
 		t.Fatalf("calls = %+v", e.s.calls)
 	}
 }
+
+// Задача Python без old_sums: суммы берутся из старой БД со схемой владельца — check_sum прибавляется
+// к summ и summ_all, check_count к visits, average_check не переносится (решение владельца).
+func TestPythonTaskSumsFromOwnerOldDB(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	u, _ := url.Parse(os.Getenv("TEST_DATABASE_URL"))
+	name := fmt.Sprintf("old_%d", time.Now().UnixNano())
+	e.exec("CREATE DATABASE " + name)
+	t.Cleanup(func() { _, _ = e.pool.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)") })
+	u.Path = "/" + name
+	old, err := pgxpool.New(ctx, u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	if _, err := old.Exec(ctx, `CREATE TABLE users (phone varchar, average_check integer, balance integer, check_count integer,
+		check_sum integer); INSERT INTO users VALUES ('+7 (900) 123-45-67', 450, 0, 7, 3150)`); err != nil {
+		t.Fatal(err)
+	}
+	e.d.OldDB = oldb.New(u.String())
+	t.Cleanup(e.d.OldDB.Close)
+	e.s.card = `{"pass":{"summ":100,"summ_all":200,"visits":2,"visits_all":5}}`
+	e.enqueue(OpMergeFinalize, KeyMergeFinalize(1), map[string]any{"bonus_done": false, "key2_done": false,
+		"merge_logged": false, "old_bonus_value": 0, "merge_key2_value": "merge 01.12.2026 10:00"})
+	e.runOnce()
+	if put := e.s.find("PUT", "summ"); put.body != `{"summ":3250,"summ_all":3350,"visits":9}` {
+		t.Fatalf("PUT = %+v", put)
+	}
+}
