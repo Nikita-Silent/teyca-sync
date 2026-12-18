@@ -45,23 +45,25 @@ func (d *Dispatcher) listmonkUpsert(ctx context.Context, c claim) error {
 	if err := d.guard(ctx, c); err != nil {
 		return err
 	}
-	// Перед каждым изменением в Listmonk: захват ещё наш (EnqueueLatest мог сменить его во время GET)
-	// и подписчик не связан с другим пользователем (устаревший subscriber_id, email чужой записи).
+	// Перед каждым изменением в Listmonk и до его конца: захват наш (EnqueueLatest не сменит его, пока идёт
+	// запрос) и подписчик не связан с другим пользователем (сверка не привяжет его, пока идёт запрос).
+	// Порядок блокировок — как у записи результата (fenced): users, строка задачи, подписчик.
 	var takenID int64
-	check := func(ctx context.Context, id int64) error {
-		if err := d.guard(ctx, c); err != nil || id == 0 {
-			return err
+	check := func(ctx context.Context, id int64) (func(), error) {
+		tx, err := d.Pool.Begin(ctx)
+		if err != nil {
+			return nil, err
 		}
-		var other bool
-		if err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM listmonk_users WHERE subscriber_id = $1 AND user_id <> $2)`,
-			id, c.UserID).Scan(&other); err != nil {
-			return err
-		}
-		if other {
+		release := func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }
+		err = d.holdClaim(ctx, tx, c, id)
+		if errors.Is(err, errSubscriberTaken) {
 			takenID = id
-			return errSubscriberTaken
 		}
-		return nil
+		if err != nil {
+			release()
+			return nil, err
+		}
+		return release, nil
 	}
 	st, err := d.Listmonk.Upsert(ctx, email, listIDs, attribs, subID, check)
 	switch {
@@ -159,6 +161,38 @@ func (d *Dispatcher) listmonkUpsert(ctx context.Context, c claim) error {
 		}
 	}
 	return d.finish(ctx, c, nil)
+}
+
+// holdClaim в транзакции tx блокирует users, строку задачи по токену захвата и (id != 0) подписчика и
+// проверяет, что подписчик не связан с другим пользователем.
+func (d *Dispatcher) holdClaim(ctx context.Context, tx pgx.Tx, c claim, id int64) error {
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE user_id = $1 FOR NO KEY UPDATE`, c.UserID); err != nil {
+		return err
+	}
+	var held int64
+	err := tx.QueryRow(ctx, `SELECT id FROM external_call_outbox WHERE id = $1 AND status = 'processing'
+		AND locked_by = $2 FOR UPDATE`, c.ID, c.Token).Scan(&held)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errClaimLost
+	}
+	if err != nil {
+		return err
+	}
+	if id == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, subscriberLock, id); err != nil {
+		return err
+	}
+	var other bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM listmonk_users WHERE subscriber_id = $1 AND user_id <> $2)`,
+		id, c.UserID).Scan(&other); err != nil {
+		return err
+	}
+	if other {
+		return errSubscriberTaken
+	}
+	return nil
 }
 
 // consentBonus — бонус за согласие (:790-848): один раз, журнал email_consent:{user_id} по протоколу Н1,
