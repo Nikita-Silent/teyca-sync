@@ -16,24 +16,27 @@ import (
 
 // Config — настройки процесса.
 type Config struct {
-	DatabaseURL      string
-	Webhook          string // путь приёма, WEBHOOK
-	AuthEnabled      bool
-	AuthToken        string
-	MaxBodyBytes     int64
-	InboxConcurrency int
-	ExportDBURL      string
-	ListmonkListIDs  []int64
-	TeycaBaseURL     string
-	TeycaToken       string
-	TeycaAPIKey      string
-	TeycaLimits      [4]int // в секунду, минуту, час, сутки
-	ListmonkURL      string
-	ListmonkUser     string
-	ListmonkPassword string
-	ListmonkTimeout  time.Duration
-	ConsentBonus     string        // CONSENT_BONUS_AMOUNT, как его отправляет Python: str(Decimal)
-	PendingMaxAge    time.Duration // порог возраста самой старой задачи outbox для /health (Н2)
+	DatabaseURL       string
+	Webhook           string // путь приёма, WEBHOOK
+	AuthEnabled       bool
+	AuthToken         string
+	MaxBodyBytes      int64
+	InboxConcurrency  int
+	ExportDBURL       string
+	ListmonkListIDs   []int64
+	TeycaBaseURL      string
+	TeycaToken        string
+	TeycaAPIKey       string
+	TeycaLimits       [4]int // в секунду, минуту, час, сутки
+	ListmonkURL       string
+	ListmonkUser      string
+	ListmonkPassword  string
+	ListmonkTimeout   time.Duration
+	ConsentBonus      string        // CONSENT_BONUS_AMOUNT, как его отправляет Python: str(Decimal)
+	PendingMaxAge     time.Duration // порог возраста самой старой задачи outbox для /health (Н2)
+	ConsentInterval   time.Duration // CONSENT_SYNC_INTERVAL_SECONDS
+	ReconcileInterval time.Duration // LISTMONK_RECONCILE_INTERVAL_SECONDS
+	SyncBatchSize     int           // CONSENT_SYNC_BATCH_SIZE, общий для consent-sync и reconcile
 }
 
 var bonusAmount = regexp.MustCompile(`^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$`)
@@ -86,13 +89,18 @@ func Load() (Config, error) {
 	for _, kv := range []struct {
 		name, def string
 		dst       *time.Duration
-	}{{"LISTMONK_REQUEST_TIMEOUT_SECONDS", "15", &c.ListmonkTimeout}, {"OUTBOX_PENDING_MAX_AGE_SECONDS", "3600", &c.PendingMaxAge}} {
+	}{{"LISTMONK_REQUEST_TIMEOUT_SECONDS", "15", &c.ListmonkTimeout}, {"OUTBOX_PENDING_MAX_AGE_SECONDS", "3600", &c.PendingMaxAge},
+		{"CONSENT_SYNC_INTERVAL_SECONDS", "3600", &c.ConsentInterval}, {"LISTMONK_RECONCILE_INTERVAL_SECONDS", "300", &c.ReconcileInterval}} {
 		f, err := strconv.ParseFloat(env(kv.name, kv.def), 64)
 		if err != nil || f <= 0 || f > 1e9 {
 			return Config{}, fmt.Errorf("%s: must be a positive number of seconds", kv.name)
 		}
 		*kv.dst = time.Duration(f * float64(time.Second))
 	}
+	if c.SyncBatchSize, err = strconv.Atoi(env("CONSENT_SYNC_BATCH_SIZE", "500")); err != nil {
+		return Config{}, errors.New("CONSENT_SYNC_BATCH_SIZE: not an integer")
+	}
+	c.SyncBatchSize = max(1, c.SyncBatchSize) // как max(1, consent_sync_batch_size)
 	// Как parse_list_ids: нечисловые куски молча пропускаются.
 	for _, part := range strings.Split(os.Getenv("LISTMONK_LIST_IDS"), ",") {
 		if id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil {

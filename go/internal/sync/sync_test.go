@@ -1,0 +1,405 @@
+package sync
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	gosync "sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/Nikita-Silent/teyca-sync/go/internal/db"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/listmonk"
+)
+
+type lmList struct {
+	ID                 int64  `json:"id"`
+	SubscriptionStatus string `json:"subscription_status"`
+	Status             string `json:"status"` // статус самого списка
+}
+
+type lmSub struct {
+	ID        int64          `json:"id"`
+	Email     string         `json:"email"`
+	Name      string         `json:"name"`
+	Status    string         `json:"status"`
+	Lists     []lmList       `json:"lists"`
+	Attribs   map[string]any `json:"attribs"`
+	CreatedAt time.Time      `json:"created_at"`
+	UpdatedAt time.Time      `json:"updated_at"`
+}
+
+// fakeLM — Listmonk в памяти: выдача по 500 с total, list_id, query по id, IN (...) и email; POST, PUT.
+type fakeLM struct {
+	mu      gosync.Mutex
+	subs    map[int64]*lmSub
+	next    int64
+	gets    int
+	failGet bool
+}
+
+var t0 = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+func (f *fakeLM) add(id int64, email, status string, at time.Time, lists ...lmList) *lmSub {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := &lmSub{ID: id, Email: email, Status: status, Lists: lists, Attribs: map[string]any{}, CreatedAt: at, UpdatedAt: at}
+	f.subs[id] = s
+	f.next = max(f.next, id)
+	return s
+}
+
+func (f *fakeLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	write := func(v any) { _ = json.NewEncoder(w).Encode(map[string]any{"data": v}) }
+	body, _ := io.ReadAll(r.Body)
+	var in struct {
+		Email   string         `json:"email"`
+		Name    string         `json:"name"`
+		Status  string         `json:"status"`
+		Lists   []int64        `json:"lists"`
+		Attribs map[string]any `json:"attribs"`
+	}
+	_ = json.Unmarshal(body, &in)
+	set := func(s *lmSub) {
+		s.Email, s.Name, s.Status, s.Attribs, s.Lists, s.UpdatedAt = in.Email, in.Name, in.Status, in.Attribs, nil, time.Now().UTC()
+		for _, l := range in.Lists {
+			s.Lists = append(s.Lists, lmList{ID: l, SubscriptionStatus: "confirmed", Status: "active"})
+		}
+	}
+	switch r.Method {
+	case http.MethodGet:
+		f.gets++
+		if f.failGet {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		q := r.URL.Query()
+		var res []*lmSub
+		for _, s := range f.subs {
+			if lid := q.Get("list_id"); lid != "" {
+				in := false
+				for _, l := range s.Lists {
+					in = in || strconv.FormatInt(l.ID, 10) == lid
+				}
+				if !in {
+					continue
+				}
+			}
+			if !matches(q.Get("query"), s) {
+				continue
+			}
+			res = append(res, s)
+		}
+		sort.Slice(res, func(i, j int) bool { return res[i].UpdatedAt.After(res[j].UpdatedAt) })
+		page, _ := strconv.Atoi(q.Get("page"))
+		per, _ := strconv.Atoi(q.Get("per_page"))
+		from, to := min((page-1)*per, len(res)), min(page*per, len(res))
+		write(map[string]any{"total": len(res), "results": res[from:to]})
+	case http.MethodPost:
+		for _, s := range f.subs {
+			if s.Email == in.Email {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+		}
+		f.next++
+		s := &lmSub{ID: f.next, CreatedAt: time.Now().UTC()}
+		set(s)
+		s.Status = "enabled"
+		f.subs[s.ID] = s
+		write(s)
+	case http.MethodPut:
+		var id int64
+		_, _ = fmt.Sscanf(r.URL.Path, "/api/subscribers/%d", &id)
+		set(f.subs[id])
+		write(f.subs[id])
+	}
+}
+
+func matches(q string, s *lmSub) bool {
+	switch {
+	case q == "":
+		return true
+	case strings.HasPrefix(q, "subscribers.id IN ("):
+		for _, p := range strings.Split(strings.TrimSuffix(strings.TrimPrefix(q, "subscribers.id IN ("), ")"), ",") {
+			if p == strconv.FormatInt(s.ID, 10) {
+				return true
+			}
+		}
+		return false
+	case strings.HasPrefix(q, "subscribers.id="):
+		return q == fmt.Sprintf("subscribers.id=%d", s.ID)
+	}
+	return q == "subscribers.email='"+s.Email+"'"
+}
+
+type env struct {
+	t    *testing.T
+	pool *pgxpool.Pool
+	lm   *fakeLM
+	r    *Runner
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	admin := os.Getenv("TEST_DATABASE_URL")
+	if admin == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	ap, err := pgxpool.New(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ap.Close)
+	name := fmt.Sprintf("s_%d", time.Now().UnixNano())
+	if _, err := ap.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(admin)
+	u.Path = "/" + name
+	pool, err := pgxpool.New(ctx, u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+		_, _ = ap.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)")
+	})
+	if err := db.Migrate(ctx, stdlib.OpenDBFromPool(pool)); err != nil {
+		t.Fatal(err)
+	}
+	lm := &fakeLM{subs: map[int64]*lmSub{}}
+	srv := httptest.NewServer(lm)
+	t.Cleanup(srv.Close)
+	e := &env{t: t, pool: pool, lm: lm, r: &Runner{Pool: pool, ListIDs: []int64{1}, BatchSize: 500,
+		Listmonk: &listmonk.Client{BaseURL: srv.URL, User: "u", Password: "p", HTTP: &http.Client{Timeout: 5 * time.Second}}}}
+	return e
+}
+
+func (e *env) exec(q string, args ...any) {
+	e.t.Helper()
+	if _, err := e.pool.Exec(context.Background(), q, args...); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *env) val(q string, args ...any) any {
+	e.t.Helper()
+	var v any
+	if err := e.pool.QueryRow(context.Background(), q, args...).Scan(&v); err != nil {
+		e.t.Fatalf("%s: %v", q, err)
+	}
+	return v
+}
+
+// user заводит пользователя и, если sub != 0, маппинг на подписчика.
+func (e *env) user(id int64, email string, sub int64) {
+	e.t.Helper()
+	e.exec(`INSERT INTO users (user_id, email, created_at, updated_at, version) VALUES ($1, NULLIF($2, ''), now(), now(), 1)`, id, email)
+	if sub != 0 {
+		e.exec(`INSERT INTO listmonk_users (user_id, subscriber_id, email, status, list_ids, consent_pending)
+			VALUES ($1, $2, NULLIF($3, ''), 'enabled', '1', true)`, id, sub, email)
+	}
+}
+
+func (e *env) consent() int {
+	e.t.Helper()
+	n, err := e.r.Consent(context.Background())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return n
+}
+
+func (e *env) watermark(source string) string {
+	return fmt.Sprint(e.val(`SELECT coalesce(to_char(watermark_updated_at AT TIME ZONE 'UTC', 'HH24:MI:SS'), '-') || '/' ||
+		coalesce(watermark_subscriber_id, -1) FROM sync_state WHERE source = $1`, source))
+}
+
+var target = lmList{ID: 1, SubscriptionStatus: "confirmed", Status: "active"}
+
+// Блокировка подписчика или подписки в целевом списке: listmonk_users blocked и задача
+// teyca_block_consent «один раз»; unsubscribed блокировкой не считается; в Teyca ничего не уходит.
+func TestConsentBlocksOnce(t *testing.T) {
+	e := newEnv(t)
+	e.user(1, "a@ok.test", 11)
+	e.user(2, "b@ok.test", 12)
+	e.user(3, "c@ok.test", 13)
+	e.lm.add(11, "a@ok.test", "blocklisted", t0, target)
+	e.lm.add(12, "b@ok.test", "enabled", t0.Add(time.Second), lmList{ID: 1, SubscriptionStatus: "blocklisted", Status: "active"})
+	e.lm.add(13, "c@ok.test", "enabled", t0.Add(2*time.Second), lmList{ID: 1, SubscriptionStatus: "unsubscribed", Status: "active"})
+	if n := e.consent(); n != 3 {
+		t.Fatalf("processed = %d", n)
+	}
+	got := e.val(`SELECT string_agg(user_id || ':' || status || ':' || consent_pending || ':' || (consent_checked_at IS NOT NULL), ',' ORDER BY user_id)
+		FROM listmonk_users`)
+	if got != "1:blocked:false:true,2:blocked:false:true,3:enabled:false:true" {
+		t.Fatalf("listmonk_users = %v", got)
+	}
+	tasks := e.val(`SELECT string_agg(dedupe_key || ':' || (payload->>'status') || ':' || trace_id || ':' || source_event_id, ',' ORDER BY user_id)
+		FROM external_call_outbox WHERE operation = 'teyca_block_consent'`)
+	if tasks != "consent-block:1:blocked:consent-sync:1:11:consent-sync:11,consent-block:2:blocked:consent-sync:2:12:consent-sync:12" {
+		t.Fatalf("tasks = %v", tasks)
+	}
+	// Повторное обнаружение той же блокировки второй задачи не создаёт.
+	e.lm.subs[11].UpdatedAt = t0.Add(time.Hour)
+	if n := e.consent(); n != 1 || e.val(`SELECT count(*) FROM external_call_outbox`) != int64(2) {
+		t.Fatalf("processed = %d, tasks = %v", n, e.val(`SELECT count(*) FROM external_call_outbox`))
+	}
+	if e.watermark(sourceConsent) != "11:00:00/11" {
+		t.Fatalf("watermark = %s", e.watermark(sourceConsent))
+	}
+}
+
+// Закладка — пара (updated_at, id): тот же подписчик с новым updated_at обрабатывается один раз,
+// а не каждый прогон (Python сравнивал только id). Без маппинга и с дублем — пропуск со сдвигом закладки.
+func TestConsentWatermarkPair(t *testing.T) {
+	e := newEnv(t)
+	e.user(1, "a@ok.test", 11)
+	e.user(2, "", 0)
+	e.exec(`INSERT INTO listmonk_users (user_id, subscriber_id, consent_pending) VALUES (2, 21, true)`)
+	e.lm.add(11, "a@ok.test", "enabled", t0, target)
+	e.lm.add(20, "x@ok.test", "enabled", t0.Add(time.Second), target) // без маппинга
+	e.consent()
+	if e.watermark(sourceConsent) != "10:00:01/20" {
+		t.Fatalf("watermark = %s", e.watermark(sourceConsent))
+	}
+	e.lm.subs[11].UpdatedAt = t0.Add(time.Minute)
+	if n := e.consent(); n != 1 || e.watermark(sourceConsent) != "10:01:00/11" {
+		t.Fatalf("processed = %d, watermark = %s", n, e.watermark(sourceConsent))
+	}
+	e.lm.subs[11].UpdatedAt = t0.Add(2 * time.Minute) // подписчик из закладки изменился снова
+	if n := e.consent(); n != 1 || e.watermark(sourceConsent) != "10:02:00/11" {
+		t.Fatalf("processed = %d, watermark = %s", n, e.watermark(sourceConsent))
+	}
+	if n := e.consent(); n != 0 {
+		t.Fatalf("same subscriber processed again: %d", n)
+	}
+}
+
+// Сбой на записи: остановка, закладка — до последнего успешного подписчика.
+func TestConsentStopsOnFailure(t *testing.T) {
+	e := newEnv(t)
+	e.user(1, "a@ok.test", 11)
+	e.user(2, "b@ok.test", 12)
+	e.lm.add(11, "a@ok.test", "enabled", t0, target)
+	e.lm.add(12, "b@ok.test", "enabled", t0.Add(time.Second), target)
+	e.exec(`CREATE FUNCTION boom() RETURNS trigger AS $$ BEGIN IF NEW.user_id = 2 THEN RAISE EXCEPTION 'boom'; END IF;
+		RETURN NEW; END $$ LANGUAGE plpgsql; CREATE TRIGGER boom BEFORE UPDATE ON listmonk_users FOR EACH ROW EXECUTE FUNCTION boom()`)
+	if _, err := e.r.Consent(context.Background()); err == nil {
+		t.Fatal("no error")
+	}
+	if e.watermark(sourceConsent) != "10:00:00/11" {
+		t.Fatalf("watermark = %s", e.watermark(sourceConsent))
+	}
+}
+
+// Выдача Listmonk постраничная: 501 подписчик — два запроса, все учтены.
+func TestUpdatedReadsAllPages(t *testing.T) {
+	e := newEnv(t)
+	for i := int64(1); i <= 501; i++ {
+		e.lm.add(i, fmt.Sprintf("u%d@ok.test", i), "enabled", t0.Add(time.Duration(i)*time.Second), target)
+	}
+	ds, err := e.r.Listmonk.Updated(context.Background(), 1, nil, 0, 1000)
+	if err != nil || len(ds) != 501 || e.lm.gets != 2 || ds[0].ID != 1 || ds[500].ID != 501 {
+		t.Fatalf("deltas = %d, gets = %d, err = %v", len(ds), e.lm.gets, err)
+	}
+	wm := t0.Add(500 * time.Second)
+	if ds, _ := e.r.Listmonk.Updated(context.Background(), 1, &wm, 500, 10); len(ds) != 1 || ds[0].ID != 501 {
+		t.Fatalf("after watermark = %+v", ds)
+	}
+}
+
+// Фаза 1 reconcile: связь по attribs.user_id, иначе по email (ровно один), consent_pending=true, без бонуса;
+// занятый другим маппингом email — без маппинга, закладка сдвигается. Неоднозначный email в users
+// невозможен: там уникальный индекс lower(trim(email)).
+func TestReconcileMapsUnmappedSubscribers(t *testing.T) {
+	e := newEnv(t)
+	e.user(1, "", 0)
+	e.user(2, "B@ok.test", 0)
+	e.user(3, "dup@ok.test", 0)
+	e.user(5, "taken@ok.test", 0)
+	e.user(6, "x@ok.test", 66)
+	e.exec(`UPDATE listmonk_users SET email = 'taken@ok.test' WHERE user_id = 6`)
+	s := e.lm.add(31, "A@ok.test", "enabled", t0, target)
+	s.Attribs = map[string]any{"user_id": "1", "big": json.Number("12345678901234567890")}
+	s = e.lm.add(32, "b@ok.test", "blocklisted", t0.Add(time.Second), target)
+	s.Attribs = map[string]any{"user_id": 99} // такого пользователя нет — по email
+	e.lm.add(33, "dup@ok.test", "enabled", t0.Add(2*time.Second), target)
+	e.lm.add(34, "taken@ok.test", "enabled", t0.Add(3*time.Second), target)
+	e.lm.add(66, "x@ok.test", "enabled", t0.Add(4*time.Second), target)
+	n, err := e.r.Reconcile(context.Background())
+	if err != nil || n != 3 {
+		t.Fatalf("restored = %d, err = %v", n, err)
+	}
+	got := e.val(`SELECT string_agg(user_id || ':' || subscriber_id || ':' || coalesce(email, '-') || ':' || status || ':' ||
+		consent_pending || ':' || list_ids, ',' ORDER BY user_id) FROM listmonk_users`)
+	if got != "1:31:a@ok.test:enabled:true:1,2:32:b@ok.test:blocklisted:true:1,3:33:dup@ok.test:enabled:true:1,6:66:taken@ok.test:enabled:true:1" {
+		t.Fatalf("listmonk_users = %v", got)
+	}
+	if a := e.val(`SELECT attributes->>'big' FROM listmonk_users WHERE user_id = 1`); a != "12345678901234567890" {
+		t.Fatalf("attribs = %v", a)
+	}
+	if e.watermark(sourceReconcile) != "10:00:04/66" || e.val(`SELECT count(*) FROM external_call_outbox`) != int64(0) {
+		t.Fatalf("watermark = %s", e.watermark(sourceReconcile))
+	}
+}
+
+// Фаза 2: подписчик маппинга пропал в Listmonk — создаётся заново со статусом из маппинга (как в проде
+// до Н4), маппинг переписывается и consent_pending=true. Закладка — по user_id, пустой пакет — новый круг.
+func TestReconcileRestoresMissingSubscriber(t *testing.T) {
+	e := newEnv(t)
+	e.user(1, "a@ok.test", 11)
+	e.user(2, "b@ok.test", 500)
+	e.exec(`UPDATE listmonk_users SET status = 'blocked', list_ids = '1,2', attributes = '{"fio":"Ann"}', consent_pending = false
+		WHERE user_id = 2`)
+	e.lm.add(11, "a@ok.test", "enabled", t0, target)
+	e.lm.next = 600
+	n, err := e.r.Reconcile(context.Background())
+	if err != nil || n != 1 {
+		t.Fatalf("restored = %d, err = %v", n, err)
+	}
+	s := e.lm.subs[601]
+	if s == nil || s.Email != "b@ok.test" || s.Status != "blocklisted" || s.Name != "Ann" || len(s.Lists) != 2 {
+		t.Fatalf("restored subscriber = %+v", s)
+	}
+	if got := e.val(`SELECT subscriber_id || ':' || status || ':' || consent_pending FROM listmonk_users WHERE user_id = 2`); got != "601:blocklisted:true" {
+		t.Fatalf("mapping = %v", got)
+	}
+	if e.watermark(sourceConsistency) != "-/2" {
+		t.Fatalf("watermark = %s", e.watermark(sourceConsistency))
+	}
+	if _, err := e.r.Reconcile(context.Background()); err != nil || e.watermark(sourceConsistency) != "-/0" {
+		t.Fatalf("new round: %v, %s", err, e.watermark(sourceConsistency))
+	}
+}
+
+// Listmonk недоступен: фаза 1 пропускает список, фаза 2 — пакет; прогон без ошибки, закладки на месте.
+func TestReconcileListmonkDown(t *testing.T) {
+	e := newEnv(t)
+	e.user(1, "a@ok.test", 11)
+	e.lm.failGet = true
+	if n, err := e.r.Reconcile(context.Background()); err != nil || n != 0 {
+		t.Fatalf("n = %d, err = %v", n, err)
+	}
+	if e.watermark(sourceReconcile) != "-/-1" || e.watermark(sourceConsistency) != "-/-1" {
+		t.Fatalf("watermarks = %s, %s", e.watermark(sourceReconcile), e.watermark(sourceConsistency))
+	}
+	if e.val(`SELECT subscriber_id FROM listmonk_users`) != int64(11) {
+		t.Fatal("mapping changed")
+	}
+}

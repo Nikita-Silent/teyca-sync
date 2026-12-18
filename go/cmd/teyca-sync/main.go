@@ -24,6 +24,7 @@ import (
 	"github.com/Nikita-Silent/teyca-sync/go/internal/listmonk"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/outbox"
+	lmsync "github.com/Nikita-Silent/teyca-sync/go/internal/sync"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/teyca"
 )
 
@@ -97,9 +98,18 @@ func run(args []string, addr string) error {
 			HTTP: &http.Client{Timeout: cfg.ListmonkTimeout}},
 		ConsentBonus: cfg.ConsentBonus,
 	}
+	syncer := &lmsync.Runner{Pool: pool, Listmonk: dispatcher.Listmonk, ListIDs: cfg.ListmonkListIDs, BatchSize: cfg.SyncBatchSize}
 	wctx, stopWorkers := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		lmsync.Loop(wctx, "consent_sync", cfg.ConsentInterval, syncer.Consent)
+	}()
+	go func() {
+		defer wg.Done()
+		lmsync.Loop(wctx, "listmonk_reconcile", cfg.ReconcileInterval, syncer.Reconcile)
+	}()
 	go func() {
 		defer wg.Done()
 		worker.Run(wctx)

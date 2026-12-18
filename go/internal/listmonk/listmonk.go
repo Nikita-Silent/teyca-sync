@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 )
@@ -52,16 +53,20 @@ type State struct {
 }
 
 type listRef struct {
-	ID json.Number `json:"id"`
+	ID                 json.Number `json:"id"`
+	SubscriptionStatus string      `json:"subscription_status"`
+	Status             string      `json:"status"`
 }
 
 type subscriber struct {
-	ID      json.Number     `json:"id"`
-	Email   string          `json:"email"`
-	Name    string          `json:"name"`
-	Status  string          `json:"status"`
-	Lists   []listRef       `json:"lists"`
-	Attribs json.RawMessage `json:"attribs"`
+	ID        json.Number     `json:"id"`
+	Email     string          `json:"email"`
+	Name      string          `json:"name"`
+	Status    string          `json:"status"`
+	Lists     []listRef       `json:"lists"`
+	Attribs   json.RawMessage `json:"attribs"`
+	CreatedAt *time.Time      `json:"created_at"`
+	UpdatedAt *time.Time      `json:"updated_at"`
 }
 
 func (s *subscriber) id() (int64, bool) {
@@ -327,6 +332,152 @@ func subscriberName(attribs map[string]any, email string) string {
 
 func orEmpty(m map[string]any) map[string]any {
 	if m == nil {
+		return map[string]any{}
+	}
+	return m
+}
+
+// Delta — подписчик для consent-sync и reconcile (SubscriberDelta в Python).
+type Delta struct {
+	ID        int64
+	Status    string // enabled | blocklisted
+	ListIDs   []int64
+	UpdatedAt time.Time
+	Email     string
+	Attribs   map[string]any // числа — json.Number
+	// ListStatuses — статус подписки в списке: subscription_status важнее статуса самого списка.
+	ListStatuses map[int64]string
+}
+
+// Updated — get_updated_subscribers (listmonk.py:899-962): все подписчики списка (П1: полный обход,
+// как в проде), после закладки (updated_at, id), по возрастанию пары, не больше limit.
+func (c *Client) Updated(ctx context.Context, listID int64, wmTime *time.Time, wmID int64, limit int) ([]Delta, error) {
+	subs, err := c.all(ctx, "subscribers", listID, "")
+	if err != nil {
+		return nil, err
+	}
+	out := []Delta{}
+	for _, s := range subs {
+		id, ok := s.id()
+		status := normalizeStatus(s.Status)
+		if !ok || status == "" {
+			continue
+		}
+		at := time.Time{} // datetime.min: без дат подписчик идёт первым
+		switch {
+		case s.UpdatedAt != nil:
+			at = s.UpdatedAt.UTC()
+		case s.CreatedAt != nil:
+			at = s.CreatedAt.UTC()
+		}
+		if wmTime != nil && (at.Before(*wmTime) || at.Equal(*wmTime) && id <= wmID) {
+			continue
+		}
+		d := Delta{ID: id, Status: status, UpdatedAt: at, Email: s.Email, ListIDs: []int64{}, ListStatuses: map[int64]string{}}
+		for _, l := range s.Lists {
+			n, err := strconv.ParseInt(l.ID.String(), 10, 64)
+			if err != nil {
+				continue
+			}
+			d.ListIDs = append(d.ListIDs, n)
+			if st := strings.TrimSpace(l.SubscriptionStatus); st != "" {
+				d.ListStatuses[n] = st
+			} else if st := strings.TrimSpace(l.Status); st != "" {
+				d.ListStatuses[n] = st
+			}
+		}
+		d.Attribs = decodeAttribs(s.Attribs)
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.Before(out[j].UpdatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out[:min(len(out), max(1, limit))], nil
+}
+
+// Existing — get_subscriber_states_by_ids: какие из id есть в Listmonk, одним запросом с постраничной выборкой.
+// Подписчик без статуса считается отсутствующим, как в Python.
+func (c *Client) Existing(ctx context.Context, ids []int64) (map[int64]bool, error) {
+	out := map[int64]bool{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	subs, err := c.all(ctx, "subscribers_by_ids", 0, "subscribers.id IN ("+strings.Join(parts, ",")+")")
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range subs {
+		if id, ok := s.id(); ok && normalizeStatus(s.Status) != "" {
+			out[id] = true
+		}
+	}
+	return out, nil
+}
+
+// Restore — restore_subscriber (listmonk.py:797-874): создать подписчика (409 — обновить найденного по email)
+// и выставить желаемый статус. Пока нет Н4, пропавших подписчиков восстанавливаем, как в проде.
+func (c *Client) Restore(ctx context.Context, email string, listIDs []int64, attribs map[string]any, desired string) (State, error) {
+	if strings.TrimSpace(email) == "" {
+		return State{}, diag.Safef("listmonk: cannot restore subscriber without email")
+	}
+	st, err := c.Upsert(ctx, email, listIDs, attribs, nil)
+	if err != nil {
+		return State{}, err
+	}
+	target := normalizeStatus(desired)
+	if target == "" {
+		return st, nil
+	}
+	sub, err := c.byQuery(ctx, "subscriber_by_id", fmt.Sprintf("subscribers.id=%d", st.ID))
+	if err != nil || sub == nil {
+		return st, err
+	}
+	if err := c.update(ctx, sub, sub.Email, sub.Name, decodeAttribs(sub.Attribs), normalizeLists(listIDs), target); err != nil {
+		return State{}, err
+	}
+	return c.state(ctx, st.ID, target, listIDs)
+}
+
+// all — GET /api/subscribers постранично по 500, как SDK subscribers(): order_by=updated_at DESC.
+func (c *Client) all(ctx context.Context, action string, listID int64, query string) ([]subscriber, error) {
+	var out []subscriber
+	for page := 1; ; page++ {
+		q := url.Values{"page": {strconv.Itoa(page)}, "per_page": {"500"}, "order_by": {"updated_at"}, "order": {"DESC"}}
+		if listID != 0 {
+			q.Set("list_id", strconv.FormatInt(listID, 10))
+		}
+		if query != "" {
+			q.Set("query", query)
+		}
+		var resp struct {
+			Data struct {
+				Total   int          `json:"total"`
+				Results []subscriber `json:"results"`
+			} `json:"data"`
+		}
+		if err := c.do(ctx, action, http.MethodGet, "/api/subscribers?"+q.Encode(), nil, &resp); err != nil {
+			return nil, err
+		}
+		out = append(out, resp.Data.Results...)
+		if 500*page >= resp.Data.Total || len(resp.Data.Results) == 0 {
+			return out, nil
+		}
+	}
+}
+
+// decodeAttribs — атрибуты с json.Number; не объект — как _extract_attributes: атрибутов нет.
+func decodeAttribs(raw json.RawMessage) map[string]any {
+	m := map[string]any{}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&m); err != nil || m == nil {
 		return map[string]any{}
 	}
 	return m
