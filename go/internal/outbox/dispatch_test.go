@@ -737,3 +737,39 @@ func TestResultWriteLockOrderMatchesInbox(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+// Слот денежного PUT резервируется перед CAS; если пока ждали блокировку users окно сменилось,
+// PUT не уходит (ветка «не ушёл»), журнал снова pending, повтор доходит до конца с одним PUT.
+func TestBudgetWindowPassedWhileWaitingForLock(t *testing.T) {
+	e := newEnv(t)
+	e.d.Budget.Limits = teyca.Limits{2, 100, 100, 100}
+	e.s.card = `{"visits":1}`
+	ctx := context.Background()
+	e.s.handle = func(w http.ResponseWriter, r *http.Request, c call) bool {
+		if r.Method == http.MethodGet && e.s.count("GET", "") == 1 { // inbox держит users 1,1 с
+			tx, err := e.pool.Begin(ctx)
+			if err == nil {
+				_, err = tx.Exec(ctx, `SELECT 1 FROM users WHERE user_id = 1 FOR UPDATE`)
+			}
+			if err != nil {
+				t.Error(err)
+				return false
+			}
+			go func() { time.Sleep(1100 * time.Millisecond); _ = tx.Rollback(ctx) }()
+		}
+		return false
+	}
+	e.merge(0, map[string]any{"visits": 3})
+	e.runOnce()
+	if n := e.s.count("PUT", ""); n != 0 || e.state("merge_sums:1") != statePending {
+		t.Fatalf("PUT = %d, journal = %s", n, e.state("merge_sums:1"))
+	}
+	for range 2 { // GET и PUT сумм, затем key2 в следующем окне
+		time.Sleep(1100 * time.Millisecond)
+		e.exec(`UPDATE external_call_outbox SET next_retry_at = NULL`)
+		e.runOnce()
+	}
+	if e.s.find("PUT", "visits").body != `{"visits":4}` || e.s.count("PUT", "") != 2 || e.val(`SELECT status FROM external_call_outbox`) != "done" {
+		t.Fatalf("calls = %+v", e.s.calls)
+	}
+}

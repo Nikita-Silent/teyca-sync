@@ -169,6 +169,10 @@ func isStale(ctx context.Context, q interface {
 }
 
 func (h *Handler) handleDelete(ctx context.Context, tx pgx.Tx, ev event) (*int64, error) {
+	// Сначала строка users, как у записи результата outbox (users → прочие строки): иначе встречный deadlock.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE user_id = $1 FOR UPDATE`, ev.userID); err != nil {
+		return nil, err
+	}
 	var sub *int64
 	err := tx.QueryRow(ctx, `SELECT subscriber_id FROM listmonk_users WHERE user_id = $1`, ev.userID).Scan(&sub)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {

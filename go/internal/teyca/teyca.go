@@ -153,29 +153,36 @@ type Budget struct {
 	Limits Limits
 }
 
-// Reserve атомарно резервирует n вызовов во всех окнах или возвращает *BusyError.
-func (b *Budget) Reserve(ctx context.Context, n int) error {
-	return pgx.BeginFunc(ctx, b.Pool, func(tx pgx.Tx) error {
-		now := time.Now().UTC()
-		var retry time.Duration
-		used := [4]int{}
-		rolled := [4]bool{}
+// Reserve атомарно резервирует n вызовов во всех окнах или возвращает *BusyError. Возвращает,
+// до какого момента резерв относится к текущим окнам: вызов после него учтён не в своём окне.
+func (b *Budget) Reserve(ctx context.Context, n int) (time.Time, error) {
+	var until time.Time
+	err := pgx.BeginFunc(ctx, b.Pool, func(tx pgx.Tx) error {
+		var start [4]time.Time
+		var used [4]int
 		for i, w := range windows {
 			if _, err := tx.Exec(ctx, `INSERT INTO teyca_call_budget (window_kind, window_start, used_count, updated_at)
-				VALUES ($1, $2, 0, $2) ON CONFLICT (window_kind) DO NOTHING`, w.kind, now); err != nil {
+				VALUES ($1, now(), 0, now()) ON CONFLICT (window_kind) DO NOTHING`, w.kind); err != nil {
 				return err
 			}
-			var start time.Time
 			if err := tx.QueryRow(ctx, `SELECT window_start, used_count FROM teyca_call_budget WHERE window_kind = $1 FOR UPDATE`,
-				w.kind).Scan(&start, &used[i]); err != nil {
+				w.kind).Scan(&start[i], &used[i]); err != nil {
 				return err
 			}
-			end := start.Add(w.dur)
+		}
+		now := time.Now().UTC() // после блокировок: ожидание не сдвигает окна в прошлое
+		var retry time.Duration
+		var rolled [4]bool
+		for i, w := range windows {
+			end := start[i].Add(w.dur)
 			if !now.Before(end) {
 				rolled[i], used[i], end = true, 0, now.Add(w.dur)
 			}
 			if used[i]+n > b.Limits[i] {
 				retry = max(retry, end.Sub(now))
+			}
+			if i == 0 || end.Before(until) {
+				until = end
 			}
 		}
 		if retry > 0 {
@@ -190,6 +197,7 @@ func (b *Budget) Reserve(ctx context.Context, n int) error {
 		}
 		return nil
 	})
+	return until, err
 }
 
 // Remaining — грубый остаток по самому узкому окну без блокировок (для решения, брать ли задачи).

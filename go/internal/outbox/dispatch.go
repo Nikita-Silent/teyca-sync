@@ -275,7 +275,7 @@ func (d *Dispatcher) saveProgress(ctx context.Context, c claim) error {
 
 // callTeyca: резерв бюджета → проверка токена → вызов. Для идемпотентных PUT ошибка — обычный повтор.
 func (d *Dispatcher) callTeyca(ctx context.Context, c claim, call func() error) error {
-	if err := d.Budget.Reserve(ctx, 1); err != nil {
+	if _, err := d.Budget.Reserve(ctx, 1); err != nil {
 		return err
 	}
 	if err := d.guard(ctx, c); err != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -22,8 +23,9 @@ const (
 	stateNeedsReview = "needs_review"
 )
 
-// errNotSent — денежный запрос не отправлен: перед HTTP захват или попытка оказались не нашими.
-var errNotSent = errors.New("money request skipped: claim or attempt changed")
+// errNotSent — денежный запрос не отправлен: перед HTTP захват или попытка оказались не нашими
+// либо окно бюджета, в котором зарезервирован слот, уже закончилось.
+var errNotSent = errors.New("money request skipped: claim, attempt or budget window changed")
 
 // errJournalMoved — CAS pending→sending не прошёл при сохранённом захвате: журнал сменили.
 var errJournalMoved = errors.New("journal state changed")
@@ -36,7 +38,8 @@ type moneyStep struct {
 	pythonFlag bool
 	// amount — известная заранее сумма (бонус): пишется в строку уже при создании (Н1). nil — станет известна в prepare.
 	amount any
-	// prepare делает всё, что нужно до смены состояния: резерв бюджета, чтение карты. Возвращает amount.
+	// prepare делает всё, что нужно до смены состояния (чтение карты) и возвращает amount.
+	// Слот бюджета на сам денежный вызов резервирует runMoneyStep.
 	prepare func(ctx context.Context) (any, error)
 	send    func(ctx context.Context, amount any) error
 }
@@ -61,6 +64,11 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 	amount, err := s.prepare(ctx)
 	if err != nil {
 		return err // состояние не менялось, вызова не было
+	}
+	// Слот — как можно ближе к отправке. Окно сменилось, пока ждали блокировок, — запрос не уходит.
+	until, err := d.Budget.Reserve(ctx, 1)
+	if err != nil {
+		return err
 	}
 	amountJSON, err := json.Marshal(amount)
 	if err != nil {
@@ -113,7 +121,7 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 	switch {
 	case sendErr != nil: // проверка не удалась — запрос не отправлялся
 		sendErr = errors.Join(errNotSent, sendErr)
-	case !live:
+	case !live, !time.Now().Before(until):
 		sendErr = errNotSent
 	default:
 		sendErr = s.send(ctx, amount)

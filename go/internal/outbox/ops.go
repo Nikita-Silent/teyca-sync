@@ -123,7 +123,7 @@ func (d *Dispatcher) mergeFinalize(ctx context.Context, c claim) error {
 		amount := json.Number(pynum.Canonical(bonus))
 		if err := d.runMoneyStep(ctx, c, moneyStep{
 			key: fmt.Sprintf("merge:%d", c.UserID), reason: "merge_old_db", pythonFlag: true, amount: amount,
-			prepare: func(ctx context.Context) (any, error) { return amount, d.Budget.Reserve(ctx, 1) },
+			prepare: func(context.Context) (any, error) { return amount, nil },
 			send: func(ctx context.Context, _ any) error {
 				return d.Teyca.AccrueBonus(ctx, c.UserID, pyFloat(bonus))
 			},
@@ -211,8 +211,8 @@ func (d *Dispatcher) oldSums(ctx context.Context, c claim, phone *string) (map[s
 // sumsTarget читает карту и считает абсолютные значения «Teyca + старая база» точно, без float.
 // Поля нет в ответе — ошибка: без текущего значения PUT затёр бы данные Teyca.
 func (d *Dispatcher) sumsTarget(ctx context.Context, c claim, old map[string]*big.Rat) (any, error) {
-	// Каждый вызов резервируется в окне, где он уходит: GET — сейчас, PUT — после GET, перед CAS.
-	if err := d.Budget.Reserve(ctx, 1); err != nil {
+	// GET резервируется здесь, слот PUT — в runMoneyStep перед CAS.
+	if _, err := d.Budget.Reserve(ctx, 1); err != nil {
 		return nil, err
 	}
 	if err := d.guard(ctx, c); err != nil {
@@ -247,7 +247,7 @@ func (d *Dispatcher) sumsTarget(ctx context.Context, c claim, old map[string]*bi
 		}
 		target[f] = json.Number(pynum.Canonical(sum))
 	}
-	return target, d.Budget.Reserve(ctx, 1) // слот PUT; занят — повтор, состояние журнала не менялось
+	return target, nil
 }
 
 // cardNumber — число карты: JSON-число, строка с числом, null или пустая строка (= 0).

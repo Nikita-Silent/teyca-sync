@@ -6,19 +6,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/db"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/outbox"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/teyca"
 )
 
 // freshPool создаёт пустую базу на сервере TEST_DATABASE_URL; migrate — накатить схему.
@@ -482,5 +488,46 @@ func TestMergeWithOwnerOldSchema(t *testing.T) {
 	if got := e.val(`SELECT (payload->'old_sums')::text || '|' || (payload->>'old_bonus_value') FROM external_call_outbox
 		WHERE dedupe_key = 'merge-finalize:1'`); got != `{"summ": null, "visits": 7, "summ_all": null, "visits_all": null}|150` {
 		t.Fatalf("merge payload = %v", got)
+	}
+}
+
+// DELETE берёт users раньше зависимых строк — тот же порядок, что у записи результата outbox
+// (users, задача, listmonk_users). Встречное завершение блокировки email не даёт deadlock.
+func TestDeleteLockOrderWithOutboxBlock(t *testing.T) {
+	e := newEnv(t, "")
+	ctx := context.Background()
+	e.push("CREATE", map[string]any{"user_id": 1, "email": "a@ok.test"}, t0, t0)
+	e.run()
+	e.exec(`INSERT INTO listmonk_users (user_id, subscriber_id, consent_pending) VALUES (1, 77, false)`)
+	e.exec(`DELETE FROM external_call_outbox`)
+	err := pgx.BeginFunc(ctx, e.pool, func(tx pgx.Tx) error {
+		return outbox.EnqueueLatest(ctx, tx, outbox.Task{Operation: outbox.OpTeycaBlockInvalidEmail,
+			DedupeKey: outbox.KeyInvalidEmailBlock(1), UserID: 1, Payload: map[string]any{"status": "blocked"}})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// DELETE держит строку listmonk_users секунду: диспетчер успевает дойти до записи результата.
+	e.exec(`CREATE FUNCTION slow() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(1); RETURN OLD; END $$ LANGUAGE plpgsql;
+		CREATE TRIGGER slow AFTER DELETE ON listmonk_users FOR EACH ROW EXECUTE FUNCTION slow()`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, `{}`) }))
+	defer srv.Close()
+	d := &outbox.Dispatcher{Pool: e.pool, OldDB: oldb.New(""),
+		Teyca:  &teyca.Client{BaseURL: srv.URL, Token: "t", HTTP: &http.Client{Timeout: 5 * time.Second}},
+		Budget: &teyca.Budget{Pool: e.pool, Limits: teyca.Limits{100, 100, 100, 100}}}
+	e.push("DELETE", map[string]any{"user_id": 1}, t0.Add(time.Minute), t0.Add(time.Minute))
+	inboxErr := make(chan error, 1)
+	go func() { _, err := e.w.RunOnce(ctx); inboxErr <- err }()
+	time.Sleep(200 * time.Millisecond)
+	if _, err := d.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-inboxErr; err != nil {
+		t.Fatal(err)
+	}
+	got := e.val(`SELECT (SELECT string_agg(status || ':' || coalesce(last_error, ''), ',') FROM webhook_inbox WHERE event_type = 'DELETE')
+		|| '|' || (SELECT status || ':' || coalesce(last_error, '') FROM external_call_outbox WHERE operation = 'teyca_block_invalid_email')`)
+	if got != "done:|done:" {
+		t.Fatalf("inbox|outbox = %v", got)
 	}
 }
