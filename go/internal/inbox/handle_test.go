@@ -242,7 +242,7 @@ func TestEmailConflict(t *testing.T) {
 func TestMergeEnqueuedWithoutSummingUsers(t *testing.T) {
 	oldPool, oldURL := freshPool(t, false)
 	if _, err := oldPool.Exec(context.Background(), `CREATE TABLE users (phone text, balance bigint, summ numeric, summ_all text, check_count int);
-		INSERT INTO users VALUES ('+7 (900) 123-45-67', 12345, 1000.50, '+0012.50', 4)`); err != nil {
+		INSERT INTO users VALUES ('+7 (900) 123-45-67', 12345, 1000.50, '+0012.50', 4), ('+7 (900) 000-00-02', NULL, NULL, '1e-002', NULL)`); err != nil {
 		t.Fatal(err)
 	}
 	e := newEnv(t, oldURL)
@@ -256,6 +256,12 @@ func TestMergeEnqueuedWithoutSummingUsers(t *testing.T) {
 		if !strings.Contains(p, want) {
 			t.Fatalf("merge payload %s lacks %s", p, want)
 		}
+	}
+	// Экспонента с ведущими нулями — как float('1e-002') в Python.
+	e.push("CREATE", map[string]any{"user_id": 2, "email": "b@ok.test", "phone": "89000000002"}, t0, t0)
+	e.run()
+	if got := e.val(`SELECT payload->'old_sums'->>'summ_all' FROM external_call_outbox WHERE dedupe_key = 'merge-finalize:2'`); got != "0.01" {
+		t.Fatalf("old_sums.summ_all = %v", got)
 	}
 	// После merge_log история больше не читается и задача не ставится заново.
 	e.exec(`DELETE FROM external_call_outbox; INSERT INTO merge_log (user_id) VALUES (1)`)

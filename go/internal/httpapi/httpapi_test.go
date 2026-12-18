@@ -142,9 +142,13 @@ func TestInsertSurvivesClientDisconnect(t *testing.T) {
 }
 
 func TestLogIDHidesArbitraryHeaders(t *testing.T) {
-	for in, want := range map[string]string{"ev-1:2.3_A": "ev-1:2.3_A", "a@b.c": "invalid", "x y": "invalid",
-		strings.Repeat("a", 129): "invalid"} {
-		if got := logID(in); got != want {
+	u := "1b4e28ba-2fa1-41d2-883f-0016d3cca427"
+	if logID(u) != u {
+		t.Fatalf("uuid must stay: %s", logID(u))
+	}
+	for _, in := range []string{"79001234567", "a@b.c", "tok-abc-123", strings.Repeat("a", 4096)} {
+		got := logID(in)
+		if !strings.HasPrefix(got, "h:") || len(got) != 18 || strings.Contains(got, in) || logID(in) != got {
 			t.Errorf("%q → %q", in, got)
 		}
 	}

@@ -1,7 +1,9 @@
 package pynum
 
 import (
+	"errors"
 	"math/big"
+	"strings"
 	"testing"
 )
 
@@ -48,15 +50,21 @@ func TestJSONInt(t *testing.T) {
 
 func TestDecimalCanonical(t *testing.T) {
 	for in, want := range map[string]string{"+0012.50": "12.5", " -7 ": "-7", "1_000.25": "1000.25", ".5": "0.5",
-		"1.": "1", "1e2": "100", "2.5e-3": "0.0025", "100000000000000000000.01": "100000000000000000000.01"} {
-		r, ok := Decimal(in)
-		if !ok || Canonical(r) != want {
-			t.Errorf("%q → %v %v, want %s", in, r, ok, want)
+		"1.": "1", "1e2": "100", "2.5e-3": "0.0025", "100000000000000000000.01": "100000000000000000000.01",
+		"1e-002": "0.01", "5E+0002": "500", "1e-100": "0." + strings.Repeat("0", 99) + "1", "0e-0001": "0"} {
+		r, ok, err := Decimal(in)
+		if !ok || err != nil || Canonical(r) != want {
+			t.Errorf("%q → %v %v %v, want %s", in, r, ok, err, want)
 		}
 	}
-	for _, s := range []string{"inf", "nan", "0x1p3", "1/3", "1e999", "abc", "", "1__0"} {
-		if _, ok := Decimal(s); ok {
-			t.Errorf("%q must be rejected", s)
+	for _, s := range []string{"inf", "nan", "0x1p3", "1/3", "abc", "", "1__0", strings.Repeat("1", 65)} {
+		if _, ok, err := Decimal(s); ok || err != nil {
+			t.Errorf("%q must be not-a-number", s)
+		}
+	}
+	for _, s := range []string{"1e101", "1e-101", "1e99999999999999999999"} {
+		if _, _, err := Decimal(s); !errors.Is(err, ErrRange) {
+			t.Errorf("%q: want ErrRange, got %v", s, err)
 		}
 	}
 	if got := Canonical(big.NewRat(1, 40)); got != "0.025" {

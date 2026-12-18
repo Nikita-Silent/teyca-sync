@@ -76,6 +76,7 @@ func TestUnsupportedTypeIsError(t *testing.T) {
 		{"summ numeric", "'NaN'"},
 		{"summ double precision", "'Infinity'"},
 		{"bonus numeric", "1e30"}, // рубли за пределами точного float64
+		{"summ text", "'1e200'"},  // число, но вне поддерживаемого диапазона — ошибка, а не «нет значения»
 	} {
 		r := oldDB(t, "phone text, "+c.ddl, "INSERT INTO users VALUES ('9001112233', "+c.val+")")
 		if _, err := r.Get(context.Background(), ptr("9001112233")); err == nil || !strings.Contains(err.Error(), strings.Fields(c.ddl)[0]) {

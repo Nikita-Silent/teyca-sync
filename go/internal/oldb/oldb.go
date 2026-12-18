@@ -271,7 +271,10 @@ func toRat(v any) (*ratValue, error) {
 		}
 		s = dv.(string)
 	case string: // float(str) в Python; не число — None. В payload — каноничная запись («+012.50» → 12.5).
-		r, ok := pynum.Decimal(x)
+		r, ok, err := pynum.Decimal(x)
+		if err != nil {
+			return nil, err
+		}
 		if !ok {
 			return nil, nil
 		}

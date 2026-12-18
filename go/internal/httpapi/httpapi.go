@@ -3,13 +3,16 @@ package httpapi
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -155,14 +158,26 @@ func (o Options) webhook(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-var safeIDRE = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+// logKey — ключ отпечатков внешних ID на время жизни процесса: без него телефон в X-Event-Id
+// восстанавливался бы перебором по хэшу.
+var logKey = func() []byte {
+	k := make([]byte, 32)
+	_, _ = rand.Read(k)
+	return k
+}()
 
-// logID — внешний ID для логов: заголовок задаёт клиент, в лог он идёт, только если похож на ID.
+// logID — внешний ID для логов. Заголовок задаёт клиент, и в нём могут быть персональные данные,
+// поэтому в лог идёт UUID как есть (его выдаём и мы), а прочее — только отпечаток HMAC.
+// В inbox и для дедупликации значение хранится как есть, как в Python.
 func logID(s string) string {
-	if safeIDRE.MatchString(s) {
-		return s
+	if len(s) == 36 {
+		if _, err := uuid.Parse(s); err == nil {
+			return s
+		}
 	}
-	return "invalid"
+	m := hmac.New(sha256.New, logKey)
+	m.Write([]byte(s))
+	return "h:" + hex.EncodeToString(m.Sum(nil)[:8])
 }
 
 func headerOrRandom(r *http.Request, name string) string {

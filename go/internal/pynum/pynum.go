@@ -3,6 +3,7 @@
 package pynum
 
 import (
+	"errors"
 	"math/big"
 	"regexp"
 	"strconv"
@@ -13,10 +14,18 @@ var (
 	pyIntRE     = regexp.MustCompile(`^[+-]?\d+(?:_\d+)*$`)
 	pydIntRE    = regexp.MustCompile(`^[+-]?\d+(?:_\d+)*(?:\.0+)?$`)
 	jsonNumRE   = regexp.MustCompile(`^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$`)
-	pyDecimalRE = regexp.MustCompile(`^[+-]?(?:\d+(?:_\d+)*(?:\.(?:\d+(?:_\d+)*)?)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d{1,2})?$`)
+	pyDecimalRE = regexp.MustCompile(`^[+-]?(?:\d+(?:_\d+)*(?:\.(?:\d+(?:_\d+)*)?)?|\.\d+(?:_\d+)*)(?:[eE]([+-]?\d+))?$`)
 )
 
-const maxLen = 64
+const (
+	maxLen = 64
+	// maxExp — допустимая величина десятичной экспоненты: дальше точная запись слишком длинна
+	// (и у float в Python это уже inf или потеря значения).
+	maxExp = 100
+)
+
+// ErrRange — синтаксически верное число вне поддерживаемого диапазона (не путать с «не число»).
+var ErrRange = errors.New("number out of supported range")
 
 // Int — int(str) в Python: пробелы по краям, знак, цифры с одиночными «_». «1.0» — нет. Только int64.
 func Int(s string) (int64, bool) {
@@ -45,8 +54,11 @@ func PydanticInt(s string) (int64, bool) {
 // JSONInt — JSON-число, которое точно равно целому int64 (123.0, 1e3, 0e99999 → 0).
 // Python идёт через float и округляет больше 2^53; здесь точно, без больших чисел.
 func JSONInt(s string) (int64, bool) {
+	if len(s) > maxLen {
+		return 0, false
+	}
 	m := jsonNumRE.FindStringSubmatch(s)
-	if len(s) > maxLen || m == nil {
+	if m == nil {
 		return 0, false
 	}
 	digits := strings.TrimLeft(m[2]+m[3], "0")
@@ -56,7 +68,7 @@ func JSONInt(s string) (int64, bool) {
 	exp := -len(m[3])
 	if m[4] != "" {
 		e, err := strconv.Atoi(m[4])
-		if err != nil || e > 100 || e < -100 { // ненулевая мантисса с такой экспонентой не целое int64
+		if err != nil || e > maxExp || e < -maxExp { // ненулевая мантисса с такой экспонентой не целое int64
 			return 0, false
 		}
 		exp += e
@@ -74,14 +86,25 @@ func JSONInt(s string) (int64, bool) {
 	return n, err == nil
 }
 
-// Decimal — float(str) в Python, но точно: десятичная запись, «_», экспонента до двух цифр.
-// inf/nan, hex и дроби «a/b» — нет.
-func Decimal(s string) (*big.Rat, bool) {
+// Decimal — float(str) в Python, но точно: десятичная запись, «_», экспонента (в том числе «1e-002»).
+// ok=false — не число (inf/nan, hex, «a/b», мусор): у Python это тоже не значение.
+// ErrRange — число, но экспонента больше maxExp по величине.
+func Decimal(s string) (r *big.Rat, ok bool, err error) {
 	s = strings.TrimSpace(s)
-	if len(s) > maxLen || !pyDecimalRE.MatchString(s) {
-		return nil, false
+	if len(s) > maxLen {
+		return nil, false, nil
 	}
-	return new(big.Rat).SetString(strings.ReplaceAll(s, "_", ""))
+	m := pyDecimalRE.FindStringSubmatch(s)
+	if m == nil {
+		return nil, false, nil
+	}
+	if m[1] != "" {
+		if e, err := strconv.Atoi(m[1]); err != nil || e > maxExp || e < -maxExp {
+			return nil, false, ErrRange
+		}
+	}
+	r, ok = new(big.Rat).SetString(strings.ReplaceAll(s, "_", ""))
+	return r, ok, nil
 }
 
 // Canonical — точная каноничная десятичная запись (годится как JSON number): «+0012.50» → «12.5».
