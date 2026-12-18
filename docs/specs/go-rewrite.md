@@ -379,7 +379,7 @@ GitHub Actions, **только self-hosted раннер** (`runs-on: [self-hoste
 - `gofmt -l`;
 - `go vet`;
 - `golangci-lint` с закреплённой версией: `unused`, `unparam`, `staticcheck`, `errcheck`;
-- `deadcode -test`;
+- `deadcode` без `-test` (код, нужный только тестам, — мёртвый), находки роняют шаг;
 - `govulncheck`;
 - `go test -race -count=1` на Postgres 18, как в проде (ответ на В8).
 
