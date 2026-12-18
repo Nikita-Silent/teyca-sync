@@ -239,8 +239,8 @@ func TestEmailConflict(t *testing.T) {
 
 func TestMergeEnqueuedWithoutSummingUsers(t *testing.T) {
 	oldPool, oldURL := freshPool(t, false)
-	if _, err := oldPool.Exec(context.Background(), `CREATE TABLE users (phone text, balance bigint, summ double precision, check_count int);
-		INSERT INTO users VALUES ('+7 (900) 123-45-67', 12345, 1000, 4)`); err != nil {
+	if _, err := oldPool.Exec(context.Background(), `CREATE TABLE users (phone text, balance bigint, summ numeric, check_count int);
+		INSERT INTO users VALUES ('+7 (900) 123-45-67', 12345, 1000.50, 4)`); err != nil {
 		t.Fatal(err)
 	}
 	e := newEnv(t, oldURL)
@@ -250,7 +250,7 @@ func TestMergeEnqueuedWithoutSummingUsers(t *testing.T) {
 		t.Fatalf("users.summ = %v, want Teyca value only (В2)", got)
 	}
 	p := e.val(`SELECT payload::text FROM external_call_outbox WHERE dedupe_key = 'merge-finalize:1'`).(string)
-	for _, want := range []string{`"old_bonus_value": 123`, `"summ": 1000`, `"visits": 4`, `"bonus_done": false`, `"merge_key2_value": "merge `} {
+	for _, want := range []string{`"old_bonus_value": 123`, `"summ": 1000.50`, `"visits": 4`, `"bonus_done": false`, `"merge_key2_value": "merge `} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("merge payload %s lacks %s", p, want)
 		}
@@ -315,15 +315,105 @@ func TestInsertDedupesBySourceEventID(t *testing.T) {
 	}
 }
 
-func TestStaleClaimReleasedWhenIdle(t *testing.T) {
+func TestReaperRunsDespiteBacklog(t *testing.T) {
 	e := newEnv(t, "")
-	id := e.push("CREATE", map[string]any{"user_id": 1}, t0, t0)
-	e.exec(`UPDATE webhook_inbox SET status = 'processing', locked_by = 'dead-worker', locked_at = now() - interval '10 minutes' WHERE id = $1`, id)
-	if worked, err := e.w.RunOnce(context.Background()); worked || err != nil {
-		t.Fatalf("RunOnce = %v, %v", worked, err)
+	stuck := e.push("CREATE", map[string]any{"user_id": 1}, t0, t0)
+	e.exec(`UPDATE webhook_inbox SET status = 'processing', locked_by = 'dead-worker', locked_at = now() - interval '10 minutes' WHERE id = $1`, stuck)
+	for i := range 3 {
+		e.push("CREATE", map[string]any{"user_id": 10 + i}, t0, t0.Add(time.Duration(i+1)*time.Second))
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { e.w.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(10 * time.Second)
+	for e.val(`SELECT count(*) FROM webhook_inbox WHERE status <> 'done'`) != int64(0) {
+		if time.Now().After(deadline) {
+			t.Fatalf("stuck claim not released while backlog was processed")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestLockWaitBoundedOnShutdown(t *testing.T) {
+	e := newEnv(t, "")
+	ctx := context.Background()
+	conn, err := e.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	tx, _ := conn.Begin(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(1)`); err != nil {
+		t.Fatal(err)
+	}
+	id := e.push("UPDATE", map[string]any{"user_id": 1}, t0, t0)
+	e.exec(`UPDATE webhook_inbox SET attempts = 1 WHERE id = $1`, id) // повтор ждёт блокировку
+	old := eventTimeout
+	eventTimeout = 500 * time.Millisecond
+	defer func() { eventTimeout = old }()
+	rctx, cancel := context.WithCancel(ctx)
+	time.AfterFunc(100*time.Millisecond, cancel) // SIGTERM во время ожидания блокировки
+	start := time.Now()
+	if _, err := e.w.RunOnce(rctx); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("RunOnce took %v", d)
+	}
+	if got := e.val(`SELECT status || '/' || last_error FROM webhook_inbox WHERE id = $1`, id); got != "failed/lock: timeout" {
+		t.Fatalf("row = %v", got)
+	}
+}
+
+func TestPythonNumbersReachUsersAndOutbox(t *testing.T) {
+	e := newEnv(t, "")
+	e.push("CREATE", map[string]any{"user_id": 1, "email": "a@ok.test", "bonus": "+2", "visits": 12.0}, t0, t0)
 	e.run()
-	if got := e.val(`SELECT status FROM webhook_inbox WHERE id = $1`, id); got != "done" {
-		t.Fatalf("status = %v", got)
+	if got := e.val(`SELECT bonus::text || '/' || visits FROM users WHERE user_id = 1`); got != "2/12" {
+		t.Fatalf("users = %v", got)
+	}
+	if got := e.val(`SELECT (payload->'attributes'->>'bonus') || '/' || (payload->'attributes'->>'visits') FROM external_call_outbox
+		WHERE dedupe_key = 'listmonk-sync:1'`); got != "2/12" {
+		t.Fatalf("attributes = %v", got)
+	}
+}
+
+func TestStaleEventSkipsUnavailableOldDB(t *testing.T) {
+	e := newEnv(t, "postgres://nobody:secret@127.0.0.1:1/none?connect_timeout=1")
+	e.exec(`INSERT INTO users (user_id, last_event_ts, last_event_id, created_at, updated_at, version)
+		VALUES (1, $1, '999', now(), now(), 1)`, t0.Add(time.Hour))
+	stale := e.push("UPDATE", map[string]any{"user_id": 1, "phone": "89001234567"}, t0, t0)
+	e.run()
+	if got := e.val(`SELECT status || '/' || last_error FROM webhook_inbox WHERE id = $1`, stale); got != "done/stale" {
+		t.Fatalf("stale row = %v", got)
+	}
+	// Свежее событие с недоступной старой БД — повтор; в last_error этап, без email и телефона.
+	fresh := e.push("CREATE", map[string]any{"user_id": 2, "email": "pii@ok.test", "phone": "89001234567"}, t0, t0.Add(time.Second))
+	e.run()
+	le := e.val(`SELECT last_error FROM webhook_inbox WHERE id = $1`, fresh).(string)
+	if !strings.HasPrefix(le, "old_db: ") || strings.Contains(le, "pii") || strings.Contains(le, "9001234567") || strings.Contains(le, "secret") {
+		t.Fatalf("last_error = %q", le)
+	}
+}
+
+func TestEmailConflictTrimmedAndConditional(t *testing.T) {
+	e := newEnv(t, "")
+	// Строка Python-эпохи с пробелами: индекс lower(trim(email)) её видит.
+	e.exec(`INSERT INTO users (user_id, email, phone, date_last, created_at, updated_at, version)
+		VALUES (2, '  X@ok.test ', 'p2', '2020-01-01', now(), now(), 1), (3, NULL, 'p3', NULL, now(), now(), 1)`)
+	e.exec(`INSERT INTO listmonk_users (user_id, subscriber_id, email, status, consent_pending, created_at, updated_at)
+		VALUES (3, 30, 'x@ok.test', 'active', false, now(), now())`)
+	e.push("CREATE", map[string]any{"user_id": 1, "email": "x@ok.test", "phone": "p1", "date_last": "2026-01-01"}, t0, t0)
+	e.run()
+	if got := e.val(`SELECT coalesce((SELECT email FROM users WHERE user_id = 2), 'null')`); got != "null" {
+		t.Fatalf("loser with spaces kept email %v", got)
+	}
+	// Входящий проигравший: email убирается и из users, и из listmonk_users (§1.2).
+	e.push("UPDATE", map[string]any{"user_id": 3, "email": "x@ok.test", "phone": "p3", "date_last": "2019-01-01"}, t0, t0.Add(time.Second))
+	e.run()
+	if got := e.val(`SELECT (SELECT email IS NULL FROM users WHERE user_id = 3) AND (SELECT email IS NULL FROM listmonk_users WHERE user_id = 3)`); got != true {
+		t.Fatalf("incoming loser email not cleared in both tables")
 	}
 }

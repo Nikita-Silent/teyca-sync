@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -13,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/outbox"
 )
@@ -56,7 +56,7 @@ type event struct {
 func (h *Handler) Process(ctx context.Context, c Claim) error {
 	var body map[string]json.RawMessage
 	if err := json.Unmarshal(c.Payload, &body); err != nil {
-		return fmt.Errorf("%w: payload is not an object", ErrInvalid)
+		return diag.Safef("%w: payload is not an object", ErrInvalid)
 	}
 	env, err := ParseEnvelope(body)
 	if err != nil {
@@ -75,23 +75,29 @@ func (h *Handler) Process(ctx context.Context, c Claim) error {
 	}
 	ev.queueName = map[string]string{"CREATE": "queue-create", "UPDATE": "queue-update", "DELETE": "queue-delete"}[env.Type]
 
+	// Н3 до обращения в старую БД: устаревшему событию история не нужна, и недоступная
+	// старая БД не должна довести его до dead. Окончательная проверка — под блокировкой.
+	preStale, err := isStale(ctx, h.Pool, ev)
+	if err != nil {
+		return diag.Stage("stale_precheck", err)
+	}
 	var old *oldb.Data
-	if env.Type != "DELETE" {
+	if env.Type != "DELETE" && !preStale {
 		// История читается до транзакции и блокировки, как в проде (update_user.py:92-101).
 		var merged bool
 		if err := h.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM merge_log WHERE user_id = $1)`, ev.userID).Scan(&merged); err != nil {
-			return err
+			return diag.Stage("merge_log", err)
 		}
 		if !merged {
 			if old, err = h.OldDB.Get(ctx, p.Str("phone")); err != nil {
-				return err
+				return diag.Stage("old_db", err)
 			}
 		}
 	}
 
 	tx, err := h.Pool.Begin(ctx)
 	if err != nil {
-		return err
+		return diag.Stage("begin", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -102,27 +108,30 @@ func (h *Handler) Process(ctx context.Context, c Claim) error {
 	}
 	var locked bool
 	if err := tx.QueryRow(ctx, lockSQL, ev.userID).Scan(&locked); err != nil {
-		return err
+		return diag.Stage("lock", err)
 	}
 	if !locked {
-		return fmt.Errorf("%w: user_id=%d", errLockBusy, ev.userID)
+		return diag.Safef("%w: user_id=%d", errLockBusy, ev.userID)
 	}
 
-	var stale bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE user_id = $1 AND last_event_ts IS NOT NULL
-		AND (last_event_ts, last_event_id::bigint) > ($2::timestamptz, $3::bigint))`,
-		ev.userID, ev.ReceivedAt, ev.ID).Scan(&stale); err != nil {
-		return err
+	stale, err := isStale(ctx, tx, ev)
+	if err != nil {
+		return diag.Stage("stale_check", err)
+	}
+	if preStale && !stale && ev.Type != "DELETE" { // пользователь удалён между проверками: нужна история — повтор
+		return diag.Safef("stale precheck changed under lock")
 	}
 	lastError := ""
+	var sub *int64
 	switch {
 	case stale: // Н3: устаревшее событие пропускается целиком
 		lastError = "stale"
 		slog.Info("inbox_event_stale", "user_id", ev.userID, "inbox_id", ev.ID, "event_type", ev.Type)
 	case ev.Type == "DELETE":
-		err = h.handleDelete(ctx, tx, ev)
+		sub, err = h.handleDelete(ctx, tx, ev)
+		err = diag.Stage("delete", err)
 	default:
-		err = h.handleUpsert(ctx, tx, ev, old)
+		err = diag.Stage("upsert", h.handleUpsert(ctx, tx, ev, old))
 	}
 	if err != nil {
 		return err
@@ -131,40 +140,58 @@ func (h *Handler) Process(ctx context.Context, c Claim) error {
 		last_error = NULLIF($3, ''), next_retry_at = NULL, processed_at = now(), updated_at = now()
 		WHERE id = $1 AND status = 'processing' AND locked_by = $2`, ev.ID, ev.Token, lastError)
 	if err != nil {
-		return err
+		return diag.Stage("mark_done", err)
 	}
 	if tag.RowsAffected() != 1 {
 		return errClaimLost
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return diag.Stage("commit", err)
+	}
+	if ev.Type == "DELETE" && !stale {
+		var subID any
+		if sub != nil {
+			subID = *sub
+		}
+		slog.Info("delete_processed", "user_id", ev.userID, "subscriber_id", subID)
+	}
+	return nil
 }
 
-func (h *Handler) handleDelete(ctx context.Context, tx pgx.Tx, ev event) error {
+func isStale(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, ev event) (bool, error) {
+	var stale bool
+	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE user_id = $1 AND last_event_ts IS NOT NULL
+		AND (last_event_ts, last_event_id::bigint) > ($2::timestamptz, $3::bigint))`,
+		ev.userID, ev.ReceivedAt, ev.ID).Scan(&stale)
+	return stale, err
+}
+
+func (h *Handler) handleDelete(ctx context.Context, tx pgx.Tx, ev event) (*int64, error) {
 	var sub *int64
 	err := tx.QueryRow(ctx, `SELECT subscriber_id FROM listmonk_users WHERE user_id = $1`, ev.userID).Scan(&sub)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return err
+		return nil, err
 	}
 	if sub != nil {
 		if _, err := outbox.EnqueueOnce(ctx, tx, h.task(ev, outbox.OpListmonkDelete, outbox.KeyListmonkDelete(ev.userID),
 			map[string]any{"subscriber_id": *sub})); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	// Журнал бонусов в sending/needs_review не удаляется: он нужен для ручного разбора (Н1, Н2).
-	_, err = tx.Exec(ctx, `DELETE FROM listmonk_users WHERE user_id = $1`, ev.userID)
-	if err == nil {
-		_, err = tx.Exec(ctx, `DELETE FROM merge_log WHERE user_id = $1`, ev.userID)
+	for _, q := range []string{
+		`DELETE FROM listmonk_users WHERE user_id = $1`,
+		`DELETE FROM merge_log WHERE user_id = $1`,
+		`DELETE FROM bonus_accrual_log WHERE user_id = $1 AND coalesce(payload->>'state', '') NOT IN ('sending', 'needs_review')`,
+		`DELETE FROM users WHERE user_id = $1`,
+	} {
+		if _, err := tx.Exec(ctx, q, ev.userID); err != nil {
+			return nil, err
+		}
 	}
-	if err == nil {
-		_, err = tx.Exec(ctx, `DELETE FROM bonus_accrual_log WHERE user_id = $1
-			AND coalesce(payload->>'state', '') NOT IN ('sending', 'needs_review')`, ev.userID)
-	}
-	if err == nil {
-		_, err = tx.Exec(ctx, `DELETE FROM users WHERE user_id = $1`, ev.userID)
-	}
-	slog.Info("delete_processed", "user_id", ev.userID, "subscriber_id", sub)
-	return err
+	return sub, nil
 }
 
 func (h *Handler) handleUpsert(ctx context.Context, tx pgx.Tx, ev event, old *oldb.Data) error {
@@ -265,10 +292,8 @@ func profileFrom(p Pass) profile {
 	return pr
 }
 
-func (h *Handler) upsertUser(ctx context.Context, q interface {
-	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
-}, ev event, pr profile) error {
-	_, err := q.Exec(ctx, `INSERT INTO users (user_id, email, phone, first_name, last_name, pat_name, birthday, gender,
+func (h *Handler) upsertUser(ctx context.Context, tx pgx.Tx, ev event, pr profile) error {
+	_, err := tx.Exec(ctx, `INSERT INTO users (user_id, email, phone, first_name, last_name, pat_name, birthday, gender,
 		barcode, discount, bonus, loyalty_level, summ, summ_all, summ_last, check_summ, visits, visits_all, date_last,
 		city, referal, tags, last_event_ts, last_event_id, created_at, updated_at, version)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24::bigint::text, now(), now(), 1)
@@ -306,8 +331,9 @@ func (h *Handler) upsertResolvingEmail(ctx context.Context, tx pgx.Tx, ev event,
 	if pr.email != nil {
 		norm = *pr.email
 	}
+	// Выражение — как у уникального индекса; FOR UPDATE: email кандидата не сменится до очистки.
 	rows, err := tx.Query(ctx, `SELECT user_id, phone, date_last, updated_at FROM users
-		WHERE lower(email) = $1 AND user_id <> $2 ORDER BY user_id LIMIT 10`, norm, ev.userID)
+		WHERE lower(trim(email)) = $1 AND user_id <> $2 ORDER BY user_id LIMIT 10 FOR UPDATE`, norm, ev.userID)
 	if err != nil {
 		return false, err
 	}
@@ -336,10 +362,14 @@ func (h *Handler) upsertResolvingEmail(ctx context.Context, tx pgx.Tx, ev event,
 		if l == ev.userID {
 			continue
 		}
-		if _, err := tx.Exec(ctx, `UPDATE users SET email = NULL, updated_at = now() WHERE user_id = $1`, l); err != nil {
+		tag, err := tx.Exec(ctx, `UPDATE users SET email = NULL, updated_at = now() WHERE user_id = $1 AND lower(trim(email)) = $2`, l, norm)
+		if err != nil {
 			return false, err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE listmonk_users SET email = NULL, updated_at = now() WHERE user_id = $1`, l); err != nil {
+		if tag.RowsAffected() == 0 { // адрес уже другой — чинить нечего
+			continue
+		}
+		if err := h.clearListmonkEmail(ctx, tx, l); err != nil {
 			return false, err
 		}
 		if err := h.enqueueRepair(ctx, tx, ev, norm, l, winner, markBad, srcID, traceID); err != nil {
@@ -353,12 +383,22 @@ func (h *Handler) upsertResolvingEmail(ctx context.Context, tx pgx.Tx, ev event,
 		return false, err
 	}
 	if !won {
+		// §1.2: email проигравшего убирается из обеих таблиц, иначе старый маппинг
+		// listmonk_users продолжит держать адрес победителя.
+		if err := h.clearListmonkEmail(ctx, tx, ev.userID); err != nil {
+			return false, err
+		}
 		if err := h.enqueueRepair(ctx, tx, ev, norm, ev.userID, winner, markBad, srcID, traceID); err != nil {
 			return false, err
 		}
 	}
 	slog.Info("email_conflict_resolved", "user_id", ev.userID, "winner_user_id", winner, "won", won, "mark_bad_email", markBad)
 	return won, nil
+}
+
+func (h *Handler) clearListmonkEmail(ctx context.Context, tx pgx.Tx, userID int64) error {
+	_, err := tx.Exec(ctx, `UPDATE listmonk_users SET email = NULL, updated_at = now() WHERE user_id = $1`, userID)
+	return err
 }
 
 func (h *Handler) enqueueRepair(ctx context.Context, tx pgx.Tx, ev event, norm string, loser, winner int64, markBad bool, srcID, traceID *string) error {

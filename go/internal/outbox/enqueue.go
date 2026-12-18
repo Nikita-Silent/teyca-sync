@@ -3,9 +3,12 @@ package outbox
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 )
 
 // Имена операций — общие с Python (app/repositories/external_call_outbox.py).
@@ -41,18 +44,35 @@ const insertSQL = `INSERT INTO external_call_outbox
 // EnqueueLatest — «последнее желаемое состояние»: перезаписывает payload и сбрасывает попытки
 // и токен захвата, так что устаревший прогон не запишет результат (Н2).
 func EnqueueLatest(ctx context.Context, tx pgx.Tx, t Task) error {
-	_, err := tx.Exec(ctx, insertSQL+` ON CONFLICT ON CONSTRAINT uq_external_call_outbox_dedupe_key DO UPDATE SET
+	payload, err := encode(t)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, insertSQL+` ON CONFLICT ON CONSTRAINT uq_external_call_outbox_dedupe_key DO UPDATE SET
 		operation = EXCLUDED.operation, user_id = EXCLUDED.user_id, status = 'pending', payload = EXCLUDED.payload,
 		attempts = 0, next_retry_at = NULL, locked_at = NULL, locked_by = NULL, last_error = NULL,
 		trace_id = EXCLUDED.trace_id, source_event_id = EXCLUDED.source_event_id,
 		queue_name = EXCLUDED.queue_name, processed_at = NULL, updated_at = now()`,
-		t.Operation, t.DedupeKey, t.UserID, t.Payload, t.TraceID, t.SourceEvent, t.QueueName)
+		t.Operation, t.DedupeKey, t.UserID, payload, t.TraceID, t.SourceEvent, t.QueueName)
 	return err
 }
 
 // EnqueueOnce — «один раз»: ничего не делает, если ключ уже есть. Возвращает, создана ли задача.
 func EnqueueOnce(ctx context.Context, tx pgx.Tx, t Task) (bool, error) {
+	payload, err := encode(t)
+	if err != nil {
+		return false, err
+	}
 	tag, err := tx.Exec(ctx, insertSQL+` ON CONFLICT ON CONSTRAINT uq_external_call_outbox_dedupe_key DO NOTHING`,
-		t.Operation, t.DedupeKey, t.UserID, t.Payload, t.TraceID, t.SourceEvent, t.QueueName)
+		t.Operation, t.DedupeKey, t.UserID, payload, t.TraceID, t.SourceEvent, t.QueueName)
 	return tag.RowsAffected() > 0, err
+}
+
+// encode сериализует payload сам: ошибка pgx при кодировании включила бы значения (email) в текст.
+func encode(t Task) (string, error) {
+	b, err := json.Marshal(t.Payload)
+	if err != nil {
+		return "", diag.Safef("outbox %s: payload encode failed", t.Operation)
+	}
+	return string(b), nil
 }

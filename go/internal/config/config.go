@@ -7,6 +7,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Config — настройки процесса.
@@ -23,17 +25,20 @@ type Config struct {
 
 // Load читает окружение и проверяет только обязательные переменные (Н8).
 func Load() (Config, error) {
-	// Python-прод пишет DSN SQLAlchemy (postgresql+asyncpg://); pgx его не понимает.
-	c := Config{
-		DatabaseURL: strings.Replace(os.Getenv("DATABASE_URL"), "postgresql+asyncpg://", "postgresql://", 1),
-		Webhook:     env("WEBHOOK", "/webhook"),
-		AuthToken:   os.Getenv("WEBHOOK_AUTH_TOKEN"),
-		ExportDBURL: os.Getenv("EXPORT_DB_URL"),
+	c := Config{AuthToken: os.Getenv("WEBHOOK_AUTH_TOKEN")}
+	var err error
+	if c.DatabaseURL, err = dsn("DATABASE_URL"); err != nil {
+		return Config{}, err
 	}
 	if c.DatabaseURL == "" {
 		return Config{}, errors.New("DATABASE_URL is required")
 	}
-	var err error
+	if c.ExportDBURL, err = dsn("EXPORT_DB_URL"); err != nil {
+		return Config{}, err
+	}
+	if c.Webhook, err = webhookPath(os.Getenv("WEBHOOK")); err != nil {
+		return Config{}, err
+	}
 	if c.AuthEnabled, err = parseBool(env("WEBHOOK_AUTH_ENABLED", "true")); err != nil {
 		return Config{}, fmt.Errorf("WEBHOOK_AUTH_ENABLED: %w", err)
 	}
@@ -50,6 +55,40 @@ func Load() (Config, error) {
 		}
 	}
 	return c, nil
+}
+
+// dsn читает строку подключения: Python-прод пишет DSN SQLAlchemy (postgresql+asyncpg://),
+// pgx его не понимает. Ошибка разбора не содержит самой строки — в ней пароль.
+func dsn(key string) (string, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	for _, driver := range []string{"postgresql+asyncpg://", "postgres+asyncpg://"} {
+		if rest, ok := strings.CutPrefix(v, driver); ok {
+			v = "postgresql://" + rest
+		}
+	}
+	if v == "" {
+		return "", nil
+	}
+	if _, err := pgxpool.ParseConfig(v); err != nil {
+		return "", fmt.Errorf("%s: invalid connection string", key)
+	}
+	return v, nil
+}
+
+// webhookPath — как app/main.py: strip, пусто → /webhook, ведущий слэш. Символы шаблонов
+// ServeMux ({, }, пробел) и путь "/" отвергаются явно, а не ломают маршруты.
+func webhookPath(v string) (string, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		v = "/webhook"
+	}
+	if !strings.HasPrefix(v, "/") {
+		v = "/" + v
+	}
+	if v == "/" || strings.HasSuffix(v, "/") || strings.ContainsAny(v, "{} \t?#%") {
+		return "", fmt.Errorf("WEBHOOK: unsupported path %q", v)
+	}
+	return v, nil
 }
 
 func env(key, def string) string {

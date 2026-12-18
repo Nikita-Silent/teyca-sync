@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"uuid"
 )
 
 type captured struct {
@@ -97,8 +98,14 @@ func TestWebhookStoresBodyWithIDs(t *testing.T) {
 		t.Fatalf("captured = %+v", c)
 	}
 	post(h, valid, nil)
-	if (*got)[1].sourceEventID == "" || (*got)[1].sourceEventID == (*got)[1].traceID {
-		t.Fatalf("missing headers must get independent random ids: %+v", (*got)[1])
+	c = (*got)[1]
+	if c.sourceEventID == c.traceID {
+		t.Fatalf("missing headers must get independent random ids: %+v", c)
+	}
+	for _, id := range []string{c.sourceEventID, c.traceID} {
+		if _, err := uuid.Parse(id); err != nil || id[14] != '4' { // как str(uuid4())
+			t.Fatalf("id %q is not uuid4", id)
+		}
 	}
 }
 
@@ -110,5 +117,26 @@ func TestHealthUnderPrefix(t *testing.T) {
 		if w.Code != 200 {
 			t.Fatalf("%s = %d", p, w.Code)
 		}
+	}
+}
+
+// Обрыв клиента после чтения тела не отменяет запись: контекст вставки не наследует отмену запроса.
+func TestInsertSurvivesClientDisconnect(t *testing.T) {
+	insertCtxErr := errors.New("not called")
+	h := Handler(Options{Webhook: "/webhook", MaxBodyBytes: 100, Ping: func(context.Context) error { return nil },
+		Insert: func(ctx context.Context, _, _ string, _ []byte, _ string) (bool, error) {
+			insertCtxErr = ctx.Err()
+			_, hasDeadline := ctx.Deadline()
+			if !hasDeadline {
+				t.Error("insert must have its own deadline")
+			}
+			return true, nil
+		}})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(valid)).WithContext(ctx)
+	h.ServeHTTP(httptest.NewRecorder(), r)
+	if insertCtxErr != nil {
+		t.Fatalf("insert ctx err = %v", insertCtxErr)
 	}
 }

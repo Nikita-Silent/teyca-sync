@@ -5,21 +5,27 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
+
+	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 )
 
-// Разбор повторяет нестрогую Python-модель PassData (app/schemas/webhook.py, спека §1.1).
+// Разбор повторяет нестрогую Python-модель PassData (app/schemas/webhook.py, спека §1.1):
+// эталон снят с pydantic на коммите 8d17e03, примеры — в pass_test.go.
 var (
-	strFields        = []string{"email", "phone", "first_name", "last_name", "pat_name", "fio", "birthday", "gender", "barcode", "discount", "loyalty_level", "date_last", "city", "referal", "template", "key1", "key2"}
-	floatOnlyFields  = []string{"bonus", "check_summ"}
-	numberOrStrField = []string{"summ", "summ_all", "summ_last", "visits", "visits_all"}
+	strFields      = []string{"email", "phone", "first_name", "last_name", "pat_name", "fio", "birthday", "gender", "barcode", "discount", "loyalty_level", "date_last", "city", "referal", "template", "key1", "key2"}
+	floatFields    = []string{"bonus", "check_summ"}           // float
+	floatStrFields = []string{"summ", "summ_all", "summ_last"} // float | str
+	intStrFields   = []string{"visits", "visits_all"}          // int | str
 )
 
 // ErrInvalid — событие не проходит схему; строка inbox сразу становится dead.
 var ErrInvalid = errors.New("invalid webhook payload")
+
+func invalid(field string) error { return diag.Safef("%w: pass.%s", ErrInvalid, field) }
 
 // Envelope — то, что проверяется на входе: тип и pass.user_id.
 type Envelope struct {
@@ -32,7 +38,7 @@ type Envelope struct {
 func ParseEnvelope(body map[string]json.RawMessage) (Envelope, error) {
 	var typ string
 	if err := json.Unmarshal(body["type"], &typ); err != nil || (typ != "CREATE" && typ != "UPDATE" && typ != "DELETE") {
-		return Envelope{}, fmt.Errorf("%w: type", ErrInvalid)
+		return Envelope{}, diag.Safef("%w: type", ErrInvalid)
 	}
 	rawPass, ok := body["pass"]
 	if !ok {
@@ -40,40 +46,43 @@ func ParseEnvelope(body map[string]json.RawMessage) (Envelope, error) {
 	}
 	var pass map[string]json.RawMessage
 	if err := json.Unmarshal(rawPass, &pass); err != nil || pass == nil {
-		return Envelope{}, fmt.Errorf("%w: pass", ErrInvalid)
+		return Envelope{}, diag.Safef("%w: pass", ErrInvalid)
 	}
-	uid, err := parseUserID(pass["user_id"])
+	v, err := decodeScalar(pass["user_id"])
 	if err != nil {
-		return Envelope{}, err
+		return Envelope{}, invalid("user_id")
+	}
+	var uid int64
+	var ok2 bool
+	switch x := v.(type) {
+	case bool: // pydantic int в нестрогом режиме: true → 1
+		uid, ok2 = boolInt(x), true
+	case json.Number:
+		uid, ok2 = exactInt(x.String())
+	case string:
+		uid, ok2 = exactInt(strings.TrimSpace(x)) // "12", " 12 ", "1.0"
+	}
+	if !ok2 {
+		return Envelope{}, invalid("user_id")
 	}
 	return Envelope{Type: typ, UserID: uid, Pass: pass}, nil
 }
 
-// parseUserID: целое JSON-число (и 123.0) или строка с целым; bool и дроби — ошибка.
-func parseUserID(raw json.RawMessage) (int64, error) {
-	bad := fmt.Errorf("%w: pass.user_id", ErrInvalid)
-	v, err := decodeScalar(raw)
-	if err != nil {
-		return 0, bad
+// exactInt — целое число в десятичной записи (в том числе 123.0 и 1e3) без потери точности.
+// Python здесь идёт через float и округляет ID больше 2^53; Go так не делает (§1.1).
+func exactInt(s string) (int64, bool) {
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || !r.IsInt() || !r.Num().IsInt64() {
+		return 0, false
 	}
-	switch x := v.(type) {
-	case json.Number:
-		if n, err := strconv.ParseInt(x.String(), 10, 64); err == nil {
-			return n, nil
-		}
-		f, err := strconv.ParseFloat(x.String(), 64)
-		if err != nil || f != math.Trunc(f) || math.Abs(f) > 1<<53 {
-			return 0, bad
-		}
-		return int64(f), nil
-	case string:
-		n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
-		if err != nil {
-			return 0, bad
-		}
-		return n, nil
+	return r.Num().Int64(), true
+}
+
+func boolInt(b bool) int64 {
+	if b {
+		return 1
 	}
-	return 0, bad
+	return 0
 }
 
 // decodeScalar возвращает nil, json.Number, string или bool; объекты и массивы — ошибка.
@@ -94,11 +103,36 @@ func decodeScalar(raw json.RawMessage) (any, error) {
 	return nil, errors.New("not a scalar")
 }
 
-// Pass — проверенный pass события.
+// pyNumberString — str() числа из json.loads: целое как есть, дробное как repr(float).
+func pyNumberString(n json.Number) string {
+	s := n.String()
+	if !strings.ContainsAny(s, ".eE") {
+		if i, ok := new(big.Int).SetString(s, 10); ok {
+			return i.String()
+		}
+	}
+	f, _ := strconv.ParseFloat(s, 64)
+	return pyFloatRepr(f)
+}
+
+// pyFloatRepr — repr(float) в Python: экспонента вне [1e-4, 1e16), иначе дробная запись с «.0».
+func pyFloatRepr(f float64) string {
+	if a := math.Abs(f); a != 0 && (a < 1e-4 || a >= 1e16) {
+		return strconv.FormatFloat(f, 'e', -1, 64)
+	}
+	s := strconv.FormatFloat(f, 'f', -1, 64)
+	if !strings.Contains(s, ".") {
+		s += ".0"
+	}
+	return s
+}
+
+// Pass — проверенный pass события. Значения полей модели — как в PassData после проверки:
+// string, float64, int64 или nil.
 type Pass struct {
 	UserID  int64
 	raw     map[string]json.RawMessage
-	scalars map[string]any // поля модели после нормализации (nil — значение null)
+	scalars map[string]any
 	Tags    []int64
 	HasTags bool // ключ tags есть в pass (даже со значением null)
 }
@@ -108,34 +142,57 @@ func ParsePass(env Envelope) (Pass, error) {
 	p := Pass{UserID: env.UserID, raw: env.Pass, scalars: map[string]any{}}
 	for _, k := range strFields {
 		v, err := decodeScalar(env.Pass[k])
-		if _, isBool := v.(bool); err != nil || isBool {
-			return Pass{}, fmt.Errorf("%w: pass.%s", ErrInvalid, k)
+		switch x := v.(type) {
+		case bool:
+			err = errors.New("bool")
+		case json.Number:
+			v = pyNumberString(x) // coerce_numbers_to_str
 		}
-		if n, ok := v.(json.Number); ok {
-			v = n.String() // coerce_numbers_to_str
+		if err != nil {
+			return Pass{}, invalid(k)
 		}
 		p.scalars[k] = v
 	}
-	for _, k := range floatOnlyFields {
+	for _, k := range floatFields {
 		v, err := decodeScalar(env.Pass[k])
-		if _, isBool := v.(bool); err != nil || isBool {
-			return Pass{}, fmt.Errorf("%w: pass.%s", ErrInvalid, k)
+		if err != nil {
+			return Pass{}, invalid(k)
 		}
-		if s, ok := v.(string); ok {
-			if strings.TrimSpace(s) == "" {
-				v = nil
-			} else if _, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err != nil {
-				return Pass{}, fmt.Errorf("%w: pass.%s", ErrInvalid, k)
-			} else {
-				v = json.Number(strings.TrimSpace(s))
+		if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
+			v = nil // пустая строка → null (teyca-sync-iil.2)
+		} else if v != nil {
+			f, ok := toFloat(v)
+			if !ok || math.IsInf(f, 0) || math.IsNaN(f) { // inf/nan Python принял бы, но JSON их не выразит
+				return Pass{}, invalid(k)
 			}
+			v = f
 		}
 		p.scalars[k] = v
 	}
-	for _, k := range numberOrStrField {
+	for _, k := range floatStrFields {
 		v, err := decodeScalar(env.Pass[k])
-		if _, isBool := v.(bool); err != nil || isBool {
-			return Pass{}, fmt.Errorf("%w: pass.%s", ErrInvalid, k)
+		if err != nil {
+			return Pass{}, invalid(k)
+		}
+		if _, isStr := v.(string); !isStr && v != nil {
+			v, _ = toFloat(v) // число или bool → float; строка остаётся строкой
+		}
+		p.scalars[k] = v
+	}
+	for _, k := range intStrFields {
+		v, err := decodeScalar(env.Pass[k])
+		if err != nil {
+			return Pass{}, invalid(k)
+		}
+		switch x := v.(type) {
+		case bool:
+			v = boolInt(x)
+		case json.Number:
+			if n, ok := exactInt(x.String()); ok {
+				v = n // 12.0 → 12
+			} else {
+				v = pyNumberString(x) // 12.5 → "12.5" (вариант str)
+			}
 		}
 		p.scalars[k] = v
 	}
@@ -144,7 +201,7 @@ func ParsePass(env Envelope) (Pass, error) {
 	if has && string(rawTags) != "null" {
 		var items []json.RawMessage
 		if err := json.Unmarshal(rawTags, &items); err != nil {
-			return Pass{}, fmt.Errorf("%w: pass.tags", ErrInvalid)
+			return Pass{}, invalid("tags")
 		}
 		p.Tags = []int64{} // [null] → [], как в Python
 		for _, it := range items {
@@ -157,6 +214,21 @@ func ParsePass(env Envelope) (Pass, error) {
 	return p, nil
 }
 
+// toFloat — нестрогий float pydantic: число, bool, строка с числом (с пробелами и «+»).
+func toFloat(v any) (float64, bool) {
+	switch x := v.(type) {
+	case bool:
+		return float64(boolInt(x)), true
+	case json.Number:
+		f, err := strconv.ParseFloat(x.String(), 64)
+		return f, err == nil
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
+		return f, err == nil
+	}
+	return 0, false
+}
+
 // Str — строковое поле или nil.
 func (p Pass) Str(k string) *string {
 	if s, ok := p.scalars[k].(string); ok {
@@ -167,41 +239,32 @@ func (p Pass) Str(k string) *string {
 
 // Float — как _to_optional_float: число или строка с числом, иначе nil.
 func (p Pass) Float(k string) *float64 {
-	var s string
 	switch x := p.scalars[k].(type) {
-	case json.Number:
-		s = x.String()
+	case float64:
+		return &x
 	case string:
-		s = strings.TrimSpace(x)
-	default:
-		return nil
-	}
-	f, err := strconv.ParseFloat(s, 64)
-	if err != nil {
-		return nil
-	}
-	return &f
-}
-
-// Int — как _to_optional_int: целое число, строка с целым; дробь в строке — nil.
-func (p Pass) Int(k string) *int64 {
-	switch x := p.scalars[k].(type) {
-	case json.Number:
-		if n, err := strconv.ParseInt(x.String(), 10, 64); err == nil {
-			return &n
+		if f, ok := toFloat(x); ok {
+			return &f
 		}
-		return nil // pydantic int|str кладёт дробь строкой, int("12.5") в Python — None
-	case string:
-		n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
-		if err != nil {
-			return nil
-		}
-		return &n
 	}
 	return nil
 }
 
-// Attributes — атрибуты Listmonk из исходного pass без null (common.py:90-99).
+// Int — как _to_optional_int: целое или строка с целым («12», « +5 »); «12.0» в строке — nil.
+func (p Pass) Int(k string) *int64 {
+	switch x := p.scalars[k].(type) {
+	case int64:
+		return &x
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil {
+			return &n
+		}
+	}
+	return nil
+}
+
+// Attributes — атрибуты Listmonk из pass без null (common.py:90-99): поля модели — после проверки,
+// неизвестные — как пришли, без потери точности чисел.
 func (p Pass) Attributes() map[string]any {
 	out := make(map[string]any, len(p.raw))
 	for k, raw := range p.raw {
@@ -218,7 +281,7 @@ func (p Pass) Attributes() map[string]any {
 			out[k] = p.Tags
 			continue
 		}
-		out[k] = raw // неизвестные поля — как пришли, без потери точности чисел
+		out[k] = raw
 	}
 	out["user_id"] = p.UserID
 	return out

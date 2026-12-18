@@ -3,7 +3,6 @@ package httpapi
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -13,7 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"uuid"
 
+	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/inbox"
 )
 
@@ -39,14 +40,13 @@ func Handler(o Options) http.Handler {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		if err := o.Ping(ctx); err != nil {
-			slog.Error("health_db_unavailable", "error", err)
+			slog.Error("health_db_unavailable", "error", diag.String(err))
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error"})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	}
-	prefix := strings.TrimSuffix(o.Webhook, "/")
-	for _, p := range []string{"", prefix} {
+	for _, p := range []string{"", o.Webhook} { // Webhook нормализован в config: "/x" без слэша в конце
 		mux.HandleFunc("GET "+p+"/live", live)
 		mux.HandleFunc("GET "+p+"/ready", ready)
 		mux.HandleFunc("GET "+p+"/health", ready)
@@ -110,7 +110,7 @@ func (o Options) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil { // клиент оборвал соединение
-		log.Debug("webhook_client_disconnected", "error", err)
+		log.Debug("webhook_client_disconnected", "error", diag.String(err))
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}
@@ -125,7 +125,7 @@ func (o Options) webhook(w http.ResponseWriter, r *http.Request) {
 		env, err = inbox.ParseEnvelope(msg)
 	}
 	if err != nil {
-		log.Error("webhook_validation_failed", "error", err)
+		log.Error("webhook_validation_failed", "error", diag.String(err))
 		fail(w, http.StatusUnprocessableEntity, "Invalid webhook payload")
 		return
 	}
@@ -139,9 +139,12 @@ func (o Options) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Info("webhook_received", "type", env.Type, "user_id", env.UserID)
-	inserted, err := o.Insert(r.Context(), sourceEventID, env.Type, payload, traceID)
+	// Тело принято целиком: обрыв соединения клиентом не должен отменить запись (Teyca повтор не гарантирует).
+	ictx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	defer cancel()
+	inserted, err := o.Insert(ictx, sourceEventID, env.Type, payload, traceID)
 	if err != nil {
-		log.Error("webhook_inbox_insert_failed", "error", err)
+		log.Error("webhook_inbox_insert_failed", "error", diag.String(err))
 		fail(w, http.StatusInternalServerError, "Internal error")
 		return
 	}
@@ -155,5 +158,5 @@ func headerOrRandom(r *http.Request, name string) string {
 	if v := strings.TrimSpace(r.Header.Get(name)); v != "" {
 		return v
 	}
-	return rand.Text()
+	return uuid.NewV4().String() // как str(uuid4()) в Python
 }

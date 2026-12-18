@@ -3,8 +3,11 @@ package oldb
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,20 +15,30 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 )
 
-// Data — история для merge (OldUserData). nil — значения нет.
+// Data — история для merge (OldUserData). nil — значения нет (SQL NULL или нечисловая строка).
+// Суммы — точные десятичные строки: numeric переносится без float (В2, Н5).
 type Data struct {
-	Bonus, Summ, SummAll, SummLast, CheckSumm *float64
-	Visits, VisitsAll                         *int64
+	Bonus                              *float64 // рубли: int(value) // 100
+	Summ, SummAll, SummLast, CheckSumm *json.Number
+	Visits, VisitsAll                  *int64
 }
 
 // HasMergeData — хотя бы одно поле не nil и не 0 (old_db.py:30-43).
 func (d *Data) HasMergeData() bool {
-	for _, f := range []*float64{d.Bonus, d.Summ, d.SummAll, d.SummLast, d.CheckSumm} {
-		if f != nil && *f != 0 {
-			return true
+	if d.Bonus != nil && *d.Bonus != 0 {
+		return true
+	}
+	for _, n := range []*json.Number{d.Summ, d.SummAll, d.SummLast, d.CheckSumm} {
+		if n != nil {
+			if r, ok := new(big.Rat).SetString(n.String()); ok && r.Sign() != 0 {
+				return true
+			}
 		}
 	}
 	for _, i := range []*int64{d.Visits, d.VisitsAll} {
@@ -68,6 +81,10 @@ func (r *Repo) Get(ctx context.Context, phone *string) (*Data, error) {
 	if r.url == "" {
 		return nil, nil
 	}
+	last10 := phoneLast10(phone)
+	if last10 == "" {
+		return nil, nil // без 10 цифр телефона истории нет — в старую БД не ходим
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cols, err := r.columns(ctx)
@@ -89,10 +106,6 @@ func (r *Repo) Get(ctx context.Context, phone *string) (*Data, error) {
 		return nil, nil
 	}
 	sort.Strings(selected)
-	last10 := phoneLast10(phone)
-	if last10 == "" {
-		return nil, nil
-	}
 	// Имена колонок — только из белого списка aliases. LIMIT 1 без ORDER BY — как в проде (В6).
 	q := "SELECT " + strings.Join(selected, ", ") +
 		" FROM users WHERE RIGHT(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = $1 LIMIT 1"
@@ -115,19 +128,44 @@ func (r *Repo) Get(ctx context.Context, phone *string) (*Data, error) {
 		}
 		return nil
 	}
-	d := &Data{
-		Summ: toFloat(pick("summ")), SummAll: toFloat(pick("summ_all")),
-		SummLast: toFloat(pick("summ_last")), CheckSumm: toFloat(pick("check_summ")),
-		Visits: toInt(pick("visits")), VisitsAll: toInt(pick("visits_all")),
-	}
-	if b := toFloat(pick("bonus")); b != nil {
-		// Копейки → рубли: float(int(value) // 100), деление с округлением вниз.
-		n := int64(*b)
-		q := n / 100
-		if n%100 != 0 && n < 0 {
-			q--
+	d := &Data{}
+	for _, f := range []struct {
+		dst   **json.Number
+		field string
+	}{{&d.Summ, "summ"}, {&d.SummAll, "summ_all"}, {&d.SummLast, "summ_last"}, {&d.CheckSumm, "check_summ"}} {
+		v, err := toRat(pick(f.field))
+		if err != nil {
+			return nil, diag.Safef("old db %s: %w", f.field, err)
 		}
-		f := float64(q)
+		if v != nil {
+			n := json.Number(v.decimal)
+			*f.dst = &n
+		}
+	}
+	for _, f := range []struct {
+		dst   **int64
+		field string
+	}{{&d.Visits, "visits"}, {&d.VisitsAll, "visits_all"}} {
+		v, err := toRat(pick(f.field))
+		if err != nil {
+			return nil, diag.Safef("old db %s: %w", f.field, err)
+		}
+		if v != nil && (!v.fromStr || v.rat.IsInt()) { // int("4.5") в Python — None
+			q := new(big.Int).Quo(v.rat.Num(), v.rat.Denom()) // усечение к нулю, как int()
+			if q.IsInt64() {
+				v := q.Int64()
+				*f.dst = &v
+			}
+		}
+	}
+	bv, err := toRat(pick("bonus"))
+	if err != nil {
+		return nil, diag.Safef("old db bonus: %w", err)
+	}
+	if bv != nil { // float("150.5") в Python работает, затем int()
+		// Копейки → рубли: int(value) // 100. Div — евклидово: при делителе 100 это floor, как // в Python.
+		n := new(big.Int).Quo(bv.rat.Num(), bv.rat.Denom())
+		f, _ := new(big.Float).SetInt(new(big.Int).Div(n, big.NewInt(100))).Float64()
 		d.Bonus = &f
 	}
 	return d, nil
@@ -182,53 +220,56 @@ func phoneLast10(phone *string) string {
 	return d[len(d)-10:]
 }
 
-// toFloat/toInt повторяют Python: int, float и строки; numeric (Decimal в asyncpg) — None.
-func toFloat(v any) *float64 {
-	var f float64
-	switch x := v.(type) {
-	case int16:
-		f = float64(x)
-	case int32:
-		f = float64(x)
-	case int64:
-		f = float64(x)
-	case float32:
-		f = float64(x)
-	case float64:
-		f = x
-	case string:
-		p, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
-		if err != nil {
-			return nil
-		}
-		f = p
-	default:
-		return nil
-	}
-	return &f
+type ratValue struct {
+	rat     *big.Rat
+	decimal string // точная десятичная запись для payload
+	fromStr bool
 }
 
-func toInt(v any) *int64 {
-	var n int64
+// toRat переводит значение колонки в точное число. nil — SQL NULL или строка не-число
+// (как None в Python); неизвестный тип и NaN/Infinity — ошибка, а не тихий nil.
+func toRat(v any) (*ratValue, error) {
+	var s string
+	fromStr := false
 	switch x := v.(type) {
+	case nil:
+		return nil, nil
 	case int16:
-		n = int64(x)
+		s = strconv.FormatInt(int64(x), 10)
 	case int32:
-		n = int64(x)
+		s = strconv.FormatInt(int64(x), 10)
 	case int64:
-		n = x
+		s = strconv.FormatInt(x, 10)
 	case float32:
-		n = int64(x)
+		s = strconv.FormatFloat(float64(x), 'f', -1, 32)
 	case float64:
-		n = int64(x)
-	case string:
-		p, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
-		if err != nil {
-			return nil
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return nil, fmt.Errorf("non-finite value")
 		}
-		n = p
+		s = strconv.FormatFloat(x, 'f', -1, 64)
+	case pgtype.Numeric:
+		if !x.Valid {
+			return nil, nil
+		}
+		if x.NaN || x.InfinityModifier != pgtype.Finite {
+			return nil, fmt.Errorf("non-finite numeric")
+		}
+		dv, err := x.Value()
+		if err != nil {
+			return nil, err
+		}
+		s = dv.(string)
+	case string:
+		s, fromStr = strings.TrimSpace(x), true
 	default:
-		return nil
+		return nil, fmt.Errorf("unsupported column type %T", v)
 	}
-	return &n
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || strings.Contains(s, "/") { // "1/3" Rat понимает, float() в Python — нет
+		if fromStr {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("unparsable number")
+	}
+	return &ratValue{rat: r, decimal: s, fromStr: fromStr}, nil
 }

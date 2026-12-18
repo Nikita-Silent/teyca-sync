@@ -1,0 +1,104 @@
+package oldb
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// oldDB создаёт пустую БД с таблицей users заданной схемы и возвращает Repo на неё.
+func oldDB(t *testing.T, ddl string, rows ...string) *Repo {
+	t.Helper()
+	admin := os.Getenv("TEST_DATABASE_URL")
+	if admin == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	ap, err := pgxpool.New(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ap.Close)
+	name := fmt.Sprintf("old_%d", time.Now().UnixNano())
+	if _, err := ap.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(admin)
+	u.Path = "/" + name
+	p, err := pgxpool.New(ctx, u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range append([]string{"CREATE TABLE users (" + ddl + ")"}, rows...) {
+		if _, err := p.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.Close()
+	r := New(u.String())
+	t.Cleanup(func() {
+		r.Close()
+		_, _ = ap.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)")
+	})
+	return r
+}
+
+func ptr(s string) *string { return &s }
+
+func TestNumericExact(t *testing.T) {
+	r := oldDB(t, "phone text, summ numeric, summ_all numeric, summ_last numeric, check_summ numeric, bonus numeric, check_count numeric, visits_all integer",
+		`INSERT INTO users VALUES ('+7 (900) 111-22-33', 13.40, 100000000000000000000.01, NULL, 0.1, -15099.9, 4.7, 12)`)
+	d, err := r.Get(context.Background(), ptr("89001112233"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Summ.String() != "13.40" || d.SummAll.String() != "100000000000000000000.01" || d.CheckSumm.String() != "0.1" {
+		t.Fatalf("sums not exact: %v %v %v", d.Summ, d.SummAll, d.CheckSumm)
+	}
+	if d.SummLast != nil {
+		t.Fatalf("NULL must be nil, got %v", d.SummLast)
+	}
+	// int(-15099.9) = -15099; -15099 // 100 = -151 (floor, как в Python).
+	if *d.Bonus != -151 || *d.Visits != 4 || *d.VisitsAll != 12 {
+		t.Fatalf("bonus/visits: %v %v %v", *d.Bonus, *d.Visits, *d.VisitsAll)
+	}
+}
+
+func TestUnsupportedTypeIsError(t *testing.T) {
+	for _, c := range []struct{ ddl, val string }{
+		{"summ date", "'2024-01-01'"},
+		{"summ numeric", "'NaN'"},
+		{"summ double precision", "'Infinity'"},
+	} {
+		r := oldDB(t, "phone text, "+c.ddl, "INSERT INTO users VALUES ('9001112233', "+c.val+")")
+		if _, err := r.Get(context.Background(), ptr("9001112233")); err == nil || !strings.Contains(err.Error(), "summ") {
+			t.Fatalf("%s: want error naming the column, got %v", c.ddl, err)
+		}
+	}
+}
+
+func TestStringNumbersLikePython(t *testing.T) {
+	r := oldDB(t, "phone text, summ text, bonus text, visits text",
+		`INSERT INTO users VALUES ('9001112233', '1/3', '150.5', ' 7 ')`)
+	d, err := r.Get(context.Background(), ptr("9001112233"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// float('1/3') в Python — None; int(float('150.5')) // 100 = 1; int(' 7 ') = 7.
+	if d.Summ != nil || d.Bonus == nil || *d.Bonus != 1 || d.Visits == nil || *d.Visits != 7 {
+		t.Fatalf("got summ=%v bonus=%v visits=%v", d.Summ, d.Bonus, d.Visits)
+	}
+}
+
+func TestShortPhoneSkipsDB(t *testing.T) {
+	r := New("postgres://nobody@127.0.0.1:1/none") // недоступна: обращение дало бы ошибку
+	if d, err := r.Get(context.Background(), ptr("12-34")); d != nil || err != nil {
+		t.Fatalf("got %v %v", d, err)
+	}
+}

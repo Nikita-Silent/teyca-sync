@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 )
 
 var emailRE = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+$")
@@ -64,7 +66,7 @@ func (c *MXChecker) hasMX(ctx context.Context, domain string) bool {
 	case errors.As(err, &dnsErr) && dnsErr.IsNotFound: // NXDOMAIN и NoAnswer
 		res = false
 	case err != nil:
-		slog.Warn("email_domain_mx_check_failed_open", "domain", domain, "error", err)
+		slog.Warn("email_domain_mx_check_failed_open", "domain", domain, "error", diag.String(err))
 	default:
 		res = false
 		for _, r := range records {

@@ -47,7 +47,26 @@ func TestParsePass(t *testing.T) {
 		{"user_id str", `{"user_id":"77"}`, false, func(p Pass) bool { return p.UserID == 77 }},
 		{"user_id big", `{"user_id":9007199254740993}`, false, func(p Pass) bool { return p.UserID == 9007199254740993 }},
 		{"user_id fraction", `{"user_id":1.5}`, true, nil},
-		{"user_id bool", `{"user_id":true}`, true, nil},
+		// Эталон pydantic на 8d17e03 (нестрогий режим): числовые bool как в Python.
+		{"user_id bool", `{"user_id":true}`, false, func(p Pass) bool { return p.UserID == 1 }},
+		{"user_id exp", `{"user_id":1e3}`, false, func(p Pass) bool { return p.UserID == 1000 }},
+		{"user_id spaced str", `{"user_id":" 12 "}`, false, func(p Pass) bool { return p.UserID == 12 }},
+		{"user_id str float", `{"user_id":"1.0"}`, false, func(p Pass) bool { return p.UserID == 1 }},
+		// Python округлил бы до 9007199254740992 (через float) — Go точен (§1.1).
+		{"user_id big float", `{"user_id":9007199254740993.0}`, false, func(p Pass) bool { return p.UserID == 9007199254740993 }},
+		{"visits float int", `{"user_id":1,"visits":12.0}`, false, func(p Pass) bool { return *p.Int("visits") == 12 && p.Attributes()["visits"] == int64(12) }},
+		{"visits float frac", `{"user_id":1,"visits":12.5}`, false, func(p Pass) bool { return p.Int("visits") == nil && p.Attributes()["visits"] == "12.5" }},
+		{"visits bool", `{"user_id":1,"visits":true}`, false, func(p Pass) bool { return *p.Int("visits") == 1 }},
+		{"visits exp", `{"user_id":1,"visits":1e2}`, false, func(p Pass) bool { return *p.Int("visits") == 100 }},
+		{"bonus plus str", `{"user_id":1,"bonus":"+2"}`, false, func(p Pass) bool { return *p.Float("bonus") == 2 && p.Attributes()["bonus"] == 2.0 }},
+		{"bonus bool", `{"user_id":1,"bonus":true}`, false, func(p Pass) bool { return *p.Float("bonus") == 1 }},
+		{"bonus inf", `{"user_id":1,"bonus":"inf"}`, true, nil},
+		{"check_summ bool", `{"user_id":1,"check_summ":true}`, false, func(p Pass) bool { return *p.Float("check_summ") == 1 }},
+		{"summ bool", `{"user_id":1,"summ":true}`, false, func(p Pass) bool { return *p.Float("summ") == 1 }},
+		{"summ spaced str", `{"user_id":1,"summ":" +7 "}`, false, func(p Pass) bool { return *p.Float("summ") == 7 && p.Attributes()["summ"] == " +7 " }},
+		{"barcode exp", `{"user_id":1,"barcode":1e3}`, false, func(p Pass) bool { return *p.Str("barcode") == "1000.0" }},
+		{"referal number", `{"user_id":1,"referal":123}`, false, func(p Pass) bool { return *p.Str("referal") == "123" }},
+		{"tags float dropped", `{"user_id":1,"tags":[5.0,6]}`, false, func(p Pass) bool { return len(p.Tags) == 1 && p.Tags[0] == 6 }},
 		{"user_id missing", `{}`, true, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

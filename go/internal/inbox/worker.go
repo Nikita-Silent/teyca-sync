@@ -10,6 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 )
 
 // Политики повтора — значения по умолчанию прода (app/config.py:20-32).
@@ -27,7 +29,13 @@ var (
 const (
 	pollInterval = time.Second
 	staleClaim   = 300 * time.Second
+	reapInterval = 30 * time.Second
+	markTimeout  = 10 * time.Second
 )
+
+// eventTimeout — общий срок на событие, включая ожидание advisory-блокировки: остановка
+// не ждёт дольше, а строка с истёкшим сроком уходит в повтор. var — для теста.
+var eventTimeout = 30 * time.Second
 
 // Worker — N параллельных циклов «захватить строку → обработать».
 type Worker struct {
@@ -35,9 +43,23 @@ type Worker struct {
 	Concurrency int
 }
 
-// Run работает до отмены ctx; начатое событие дорабатывается.
+// Run работает до отмены ctx; начатое событие дорабатывается не дольше eventTimeout.
 func (w *Worker) Run(ctx context.Context) {
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { // reaper по своему интервалу: непрерывный backlog его не блокирует
+		defer wg.Done()
+		for {
+			if err := w.releaseStale(ctx); err != nil && ctx.Err() == nil {
+				slog.Error("webhook_inbox_reaper_error", "error", diag.String(err))
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(reapInterval):
+			}
+		}
+	}()
 	for i := 0; i < max(1, w.Concurrency); i++ {
 		wg.Add(1)
 		go func() {
@@ -50,10 +72,9 @@ func (w *Worker) Run(ctx context.Context) {
 
 func (w *Worker) loop(ctx context.Context) {
 	for ctx.Err() == nil {
-		// Захват и обработка не прерываются сигналом остановки: строка доводится до done/failed.
-		worked, err := w.RunOnce(context.WithoutCancel(ctx))
-		if err != nil {
-			slog.Error("webhook_inbox_loop_error", "error", err)
+		worked, err := w.RunOnce(ctx)
+		if err != nil && ctx.Err() == nil {
+			slog.Error("webhook_inbox_loop_error", "error", diag.String(err))
 		}
 		if worked && err == nil {
 			continue
@@ -65,7 +86,8 @@ func (w *Worker) loop(ctx context.Context) {
 	}
 }
 
-// RunOnce берёт одну строку и обрабатывает её. false — строк нет (тогда возвращаются зависшие захваты).
+// RunOnce берёт одну строку и обрабатывает её. false — строк нет.
+// Захваченная строка обрабатывается и после отмены ctx (сигнал остановки), но не дольше eventTimeout.
 func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 	pool := w.H.Pool
 	c := Claim{Token: rand.Text()} // токен захвата (Н2)
@@ -76,11 +98,13 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		RETURNING id, payload, attempts, created_at`, c.Token).Scan(&c.ID, &c.Payload, &c.Attempts, &c.CreatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return false, w.releaseStale(ctx)
+			return false, nil
 		}
-		return false, err
+		return false, diag.Stage("claim", err)
 	}
-	err = w.H.Process(ctx, c)
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), eventTimeout)
+	err = w.H.Process(pctx, c)
+	cancel()
 	if err == nil {
 		return true, nil
 	}
@@ -104,11 +128,14 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		t := time.Now().Add(retryDelay(attempts, pol.base, pol.max))
 		next = &t
 	}
-	_, mErr := pool.Exec(ctx, `UPDATE webhook_inbox SET status = $3, attempts = $4, next_retry_at = $5, last_error = $6,
+	lastError := diag.String(err)
+	mctx, mcancel := context.WithTimeout(context.WithoutCancel(ctx), markTimeout) // срок события мог истечь
+	defer mcancel()
+	_, mErr := pool.Exec(mctx, `UPDATE webhook_inbox SET status = $3, attempts = $4, next_retry_at = $5, last_error = $6,
 		locked_at = NULL, locked_by = NULL, updated_at = now()
-		WHERE id = $1 AND status = 'processing' AND locked_by = $2`, c.ID, c.Token, status, attempts, next, err.Error())
-	slog.Error("webhook_inbox_retry_scheduled", "inbox_id", c.ID, "attempts", attempts, "status", status, "error", err)
-	return true, mErr
+		WHERE id = $1 AND status = 'processing' AND locked_by = $2`, c.ID, c.Token, status, attempts, next, lastError)
+	slog.Error("webhook_inbox_retry_scheduled", "inbox_id", c.ID, "attempts", attempts, "status", status, "error", lastError)
+	return true, diag.Stage("mark_retry", mErr)
 }
 
 // Insert пишет принятое событие в webhook_inbox; false — source_event_id уже был (повтор доставки).
@@ -122,6 +149,8 @@ func Insert(ctx context.Context, pool *pgxpool.Pool, sourceEventID, eventType st
 
 // releaseStale возвращает в очередь строки, зависшие в processing дольше staleClaim.
 func (w *Worker) releaseStale(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, markTimeout)
+	defer cancel()
 	tag, err := w.H.Pool.Exec(ctx, `UPDATE webhook_inbox SET status = 'pending', locked_at = NULL, locked_by = NULL, updated_at = now()
 		WHERE status = 'processing' AND locked_at < now() - make_interval(secs => $1)`, staleClaim.Seconds())
 	if err != nil {
