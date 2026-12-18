@@ -1,65 +1,61 @@
+# teyca-sync (Go) — один контейнер, базы данных внешние (DATABASE_URL, EXPORT_DB_URL), своего Postgres нет.
+# Arcane: Projects → Create Project → From Git Repo (этот репозиторий), compose — compose.yaml, переменные —
+# по .env.example; Build & Deploy. Без Arcane, из корня клона: docker compose --env-file .env up -d --build
+# Образ собирается на машине из исходников и никуда не публикуется (pull_policy: never).
+# Переменные без значения — пустая строка, а не ошибка compose: config/build проходят без .env; обязательные
+# (DATABASE_URL, TEYCA_TOKEN, TEYCA_API_KEY, WEBHOOK_AUTH_TOKEN) проверяет приложение при старте — выход с перечнем.
+# Миграции и разовый takeover (первый запуск на базе Python) — при старте контейнера, до открытия порта:
+# пока они не прошли, события не принимаются. Переключение с Python — docs/specs/switch/README.md.
+# Разработка с локальным Postgres — compose.dev.yaml.
+name: teyca-sync
+
 services:
-  migrate:
-    build: .
-    environment:
-      LOG_COMPONENT: migrate
-    env_file:
-      - ${COMPOSE_ENV_FILE:-.env}
-    command: alembic upgrade head
-    restart: "no"
-
   app:
-    build: .
-    ports:
-      - "8000:8000"
-    environment:
-      LOG_COMPONENT: app
-      HEARTBEAT_DIR: /var/run/teyca-sync
-    env_file:
-      - ${COMPOSE_ENV_FILE:-.env}
-    volumes:
-      - heartbeat-data:/var/run/teyca-sync
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-access-log
+    image: ${TEYCA_SYNC_IMAGE:-teyca-sync:${TEYCA_SYNC_VERSION:-local}}
+    build: { context: ./go }
+    pull_policy: never
     restart: unless-stopped
+    command: ["serve"]
+    stop_grace_period: 150s # больше срока задачи outbox (2 мин)
+    # Teyca шлёт webhook на этот порт; адрес привязки — TEYCA_SYNC_HTTP_BIND (за reverse proxy — 127.0.0.1:8000)
+    ports: ["${TEYCA_SYNC_HTTP_BIND:-0.0.0.0:8000}:8000"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-}
+      EXPORT_DB_URL: ${EXPORT_DB_URL:-}
+      WEBHOOK: ${WEBHOOK:-}
+      WEBHOOK_AUTH_ENABLED: ${WEBHOOK_AUTH_ENABLED:-}
+      WEBHOOK_AUTH_TOKEN: ${WEBHOOK_AUTH_TOKEN:-}
+      WEBHOOK_MAX_BODY_BYTES: ${WEBHOOK_MAX_BODY_BYTES:-}
+      WEBHOOK_INBOX_MAX_CONCURRENCY: ${WEBHOOK_INBOX_MAX_CONCURRENCY:-}
+      TEYCA_BASE_URL: ${TEYCA_BASE_URL:-}
+      TEYCA_API_KEY: ${TEYCA_API_KEY:-}
+      TEYCA_TOKEN: ${TEYCA_TOKEN:-}
+      TEYCA_RATE_LIMIT_PER_SECOND: ${TEYCA_RATE_LIMIT_PER_SECOND:-}
+      TEYCA_RATE_LIMIT_PER_MINUTE: ${TEYCA_RATE_LIMIT_PER_MINUTE:-}
+      TEYCA_RATE_LIMIT_PER_HOUR: ${TEYCA_RATE_LIMIT_PER_HOUR:-}
+      TEYCA_RATE_LIMIT_PER_DAY: ${TEYCA_RATE_LIMIT_PER_DAY:-}
+      LISTMONK_URL: ${LISTMONK_URL:-}
+      LISTMONK_USER: ${LISTMONK_USER:-}
+      LISTMONK_PASSWORD: ${LISTMONK_PASSWORD:-}
+      LISTMONK_LIST_IDS: ${LISTMONK_LIST_IDS:-}
+      LISTMONK_REQUEST_TIMEOUT_SECONDS: ${LISTMONK_REQUEST_TIMEOUT_SECONDS:-}
+      CONSENT_BONUS_AMOUNT: ${CONSENT_BONUS_AMOUNT:-}
+      CONSENT_SYNC_BATCH_SIZE: ${CONSENT_SYNC_BATCH_SIZE:-}
+      CONSENT_SYNC_INTERVAL_SECONDS: ${CONSENT_SYNC_INTERVAL_SECONDS:-}
+      LISTMONK_RECONCILE_INTERVAL_SECONDS: ${LISTMONK_RECONCILE_INTERVAL_SECONDS:-}
+      OUTBOX_PENDING_MAX_AGE_SECONDS: ${OUTBOX_PENDING_MAX_AGE_SECONDS:-}
+      INBOX_PENDING_MAX_AGE_SECONDS: ${INBOX_PENDING_MAX_AGE_SECONDS:-}
+      HEALTH_DEAD_WINDOW_SECONDS: ${HEALTH_DEAD_WINDOW_SECONDS:-}
+      TAKEOVER_NOT_SENT: ${TAKEOVER_NOT_SENT:-}
+      TZ: ${TZ:-Europe/Moscow}
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
     healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - 'import os, urllib.request; path = os.environ.get("WEBHOOK", "/webhook").strip() or "/webhook"; path = path if path.startswith("/") else f"/{path}"; urllib.request.urlopen(f"http://127.0.0.1:8000{path}/live", timeout=5)'
+      test: ["CMD", "/teyca-sync", "healthcheck"]
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 20s
-
-  worker:
-    build: .
-    environment:
-      LOG_COMPONENT: worker
-      HEARTBEAT_DIR: /var/run/teyca-sync
-    env_file:
-      - ${COMPOSE_ENV_FILE:-.env}
-    volumes:
-      - heartbeat-data:/var/run/teyca-sync
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-    command: python -m app.workers.run_worker
-    restart: unless-stopped
-    healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - 'import asyncio; from app.service_health import all_worker_heartbeats_fresh; raise SystemExit(0 if asyncio.run(all_worker_heartbeats_fresh()) else 1)'
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
-
-volumes:
-  heartbeat-data:
-    name: ${HEARTBEAT_VOLUME_NAME:-teyca-sync_heartbeat-data}
+      start_period: 240s # takeover при первом запуске ждёт тишины Python до 3 мин
