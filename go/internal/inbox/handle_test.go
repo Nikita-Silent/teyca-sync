@@ -462,3 +462,25 @@ func TestRetryMarkWithLostClaimIsLogged(t *testing.T) {
 		t.Fatalf("row = %v", got)
 	}
 }
+
+// Схема старой БД владельца: в old_sums переносятся только целые visits (check_count), без ошибок и повторов.
+func TestMergeWithOwnerOldSchema(t *testing.T) {
+	oldPool, oldURL := freshPool(t, false)
+	if _, err := oldPool.Exec(context.Background(), `CREATE TABLE users (user_id bigint, phone varchar, email varchar,
+		average_check integer, balance integer, check_count integer, check_sum integer, base_coefficient numeric,
+		coefficient numeric, withdraw_percent integer, last_visit_date timestamp, osmi_setup boolean);
+		INSERT INTO users (user_id, phone, average_check, balance, check_count, check_sum, base_coefficient)
+		VALUES (1, '+7 (900) 123-45-67', 450, 15099, 7, 3150, 1.5)`); err != nil {
+		t.Fatal(err)
+	}
+	e := newEnv(t, oldURL)
+	id := e.push("CREATE", map[string]any{"user_id": 1, "email": "a@ok.test", "phone": "89001234567"}, t0, t0)
+	e.run()
+	if got := e.val(`SELECT status FROM webhook_inbox WHERE id = $1`, id); got != "done" {
+		t.Fatalf("inbox = %v", got)
+	}
+	if got := e.val(`SELECT (payload->'old_sums')::text || '|' || (payload->>'old_bonus_value') FROM external_call_outbox
+		WHERE dedupe_key = 'merge-finalize:1'`); got != `{"summ": null, "visits": 7, "summ_all": null, "visits_all": null}|150` {
+		t.Fatalf("merge payload = %v", got)
+	}
+}

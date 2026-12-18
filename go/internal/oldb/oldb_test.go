@@ -108,3 +108,31 @@ func TestShortPhoneSkipsDB(t *testing.T) {
 		t.Fatalf("got %v %v", d, err)
 	}
 }
+
+// Схема старой БД, присланная владельцем: summ, summ_all, visits_all, bonus и visits нет;
+// бонус — balance, средний чек — average_check, сумма чеков — check_sum, визиты — check_count (все integer).
+const ownerSchema = `user_id bigint, phone varchar, email varchar, card_number varchar, first_name varchar, last_name varchar,
+	birth_date varchar, gender varchar, average_check integer, balance integer, check_count integer, check_sum integer,
+	base_coefficient numeric, coefficient numeric, withdraw_percent integer, resto_id integer,
+	last_visit_date timestamp, register_date timestamp, osmi_setup boolean, osmi_id varchar`
+
+func TestOwnerSchema(t *testing.T) {
+	r := oldDB(t, ownerSchema,
+		`INSERT INTO users (user_id, phone, average_check, balance, check_count, check_sum, base_coefficient, coefficient,
+			last_visit_date, osmi_setup) VALUES (1, '+7 (900) 111-22-33', 450, 15099, 7, 3150, 1.5, 0.25, now(), true),
+			(2, '89004445566', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)`)
+	d, err := r.Get(context.Background(), ptr("79001112233"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Summ != nil || d.SummAll != nil || d.VisitsAll != nil {
+		t.Fatalf("missing columns must give no value: %v %v %v", d.Summ, d.SummAll, d.VisitsAll)
+	}
+	if *d.Bonus != 150 || d.SummLast.String() != "450" || d.CheckSumm.String() != "3150" || *d.Visits != 7 || !d.HasMergeData() {
+		t.Fatalf("got bonus=%v summ_last=%v check_summ=%v visits=%v", *d.Bonus, d.SummLast, d.CheckSumm, *d.Visits)
+	}
+	d, err = r.Get(context.Background(), ptr("89004445566"))
+	if err != nil || d == nil || d.HasMergeData() {
+		t.Fatalf("all-NULL row: %+v %v", d, err)
+	}
+}
