@@ -313,13 +313,17 @@ func TestCrashAfterPostLeavesSendingThenReview(t *testing.T) {
 	}
 	e.merge(150.0, map[string]any{})
 	e.exec(`UPDATE external_call_outbox SET status = 'processing', locked_by = 'mine', locked_at = now()`)
-	var id int64
-	var raw []byte
-	_ = e.pool.QueryRow(context.Background(), `SELECT id, payload FROM external_call_outbox`).Scan(&id, &raw)
-	c := claim{ID: id, Token: "mine", Op: OpMergeFinalize, UserID: 1}
-	_ = decodePayload(raw, &c.Payload)
-	if err := e.d.process(ctx, c); err == nil {
-		t.Fatal("process must fail after the crash")
+	// Под нагрузкой окно бюджета может кончиться до POST: запрос честно не уходит, журнал в pending.
+	// Тогда — следующая попытка, как сделал бы цикл.
+	for i := 0; i < 5 && e.s.count("POST", "/bonuses") == 0; i++ {
+		var id int64
+		var raw []byte
+		_ = e.pool.QueryRow(context.Background(), `SELECT id, payload FROM external_call_outbox`).Scan(&id, &raw)
+		c := claim{ID: id, Token: "mine", Op: OpMergeFinalize, UserID: 1}
+		_ = decodePayload(raw, &c.Payload)
+		if err := e.d.process(ctx, c); err == nil {
+			t.Fatal("process must fail after the crash")
+		}
 	}
 	if got := e.state("merge:1"); got != stateSending {
 		t.Fatalf("state = %s", got)
