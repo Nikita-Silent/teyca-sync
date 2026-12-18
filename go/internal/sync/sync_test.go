@@ -534,9 +534,9 @@ func TestReconcileMapsByTrimmedEmail(t *testing.T) {
 func TestLoopPausesBetweenBusyRuns(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
-	runs := 0
-	Loop(ctx, "t", time.Hour, func(context.Context) (int, error) { runs++; return 1, nil })
-	if runs != 2 {
-		t.Fatalf("runs = %d", runs)
+	runs, beats := 0, 0
+	Loop(ctx, "t", time.Hour, func() { beats++ }, func(context.Context) (int, error) { runs++; return 1, nil })
+	if runs != 2 || beats != 2 {
+		t.Fatalf("runs = %d, beats = %d", runs, beats)
 	}
 }

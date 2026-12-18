@@ -5,12 +5,21 @@
 ```sh
 DATABASE_URL=postgres://... go run ./cmd/teyca-sync migrate  # миграции goose
 DATABASE_URL=postgres://... go run ./cmd/teyca-sync serve    # :8000: POST $WEBHOOK, /live, /ready, /health; inbox-воркеры
+DATABASE_URL=postgres://... go run ./cmd/teyca-sync replay-dead [--since 2026-08-28T00:00:00] [--event-type CREATE] [--batch-size 200] [--apply]
 TEST_DATABASE_URL=postgres://postgres:...@localhost:5432/postgres?sslmode=disable go test -race ./...
 ```
 
 ## Окружение
 
 Имена — как у Python-прода (`app/config.py`), значения по умолчанию те же: `DATABASE_URL` (обязательна; DSN `postgresql+asyncpg://` тоже принимается), `WEBHOOK`, `WEBHOOK_AUTH_ENABLED`, `WEBHOOK_AUTH_TOKEN`, `WEBHOOK_MAX_BODY_BYTES`, `WEBHOOK_INBOX_MAX_CONCURRENCY`, `EXPORT_DB_URL`, `LISTMONK_LIST_IDS`. Политики повтора inbox — константы со значениями прода (`internal/inbox/worker.go`).
+
+## /health, watchdog
+
+- `/live` — процесс жив (для Docker healthcheck), `/ready` — БД доступна, `/health` — для Uptime Kuma. `/health` отдаёт 503, если есть записи журнала бонусов на разборе, новые `dead` в inbox или outbox за `HEALTH_DEAD_WINDOW_SECONDS` (по умолчанию сутки), самая старая задача в очереди стоит без движения дольше `OUTBOX_PENDING_MAX_AGE_SECONDS` / `INBOX_PENDING_MAX_AGE_SECONDS` (час / 15 минут) или молчит фоновый цикл. Счётчики в ответе отдаются и при 503.
+- Циклы (inbox, outbox, consent-sync, reconcile) отмечаются перед каждым прогоном. Порог молчания — самый долгий прогон плюс пауза (inbox 2 мин, outbox 10 мин, consent-sync и reconcile — интервал + 30 мин). Если цикл молчит втрое дольше порога, watchdog завершает процесс (`exit 1`), и Docker его перезапускает.
+- `replay-dead` — как `service_workers/run_replay_dead_webhook_inbox.py`: без `--apply` только план, с ним dead-строки под фильтрами возвращаются в `pending` с нулевым счётчиком попыток. В лог идут id, тип, попытки и время, без payload и `last_error`.
+
+Разовый прогон перед переключением — `docs/specs/replay/README.md`.
 
 ## Схема
 

@@ -1,9 +1,12 @@
-// Command teyca-sync: migrate — миграции схемы; serve — HTTP и воркеры.
+// Command teyca-sync: migrate — миграции схемы; serve — HTTP и воркеры; replay-dead — вернуть dead-строки
+// webhook_inbox в очередь.
 package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -26,6 +29,7 @@ import (
 	"github.com/Nikita-Silent/teyca-sync/go/internal/outbox"
 	lmsync "github.com/Nikita-Silent/teyca-sync/go/internal/sync"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/teyca"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/watch"
 )
 
 func main() {
@@ -37,8 +41,20 @@ func main() {
 }
 
 func run(args []string, addr string) error {
-	if len(args) != 1 || (args[0] != "migrate" && args[0] != "serve") {
-		return diag.Safef("usage: teyca-sync migrate|serve")
+	usage := diag.Safef("usage: teyca-sync migrate|serve|replay-dead [--since T] [--event-type T] [--batch-size N] [--apply]")
+	if len(args) == 0 || (args[0] != "replay-dead" && len(args) != 1) {
+		return usage
+	}
+	var replay *replayArgs
+	switch args[0] {
+	case "migrate", "serve":
+	case "replay-dead":
+		var err error
+		if replay, err = parseReplay(args[1:]); err != nil {
+			return err
+		}
+	default:
+		return usage
 	}
 	// migrate зависит только от DATABASE_URL; настройки HTTP и старой БД проверяет serve.
 	dbURL, err := config.DatabaseURL()
@@ -67,13 +83,19 @@ func run(args []string, addr string) error {
 	if err := db.CheckSchema(ctx, conn); err != nil {
 		return err
 	}
+	if replay != nil {
+		return replay.run(ctx, pool)
+	}
 
+	// Пороги молчания: самый долгий прогон цикла плюс пауза между прогонами.
+	beats := watch.New()
 	// Маршруты и порт — до запуска воркеров: при ошибке события не обрабатываются без HTTP.
 	handler := httpapi.Handler(httpapi.Options{
 		Webhook: cfg.Webhook, AuthEnabled: cfg.AuthEnabled, AuthToken: cfg.AuthToken, MaxBodyBytes: cfg.MaxBodyBytes,
 		Ping: pool.Ping,
 		Health: func(ctx context.Context) (map[string]any, error) {
-			return outbox.Health(ctx, pool, cfg.PendingMaxAge) // красный при needs_review и старой очереди
+			return watch.Health(ctx, pool, watch.Limits{OutboxMaxAge: cfg.PendingMaxAge, InboxMaxAge: cfg.InboxMaxAge,
+				DeadWindow: cfg.DeadWindow}, beats)
 		},
 		Insert: func(ctx context.Context, sourceEventID, eventType string, payload []byte, traceID string) (bool, error) {
 			return inbox.Insert(ctx, pool, sourceEventID, eventType, payload, traceID)
@@ -88,6 +110,7 @@ func run(args []string, addr string) error {
 	worker := &inbox.Worker{
 		H:           &inbox.Handler{Pool: pool, OldDB: old, MX: inbox.NewMXChecker(), ListIDs: cfg.ListmonkListIDs},
 		Concurrency: cfg.InboxConcurrency,
+		Beat:        beats.Add("webhook_inbox", 2*time.Minute),
 	}
 	if cfg.ListmonkURL == "" || len(cfg.ListmonkListIDs) == 0 { // как Python: не обязательны, но listmonk_upsert без них уйдёт в dead
 		slog.Warn("listmonk_not_configured", "url_set", cfg.ListmonkURL != "", "list_ids", len(cfg.ListmonkListIDs))
@@ -100,18 +123,25 @@ func run(args []string, addr string) error {
 		Listmonk: &listmonk.Client{BaseURL: cfg.ListmonkURL, User: cfg.ListmonkUser, Password: cfg.ListmonkPassword,
 			HTTP: &http.Client{Timeout: cfg.ListmonkTimeout}},
 		ConsentBonus: cfg.ConsentBonus,
+		Beat:         beats.Add("outbox", 10*time.Minute),
 	}
 	syncer := &lmsync.Runner{Pool: pool, Listmonk: dispatcher.Listmonk, ListIDs: cfg.ListmonkListIDs, BatchSize: cfg.SyncBatchSize}
 	wctx, stopWorkers := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	wg.Add(4)
+	consentBeat := beats.Add("consent_sync", cfg.ConsentInterval+30*time.Minute)
+	reconcileBeat := beats.Add("listmonk_reconcile", cfg.ReconcileInterval+30*time.Minute)
+	wg.Add(5)
 	go func() {
 		defer wg.Done()
-		lmsync.Loop(wctx, "consent_sync", cfg.ConsentInterval, syncer.Consent)
+		lmsync.Loop(wctx, "consent_sync", cfg.ConsentInterval, consentBeat, syncer.Consent)
 	}()
 	go func() {
 		defer wg.Done()
-		lmsync.Loop(wctx, "listmonk_reconcile", cfg.ReconcileInterval, syncer.Reconcile)
+		lmsync.Loop(wctx, "listmonk_reconcile", cfg.ReconcileInterval, reconcileBeat, syncer.Reconcile)
+	}()
+	go func() {
+		defer wg.Done()
+		beats.Watchdog(wctx, 30*time.Second, os.Exit)
 	}()
 	go func() {
 		defer wg.Done()
@@ -143,4 +173,61 @@ func serve(ctx context.Context, ln net.Listener, h http.Handler) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutdownCtx)
+}
+
+type replayArgs struct {
+	since     *time.Time
+	eventType string
+	batch     int
+	apply     bool
+}
+
+// parseReplay — флаги run_replay_dead_webhook_inbox.py; --since без зоны считается UTC, как там.
+func parseReplay(args []string) (*replayArgs, error) {
+	fs := flag.NewFlagSet("replay-dead", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	since := fs.String("since", "", "")
+	r := &replayArgs{}
+	fs.StringVar(&r.eventType, "event-type", "", "")
+	fs.IntVar(&r.batch, "batch-size", 200, "")
+	fs.BoolVar(&r.apply, "apply", false, "")
+	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
+		return nil, diag.Safef("replay-dead: bad arguments")
+	}
+	if r.batch < 1 {
+		return nil, diag.Safef("replay-dead: --batch-size must be positive")
+	}
+	switch r.eventType {
+	case "", "CREATE", "UPDATE", "DELETE":
+	default:
+		return nil, diag.Safef("replay-dead: --event-type must be CREATE, UPDATE or DELETE")
+	}
+	if *since != "" {
+		t, err := time.Parse(time.RFC3339, *since)
+		if err != nil {
+			if t, err = time.ParseInLocation("2006-01-02T15:04:05", *since, time.UTC); err != nil {
+				return nil, diag.Safef("replay-dead: --since must be ISO 8601")
+			}
+		}
+		r.since = &t
+	}
+	return r, nil
+}
+
+func (r *replayArgs) run(ctx context.Context, pool *pgxpool.Pool) error {
+	rows, replayed, err := inbox.ReplayDead(ctx, pool, r.since, r.eventType, r.batch, r.apply)
+	if err != nil {
+		return err
+	}
+	slog.Info("replay_dead_webhook_inbox_plan", "candidates", len(rows))
+	for _, row := range rows {
+		slog.Info("replay_dead_webhook_inbox_candidate", "inbox_id", row.ID, "event_type", row.EventType,
+			"attempts", row.Attempts, "created_at", row.CreatedAt)
+	}
+	if !r.apply {
+		slog.Info("replay_dead_webhook_inbox_dry_run_complete", "candidates", len(rows))
+		return nil
+	}
+	slog.Info("replay_dead_webhook_inbox_apply_complete", "candidates", len(rows), "replayed", replayed)
+	return nil
 }

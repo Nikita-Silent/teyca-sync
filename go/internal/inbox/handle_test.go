@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -530,5 +531,18 @@ func TestDeleteLockOrderWithOutboxBlock(t *testing.T) {
 		|| '|' || (SELECT status || ':' || coalesce(last_error, '') FROM external_call_outbox WHERE operation = 'teyca_block_invalid_email')`)
 	if got != "done:|done:" {
 		t.Fatalf("inbox|outbox = %v", got)
+	}
+}
+
+// Цикл отмечается для watchdog и /health и на пустой очереди.
+func TestWorkerBeats(t *testing.T) {
+	e := newEnv(t, "")
+	var n atomic.Int32
+	e.w.Beat = func() { n.Add(1) }
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	e.w.Run(ctx)
+	if n.Load() < 2 {
+		t.Fatalf("beats = %d", n.Load())
 	}
 }

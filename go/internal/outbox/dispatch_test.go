@@ -810,3 +810,15 @@ func TestPythonTaskSumsFromOwnerOldDB(t *testing.T) {
 		t.Fatalf("PUT = %+v", put)
 	}
 }
+
+// Цикл отмечается для watchdog и /health и на пустой очереди.
+func TestDispatcherBeats(t *testing.T) {
+	e := newEnv(t)
+	n := 0
+	e.d.Beat = func() { n++ }
+	ctx, cancel := context.WithTimeout(context.Background(), pollInterval+time.Second)
+	defer cancel()
+	if err := e.d.Run(ctx); err != nil || n < 2 {
+		t.Fatalf("beats = %d, err = %v", n, err)
+	}
+}

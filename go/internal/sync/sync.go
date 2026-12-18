@@ -51,9 +51,11 @@ type Runner struct {
 	BatchSize int     // CONSENT_SYNC_BATCH_SIZE
 }
 
-// Loop — как scheduled_task.py: без паузы, пока прогон что-то обработал, иначе пауза interval.
-func Loop(ctx context.Context, name string, interval time.Duration, run func(context.Context) (int, error)) {
+// Loop — как scheduled_task.py, но с паузой minPause, пока прогон что-то обработал, иначе пауза interval.
+// beat — отметка цикла для watchdog и /health, перед каждым прогоном.
+func Loop(ctx context.Context, name string, interval time.Duration, beat func(), run func(context.Context) (int, error)) {
 	for ctx.Err() == nil {
+		beat()
 		n, err := run(ctx)
 		if err != nil && ctx.Err() == nil {
 			slog.Error(name+"_failed", "error", diag.String(err))

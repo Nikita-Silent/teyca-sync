@@ -34,6 +34,8 @@ type Config struct {
 	ListmonkTimeout   time.Duration
 	ConsentBonus      string        // CONSENT_BONUS_AMOUNT, как его отправляет Python: str(Decimal)
 	PendingMaxAge     time.Duration // порог возраста самой старой задачи outbox для /health (Н2)
+	InboxMaxAge       time.Duration // то же для webhook_inbox, INBOX_PENDING_MAX_AGE_SECONDS
+	DeadWindow        time.Duration // dead за это время — /health красный, HEALTH_DEAD_WINDOW_SECONDS
 	ConsentInterval   time.Duration // CONSENT_SYNC_INTERVAL_SECONDS
 	ReconcileInterval time.Duration // LISTMONK_RECONCILE_INTERVAL_SECONDS
 	SyncBatchSize     int           // CONSENT_SYNC_BATCH_SIZE, общий для consent-sync и reconcile
@@ -90,6 +92,7 @@ func Load() (Config, error) {
 		name, def string
 		dst       *time.Duration
 	}{{"LISTMONK_REQUEST_TIMEOUT_SECONDS", "15", &c.ListmonkTimeout}, {"OUTBOX_PENDING_MAX_AGE_SECONDS", "3600", &c.PendingMaxAge},
+		{"INBOX_PENDING_MAX_AGE_SECONDS", "900", &c.InboxMaxAge}, {"HEALTH_DEAD_WINDOW_SECONDS", "86400", &c.DeadWindow},
 		{"CONSENT_SYNC_INTERVAL_SECONDS", "3600", &c.ConsentInterval}, {"LISTMONK_RECONCILE_INTERVAL_SECONDS", "300", &c.ReconcileInterval}} {
 		f, err := strconv.ParseFloat(env(kv.name, kv.def), 64)
 		if err != nil || f <= 0 || f > 1e9 {
