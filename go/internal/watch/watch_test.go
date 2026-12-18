@@ -15,7 +15,7 @@ import (
 	"github.com/Nikita-Silent/teyca-sync/go/internal/db"
 )
 
-// Watchdog выходит с кодом 1, только когда цикл молчит дольше watchdogFactor·limit; отметка его спасает.
+// Watchdog срабатывает, только когда цикл молчит дольше watchdogFactor·limit; отметка его спасает.
 func TestWatchdog(t *testing.T) {
 	b := New()
 	beat := b.Add("a", 40*time.Millisecond)
@@ -32,11 +32,11 @@ func TestWatchdog(t *testing.T) {
 			}
 		}
 	}()
-	code := make(chan int, 1)
-	go b.Watchdog(ctx, 10*time.Millisecond, func(c int) { code <- c })
+	fired := make(chan struct{}, 1)
+	go b.Watchdog(ctx, 10*time.Millisecond, func() { fired <- struct{}{} })
 	select {
-	case c := <-code:
-		t.Fatalf("exit %d while beating", c)
+	case <-fired:
+		t.Fatal("fired while beating")
 	case <-time.After(300 * time.Millisecond):
 	}
 	if s := b.silent(1); len(s) != 0 {
@@ -48,12 +48,9 @@ func TestWatchdog(t *testing.T) {
 		t.Fatalf("silent = %v", s)
 	}
 	select {
-	case c := <-code:
-		if c != 1 {
-			t.Fatalf("exit %d", c)
-		}
+	case <-fired:
 	case <-ctx.Done():
-		t.Fatal("no exit")
+		t.Fatal("not fired")
 	}
 }
 
@@ -108,6 +105,9 @@ func TestHealth(t *testing.T) {
 	if d := check("inbox pending too old"); d["inbox_oldest_idle_seconds"].(*int64) == nil || *d["inbox_oldest_idle_seconds"].(*int64) < 1200 {
 		t.Fatalf("details = %v", d)
 	}
+	// failed, ждущая повтора: возраст считается от next_retry_at, а не от последней попытки.
+	exec(`UPDATE webhook_inbox SET status = 'failed', next_retry_at = now() - interval '1 minute'`)
+	check("")
 	exec(`UPDATE webhook_inbox SET status = 'dead'`)
 	if d := check("recent dead rows"); d["inbox_dead_recent"] != int64(1) {
 		t.Fatalf("details = %v", d)

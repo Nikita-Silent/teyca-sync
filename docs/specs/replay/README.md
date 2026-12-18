@@ -1,19 +1,26 @@
 # Разовый прогон перед переключением
 
-Спека, раздел 5. Python и Go обрабатывают одну и ту же неделю событий на двух копиях одного бэкапа. Обе версии ходят в свои заглушки Teyca и Listmonk, а результат сравнивается. Это не режим в коде. Здесь лежат заглушки (`stub.go`), подготовка копии (`prepare.sql`) и срез для сравнения (`compare.sql`).
+Спека, раздел 5. Python и Go обрабатывают одну и ту же неделю событий на двух копиях одного бэкапа: неделю **после** момента бэкапа, чтобы состояние копий было до этих событий и бонусы за неделю действительно отправлялись. Обе версии ходят в свои заглушки Teyca и Listmonk, а результат сравнивается. Это не режим в коде. Здесь лежат заглушки (`stub.go`), подготовка копии (`prepare.sql`) и срез для сравнения (`compare.sql`).
 
-Только копии: прод-БД, настоящие Teyca и Listmonk не трогать. В журналах заглушек есть email клиентов из бэкапа, поэтому держать их рядом с копиями и удалить после разбора. Токен Teyca в журнал не пишется.
+Только копии: прод-БД, настоящие Teyca и Listmonk не трогать. В журналах заглушек есть email клиентов из бэкапа, поэтому держать их рядом с копиями и удалить после разбора. Токен Teyca в журнал не пишется. `week.csv` содержит payload клиентов — удалить вместе с журналами.
 
 ## 1. Копии
 
+Нужны два бэкапа прода: A в момент T0 и более поздний B (через неделю). Состояние берётся из A, события — из B.
+
 ```sh
-# бэкап прода → две БД на одноразовом Postgres 18
-createdb -h $H replay_py && pg_restore -h $H -d replay_py --no-owner backup.dump
-createdb -h $H replay_go && pg_restore -h $H -d replay_go --no-owner backup.dump
+# бэкап A → две БД на одноразовом Postgres 18
+createdb -h $H replay_py && pg_restore -h $H -d replay_py --no-owner backupA.dump
+createdb -h $H replay_go && pg_restore -h $H -d replay_go --no-owner backupA.dump
+# бэкап B → третья БД, только для выгрузки событий; T0 — момент бэкапа A
+createdb -h $H replay_b && pg_restore -h $H -d replay_b --no-owner backupB.dump
+psql "$B_URL" -XAt -c "\copy (SELECT source_event_id, event_type, payload, trace_id, created_at FROM webhook_inbox
+  WHERE created_at >= '$T0' ORDER BY created_at) TO 'week.csv' CSV"
+dropdb -h $H replay_b
 # старая БД — копия, общая для обеих версий (она заморожена)
-# неделя событий до момента бэкапа снова в pending
-psql "$PY_URL" -v since="'2026-12-01 00:00:00+00'" -f prepare.sql
-psql "$GO_URL" -v since="'2026-12-01 00:00:00+00'" -f prepare.sql
+# события недели после T0 — в pending на обеих копиях (из каталога с week.csv)
+psql "$PY_URL" -f prepare.sql
+psql "$GO_URL" -f prepare.sql
 # Go: служебная таблица goose (схему прода не меняет)
 DATABASE_URL="$GO_URL" go run ./go/cmd/teyca-sync migrate
 ```
@@ -26,7 +33,7 @@ DATABASE_URL="$GO_URL" go run ./go/cmd/teyca-sync migrate
 psql "$PY_URL" -X --csv -t -c "SELECT subscriber_id, email, status, coalesce(list_ids, '') FROM listmonk_users
   WHERE subscriber_id IS NOT NULL" > seed.csv
 # DROP — user_id, на которых заглушка примет POST бонуса и оборвёт соединение (точки обрыва):
-# взять несколько пользователей с событием в этой неделе, у которых ожидается бонус за согласие или merge.
+# взять несколько пользователей с событием в week.csv, у которых ожидается бонус за согласие или merge.
 go run docs/specs/replay/stub.go -teyca :18081 -listmonk :18082 -journal py.jsonl -seed seed.csv -drop $DROP
 go run docs/specs/replay/stub.go -teyca :18091 -listmonk :18092 -journal go.jsonl -seed seed.csv -drop $DROP
 ```

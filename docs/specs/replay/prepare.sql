@@ -1,11 +1,16 @@
--- Подготовка копии бэкапа к разовому прогону (спека, раздел 5). Запускается на КАЖДОЙ из двух копий:
---   psql "$COPY_URL" -v since="'2026-12-01 00:00:00+00'" -f prepare.sql
--- since — начало недели перед моментом бэкапа. Только копии: прод не трогать.
+-- Подготовка копии бэкапа A к разовому прогону (спека, раздел 5). Запускается на КАЖДОЙ из двух копий
+-- из каталога, где лежит week.csv — события недели ПОСЛЕ момента бэкапа A, выгруженные из более позднего
+-- бэкапа B (README, шаг 1). Состояние копии — до этих событий, поэтому бонусы и merge за неделю
+-- действительно отправляются. Только копии: прод не трогать.
+--   psql "$COPY_URL" -f prepare.sql
 BEGIN;
-UPDATE webhook_inbox SET status = 'pending', attempts = 0, next_retry_at = NULL, locked_at = NULL, locked_by = NULL,
-    last_error = NULL, processed_at = NULL, updated_at = now()
-WHERE created_at >= :since::timestamptz;
+CREATE TEMP TABLE week (source_event_id text, event_type text, payload jsonb, trace_id text, created_at timestamptz)
+    ON COMMIT DROP;
+\copy week FROM 'week.csv' CSV
+INSERT INTO webhook_inbox (source_event_id, event_type, payload, trace_id, status, attempts, created_at, updated_at)
+SELECT source_event_id, event_type, payload, trace_id, 'pending', 0, created_at, now() FROM week ORDER BY created_at
+ON CONFLICT (source_event_id) DO NOTHING;
 -- Бюджет Teyca не должен тормозить прогон: окна копии начинаются с нуля.
 DELETE FROM teyca_call_budget;
-SELECT count(*) AS inbox_reset FROM webhook_inbox WHERE status = 'pending';
+SELECT (SELECT count(*) FROM week) AS week_events, (SELECT count(*) FROM webhook_inbox WHERE status = 'pending') AS inbox_pending;
 COMMIT;

@@ -57,9 +57,10 @@ func (b *Beats) silent(factor time.Duration) []string {
 	return out
 }
 
-// Watchdog раз в every проверяет циклы; молчащий дольше watchdogFactor·limit завершает процесс
-// через exit(1) — Docker перезапустит контейнер (Н7). exit — os.Exit; параметр для теста.
-func (b *Beats) Watchdog(ctx context.Context, every time.Duration, exit func(int)) {
+// Watchdog раз в every проверяет циклы; если какой-то молчит дольше watchdogFactor·limit, вызывает
+// onSilent один раз и выходит. onSilent останавливает сервис и завершает процесс с кодом 1 —
+// Docker перезапустит контейнер (Н7, restart у сервиса go-app в compose).
+func (b *Beats) Watchdog(ctx context.Context, every time.Duration, onSilent func()) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -68,7 +69,7 @@ func (b *Beats) Watchdog(ctx context.Context, every time.Duration, exit func(int
 		}
 		if s := b.silent(watchdogFactor); len(s) > 0 {
 			slog.Error("watchdog_task_silent_exit", "tasks", s)
-			exit(1)
+			onSilent()
 			return
 		}
 	}
@@ -95,7 +96,8 @@ func Health(ctx context.Context, pool *pgxpool.Pool, l Limits, b *Beats) (map[st
 	var inboxAge *int64
 	var deadInbox, deadOutbox int64
 	if err := pool.QueryRow(ctx, `SELECT
-		(SELECT floor(extract(epoch FROM now() - min(updated_at)))::bigint FROM webhook_inbox WHERE status IN ('pending', 'failed')),
+		(SELECT floor(extract(epoch FROM now() - min(greatest(updated_at, coalesce(next_retry_at, updated_at)))))::bigint
+			FROM webhook_inbox WHERE status IN ('pending', 'failed')),
 		(SELECT count(*) FROM webhook_inbox WHERE status = 'dead' AND updated_at > now() - make_interval(secs => $1)),
 		(SELECT count(*) FROM external_call_outbox WHERE status = 'dead' AND updated_at > now() - make_interval(secs => $1))`,
 		l.DeadWindow.Seconds()).Scan(&inboxAge, &deadInbox, &deadOutbox); err != nil {

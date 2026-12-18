@@ -74,6 +74,8 @@ func (w *Worker) Run(ctx context.Context) {
 func (w *Worker) loop(ctx context.Context) {
 	for ctx.Err() == nil {
 		if w.Beat != nil {
+			// Отметка общая на Concurrency горутин: зависшую одну маскируют остальные. Допустимо — каждая
+			// обработка ограничена eventTimeout, а /health видит застрявшую строку по возрасту inbox.
 			w.Beat()
 		}
 		worked, err := w.RunOnce(ctx)
