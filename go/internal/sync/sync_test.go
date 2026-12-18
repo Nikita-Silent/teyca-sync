@@ -540,3 +540,66 @@ func TestLoopPausesBetweenBusyRuns(t *testing.T) {
 		t.Fatalf("runs = %d", runs)
 	}
 }
+
+// Время Listmonk с наносекундами: закладка хранится с точностью до микросекунд, поэтому сравнение идёт
+// в той же точности и прогон не застревает на одном подписчике. Два id в одной микросекунде при batch=1.
+func TestConsentWatermarkMicroseconds(t *testing.T) {
+	e := newEnv(t)
+	e.r.BatchSize = 1
+	e.user(1, "a@ok.test", 11)
+	e.user(2, "b@ok.test", 12)
+	e.user(3, "c@ok.test", 22)
+	e.lm.add(11, "a@ok.test", "enabled", t0.Add(time.Nanosecond), target)
+	e.lm.add(12, "b@ok.test", "enabled", t0.Add(2*time.Nanosecond), target)
+	e.lm.add(22, "c@ok.test", "blocklisted", t0.Add(time.Second), target)
+	for range 3 {
+		e.consent()
+	}
+	if got := e.val(`SELECT count(*) FROM external_call_outbox WHERE dedupe_key = 'consent-block:3'`); got != int64(1) {
+		t.Fatalf("block of the third subscriber = %v, watermark %s", got, e.watermark(sourceConsent))
+	}
+	if got := e.val(`SELECT count(*) FROM listmonk_users WHERE consent_pending`); got != int64(0) {
+		t.Fatalf("unchecked = %v", got)
+	}
+}
+
+// Восстановление пропавшего подписчика: email теперь у живого заблокированного подписчика другого
+// пользователя — его статус не меняется, маппинг прежний.
+func TestRestoreDoesNotChangeLiveSubscriberOfAnotherUser(t *testing.T) {
+	e := newEnv(t)
+	e.user(1, "a@ok.test", 11)
+	e.user(2, "b@ok.test", 22)
+	e.exec(`UPDATE listmonk_users SET email = NULL WHERE user_id = 2`)
+	e.exec(`UPDATE listmonk_users SET email = 'b@ok.test' WHERE user_id = 1`)
+	e.lm.add(22, "b@ok.test", "blocklisted", t0, target)
+	if _, err := e.r.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.lm.subs[22]; got.Status != "blocklisted" || !got.UpdatedAt.Equal(t0) {
+		t.Fatalf("live subscriber changed: %+v", got)
+	}
+	if got := e.val(`SELECT string_agg(user_id || ':' || subscriber_id, ',' ORDER BY user_id) FROM listmonk_users`); got != "1:11,2:22" {
+		t.Fatalf("mapping = %v", got)
+	}
+}
+
+// Пропавший подписчик, email которого у живой непривязанной заблокированной записи: она привязывается
+// с фактическим статусом (без PUT статуса), и блокировка в Teyca ставится той же транзакцией.
+func TestRestoreAdoptsLiveBlockedSubscriber(t *testing.T) {
+	e := newEnv(t)
+	e.user(1, "a@ok.test", 11)
+	s := e.lm.add(33, "a@ok.test", "blocklisted", t0, target)
+	before := s.UpdatedAt
+	if _, err := e.r.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.val(`SELECT subscriber_id || ':' || status FROM listmonk_users WHERE user_id = 1`); got != "33:blocklisted" {
+		t.Fatalf("mapping = %v", got)
+	}
+	if e.lm.subs[33].Status != "blocklisted" {
+		t.Fatalf("status changed: %+v (before %v)", e.lm.subs[33], before)
+	}
+	if got := e.val(`SELECT count(*) FROM external_call_outbox WHERE dedupe_key = 'consent-block:1'`); got != int64(1) {
+		t.Fatalf("block task = %v", got)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,6 +52,10 @@ type State struct {
 	ID      int64
 	Status  string // enabled | blocklisted
 	ListIDs []int64
+	// Blocked — подписчик или его подписка в одном из целевых списков заблокированы (как blocked в sync).
+	Blocked bool
+	// Existing — запись найдена по email после конфликта (чужая живая запись, а не созданная или своя).
+	Existing bool
 }
 
 type listRef struct {
@@ -131,6 +136,9 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 			if err := c.update(ctx, ex, email, name, attribs, lists, statusOr(ex.Status)); err != nil {
 				return State{}, err
 			}
+			st, err := c.state(ctx, effective, statusOr(ex.Status), lists)
+			st.Existing = true
+			return st, err
 		}
 		return c.state(ctx, effective, current, lists)
 	}
@@ -143,6 +151,7 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 	if err := check(ctx, 0); err != nil {
 		return State{}, err
 	}
+	existing := false
 	err := c.do(ctx, "create_subscriber", http.MethodPost, "/api/subscribers", body, &created)
 	var le *Error
 	if err != nil {
@@ -167,6 +176,7 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 			return State{}, err
 		}
 		created.Data = *ex
+		existing = true
 	}
 	id, ok := created.Data.id()
 	if !ok {
@@ -176,7 +186,9 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 	if fallback == "" {
 		fallback = "enabled"
 	}
-	return c.state(ctx, id, fallback, lists)
+	st, err := c.state(ctx, id, fallback, lists)
+	st.Existing = existing
+	return st, err
 }
 
 // Delete — DELETE /api/subscribers/{id}. Не 2xx — ошибка и повтор, как в проде.
@@ -222,15 +234,21 @@ func (c *Client) state(ctx context.Context, id int64, fallback string, lists []i
 	if sub != nil {
 		if st := normalizeStatus(sub.Status); st != "" {
 			ids := []int64{}
+			blocked := st == "blocklisted"
 			for _, l := range sub.Lists {
 				if n, err := strconv.ParseInt(l.ID.String(), 10, 64); err == nil {
 					ids = append(ids, n)
+					ls := l.SubscriptionStatus
+					if strings.TrimSpace(ls) == "" {
+						ls = l.Status
+					}
+					blocked = blocked || slices.Contains(lists, n) && normalizeStatus(ls) == "blocklisted"
 				}
 			}
-			return State{ID: id, Status: st, ListIDs: ids}, nil
+			return State{ID: id, Status: st, ListIDs: ids, Blocked: blocked}, nil
 		}
 	}
-	return State{ID: id, Status: fallback, ListIDs: lists}, nil
+	return State{ID: id, Status: fallback, ListIDs: lists, Blocked: fallback == "blocklisted"}, nil
 }
 
 func (c *Client) byQuery(ctx context.Context, action, query string) (*subscriber, error) {
@@ -297,7 +315,7 @@ func (c *Client) do(ctx context.Context, action, method, path string, body, out 
 		return fail(&Error{Action: action, Class: "read body", Err: err})
 	}
 	if len(data) > maxBody { // обрезанное тело дало бы «invalid JSON» без причины
-		return fail(&Error{Action: action, Err: errors.New("response too large")})
+		return fail(&Error{Action: action, Class: "response too large"})
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		// Listmonk сообщает о занятом email то 409, то 500 с текстом ошибки Postgres (listmonk.py:1171).
@@ -407,6 +425,9 @@ func (c *Client) Updated(ctx context.Context, listID int64, wmTime *time.Time, w
 		case s.CreatedAt != nil:
 			at = s.CreatedAt.UTC()
 		}
+		// Точность закладки — микросекунды (timestamptz в sync_state, datetime в Python): сравнение, порядок
+		// и сохранение в одной точности, иначе запись с наносекундами проходила фильтр снова и снова.
+		at = at.Truncate(time.Microsecond)
 		if wmTime != nil && (at.Before(*wmTime) || at.Equal(*wmTime) && id <= wmID) {
 			continue
 		}
@@ -458,23 +479,27 @@ func (c *Client) Existing(ctx context.Context, ids []int64) (map[int64]bool, err
 	return out, nil
 }
 
-// Restore — restore_subscriber (listmonk.py:797-874): создать подписчика (409 — обновить найденного по email)
-// и выставить желаемый статус. Пока нет Н4, пропавших подписчиков восстанавливаем, как в проде.
-func (c *Client) Restore(ctx context.Context, email string, listIDs []int64, attribs map[string]any, desired string) (State, error) {
+// Restore — restore_subscriber (listmonk.py:797-874): создать подписчика и выставить желаемый статус.
+// Пока нет Н4, пропавших подписчиков восстанавливаем, как в проде. 409 — живая запись с этим email:
+// её статус не меняется (в отличие от Python), State.Existing и фактический статус. check — как у Upsert.
+func (c *Client) Restore(ctx context.Context, email string, listIDs []int64, attribs map[string]any, desired string, check Check) (State, error) {
 	if strings.TrimSpace(email) == "" {
 		return State{}, diag.Safef("listmonk: cannot restore subscriber without email")
 	}
-	st, err := c.Upsert(ctx, email, listIDs, attribs, nil)
+	st, err := c.Upsert(ctx, email, listIDs, attribs, nil, check)
 	if err != nil {
 		return State{}, err
 	}
 	target := normalizeStatus(desired)
-	if target == "" {
+	if target == "" || st.Existing {
 		return st, nil
 	}
 	sub, err := c.byQuery(ctx, "subscriber_by_id", fmt.Sprintf("subscribers.id=%d", st.ID))
 	if err != nil || sub == nil {
 		return st, err
+	}
+	if err := check(ctx, st.ID); err != nil {
+		return State{}, err
 	}
 	if err := c.update(ctx, sub, sub.Email, sub.Name, decodeAttribs(sub.Attribs), normalizeLists(listIDs), target); err != nil {
 		return State{}, err
