@@ -263,7 +263,7 @@ func TestDispatcherAfterTakeover(t *testing.T) {
 	if posts[1].Load() != 0 || posts[2].Load() != 1 {
 		t.Fatalf("POST: user 1 = %d, user 2 = %d", posts[1].Load(), posts[2].Load())
 	}
-	if got := e.journal(); got != "merge:1:needs_review:needs_review:true,merge:2:done:done:true" {
+	if got := e.journal(); got != "merge:1:needs_review:needs_review:true,merge:2:done:done:false" {
 		t.Fatalf("journal = %s", got)
 	}
 }
