@@ -397,25 +397,28 @@ func (r *Runner) consistency(ctx context.Context) (int, error) {
 		if err != nil {
 			return restored, err
 		}
-		// Перед изменением в Listmonk: подписчик, найденный по email, не связан с другим пользователем.
-		check := func(ctx context.Context, id int64) error {
-			if id == 0 {
-				return nil
-			}
-			users, err := r.usersBySubscriber(ctx, id)
+		// Перед изменением в Listmonk и до конца запроса: пользователь и его маппинг не меняются, подписчик,
+		// найденный по email, не связан с другим пользователем (порядок блокировок — как в writeMapping).
+		check := func(ctx context.Context, id int64) (func(), error) {
+			tx, err := r.Pool.Begin(ctx)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			for _, u := range users {
-				if u != x.userID {
-					return diag.Safef("%w: subscriber_id is mapped to another user", errMappingConflict)
-				}
+			release := func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }
+			if err := r.holdMapping(ctx, tx, x.userID, x.subID, id); err != nil {
+				release()
+				return nil, err
 			}
-			return nil
+			return release, nil
 		}
 		st, err := r.Listmonk.Restore(ctx, deref(x.email), lists, attribs, deref(x.status), check)
 		if errors.Is(err, errMappingConflict) {
 			log.Error("listmonk_reconcile_mapping_conflict", "error", diag.String(err))
+			continue
+		}
+		if errors.Is(err, errMappingGone) {
+			log.Info("listmonk_reconcile_consistency_mapping_changed")
+			last = x.userID
 			continue
 		}
 		if err != nil {
@@ -513,6 +516,35 @@ func (r *Runner) writeMapping(ctx context.Context, userID, subID int64, email, s
 		}
 		return outbox.EnqueueConsentBlock(ctx, tx, "reconcile", userID, subID)
 	})
+}
+
+// holdMapping — блокировки на время запроса восстановления: пользователь, его маппинг (всё ещё oldSub),
+// subscriber_id; подписчик не должен быть связан с другим пользователем.
+func (r *Runner) holdMapping(ctx context.Context, tx pgx.Tx, userID, oldSub, id int64) error {
+	var one int
+	err := tx.QueryRow(ctx, `SELECT 1 FROM users WHERE user_id = $1 FOR NO KEY UPDATE`, userID).Scan(&one)
+	if err == nil {
+		err = tx.QueryRow(ctx, `SELECT 1 FROM listmonk_users WHERE user_id = $1 AND subscriber_id = $2 FOR UPDATE`,
+			userID, oldSub).Scan(&one)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errMappingGone
+	}
+	if err != nil || id == 0 {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, subscriberLock, id); err != nil {
+		return err
+	}
+	var other bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM listmonk_users WHERE subscriber_id = $1 AND user_id <> $2)`,
+		id, userID).Scan(&other); err != nil {
+		return err
+	}
+	if other {
+		return diag.Safef("%w: subscriber_id is mapped to another user", errMappingConflict)
+	}
+	return nil
 }
 
 // usersBySubscriber — пользователи с этим subscriber_id (get_by_subscriber_id: больше одного — дубль).

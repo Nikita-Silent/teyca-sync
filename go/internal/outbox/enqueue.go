@@ -42,7 +42,8 @@ const insertSQL = `INSERT INTO external_call_outbox
 	VALUES ($1, $2, $3, 'pending', $4, 0, NULL, NULL, NULL, NULL, $5, $6, $7, NULL, now(), now())`
 
 // EnqueueLatest — «последнее желаемое состояние»: перезаписывает payload и сбрасывает попытки
-// и токен захвата, так что устаревший прогон не запишет результат (Н2).
+// и токен захвата, так что устаревший прогон не запишет результат (Н2). created_at — с какого момента
+// задача непрерывно ждёт выполнения: у открытой задачи не меняется, у закрытой (done/dead) начинается заново.
 func EnqueueLatest(ctx context.Context, tx pgx.Tx, t Task) error {
 	payload, err := encode(t)
 	if err != nil {
@@ -52,7 +53,8 @@ func EnqueueLatest(ctx context.Context, tx pgx.Tx, t Task) error {
 		operation = EXCLUDED.operation, user_id = EXCLUDED.user_id, status = 'pending', payload = EXCLUDED.payload,
 		attempts = 0, next_retry_at = NULL, locked_at = NULL, locked_by = NULL, last_error = NULL,
 		trace_id = EXCLUDED.trace_id, source_event_id = EXCLUDED.source_event_id,
-		queue_name = EXCLUDED.queue_name, processed_at = NULL, updated_at = now()`,
+		queue_name = EXCLUDED.queue_name, processed_at = NULL, updated_at = now(),
+		created_at = CASE WHEN external_call_outbox.status IN ('done', 'dead') THEN now() ELSE external_call_outbox.created_at END`,
 		t.Operation, t.DedupeKey, t.UserID, payload, t.TraceID, t.SourceEvent, t.QueueName)
 	return err
 }

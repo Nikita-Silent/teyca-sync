@@ -246,7 +246,7 @@ type rtFunc func(*http.Request) (*http.Response, error)
 
 func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func noCheck(context.Context, int64) error { return nil }
+func noCheck(context.Context, int64) (func(), error) { return func() {}, nil }
 
 // Конфликт email: перед PUT найденного по email подписчика вызывается проверка, и её отказ
 // оставляет запись в Listmonk нетронутой.
@@ -255,12 +255,12 @@ func TestConflictFallbackChecksBeforePut(t *testing.T) {
 	other := f.add("a@ok.test", "blocklisted", 1)
 	var checked []int64
 	deny := errors.New("taken")
-	_, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, nil, func(_ context.Context, id int64) error {
+	_, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, nil, func(_ context.Context, id int64) (func(), error) {
 		checked = append(checked, id)
 		if id == other {
-			return deny
+			return nil, deny
 		}
-		return nil
+		return func() {}, nil
 	})
 	if !errors.Is(err, deny) || fmt.Sprint(checked) != fmt.Sprintf("[0 %d]", other) {
 		t.Fatalf("err = %v, checked = %v", err, checked)
@@ -269,6 +269,30 @@ func TestConflictFallbackChecksBeforePut(t *testing.T) {
 		if strings.HasPrefix(call, "PUT ") {
 			t.Fatalf("PUT after denied check: %v", f.calls)
 		}
+	}
+}
+
+// Проверка держится до конца запроса: release — после POST и после PUT, не до них.
+func TestCheckHeldUntilRequestDone(t *testing.T) {
+	f, c := newFake(t)
+	stale := f.add("a@ok.test", "enabled", 1)
+	var log []string
+	check := func(_ context.Context, id int64) (func(), error) {
+		before := len(f.calls)
+		log = append(log, fmt.Sprintf("check %d", id))
+		return func() {
+			log = append(log, fmt.Sprintf("release %d after %d requests", id, len(f.calls)-before))
+		}, nil
+	}
+	if _, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &stale, check); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Upsert(context.Background(), "b@ok.test", []int64{1}, nil, nil, check); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("[check %d release %d after 1 requests check 0 release 0 after 1 requests]", stale, stale)
+	if got := fmt.Sprint(log); got != want {
+		t.Fatalf("log = %s, want %s", got, want)
 	}
 }
 

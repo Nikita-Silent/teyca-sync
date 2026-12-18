@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 
@@ -52,6 +53,7 @@ type fakeLM struct {
 	postErr int    // != 0: ответ на POST; -1 — оборвать соединение
 	perCap  int    // != 0: Listmonk урезает per_page
 	onGet   func() // после ответа на GET
+	onPost  func() // в начале POST
 }
 
 var t0 = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
@@ -121,6 +123,9 @@ func (f *fakeLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		write(map[string]any{"total": len(res), "results": res[from:to]})
 	case http.MethodPost:
 		f.posts++
+		if f.onPost != nil {
+			f.onPost()
+		}
 		if f.postErr == -1 {
 			c, _, _ := w.(http.Hijacker).Hijack()
 			_ = c.Close()
@@ -418,6 +423,33 @@ func TestReconcileRestoresMissingSubscriber(t *testing.T) {
 	}
 	if _, err := e.r.Reconcile(context.Background()); err != nil || e.watermark(sourceConsistency) != "-/0" {
 		t.Fatalf("new round: %v, %s", err, e.watermark(sourceConsistency))
+	}
+}
+
+// Пока идёт запрос восстановления, маппинг пользователя не меняется (inbox ждёт конца запроса).
+func TestReconcileRestoreHoldsMapping(t *testing.T) {
+	e := newEnv(t)
+	e.user(2, "b@ok.test", 500)
+	e.lm.next = 600
+	var changed error
+	e.lm.onPost = func() {
+		ctx := context.Background()
+		changed = pgx.BeginFunc(ctx, e.pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '300ms'`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `UPDATE listmonk_users SET subscriber_id = 777 WHERE user_id = 2`)
+			return err
+		})
+	}
+	if n, err := e.r.Reconcile(context.Background()); err != nil || n != 1 {
+		t.Fatalf("restored = %d, err = %v", n, err)
+	}
+	if changed == nil || !strings.Contains(changed.Error(), "55P03") {
+		t.Fatalf("mapping changed during POST: %v", changed)
+	}
+	if got := e.val(`SELECT subscriber_id FROM listmonk_users WHERE user_id = 2`); got != int64(601) {
+		t.Fatalf("mapping = %v", got)
 	}
 }
 

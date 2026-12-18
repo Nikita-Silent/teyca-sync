@@ -151,6 +151,15 @@ func (e *BusyError) Error() string {
 type Budget struct {
 	Pool   *pgxpool.Pool
 	Limits Limits
+	Clock  func() time.Time // nil — time.Now; в тестах — управляемые часы
+}
+
+// Now — время, по которому считаются окна бюджета.
+func (b *Budget) Now() time.Time {
+	if b.Clock != nil {
+		return b.Clock().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // Reserve атомарно резервирует n вызовов во всех окнах или возвращает *BusyError. Возвращает,
@@ -162,7 +171,7 @@ func (b *Budget) Reserve(ctx context.Context, n int) (time.Time, error) {
 		var used [4]int
 		for i, w := range windows {
 			if _, err := tx.Exec(ctx, `INSERT INTO teyca_call_budget (window_kind, window_start, used_count, updated_at)
-				VALUES ($1, now(), 0, now()) ON CONFLICT (window_kind) DO NOTHING`, w.kind); err != nil {
+				VALUES ($1, $2, 0, $2) ON CONFLICT (window_kind) DO NOTHING`, w.kind, b.Now()); err != nil {
 				return err
 			}
 			if err := tx.QueryRow(ctx, `SELECT window_start, used_count FROM teyca_call_budget WHERE window_kind = $1 FOR UPDATE`,
@@ -170,7 +179,7 @@ func (b *Budget) Reserve(ctx context.Context, n int) (time.Time, error) {
 				return err
 			}
 		}
-		now := time.Now().UTC() // после блокировок: ожидание не сдвигает окна в прошлое
+		now := b.Now() // после блокировок: ожидание не сдвигает окна в прошлое
 		var retry time.Duration
 		var rolled [4]bool
 		for i, w := range windows {
@@ -202,7 +211,7 @@ func (b *Budget) Reserve(ctx context.Context, n int) (time.Time, error) {
 
 // Remaining — грубый остаток по самому узкому окну без блокировок (для решения, брать ли задачи).
 func (b *Budget) Remaining(ctx context.Context) (int, error) {
-	now := time.Now().UTC()
+	now := b.Now()
 	left := b.Limits[0]
 	for i, w := range windows {
 		var start time.Time

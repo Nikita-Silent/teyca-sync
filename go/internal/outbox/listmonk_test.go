@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/teyca"
+	"github.com/jackc/pgx/v5"
 )
 
 // lmStub — Listmonk: подписчики id → email, журнал запросов «METHOD path».
@@ -21,12 +22,16 @@ type lmStub struct {
 	next   int64
 	calls  []string
 	onGet  func()           // вызывается на GET (вне блокировки заглушки)
+	onPut  func()           // вызывается на PUT (вне блокировки заглушки)
 	status map[int64]string // статус подписчика, по умолчанию enabled
 }
 
 func (l *lmStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && l.onGet != nil {
 		l.onGet()
+	}
+	if r.Method == http.MethodPut && l.onPut != nil {
+		l.onPut()
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -257,6 +262,39 @@ func TestUpsertBlockedSubscriberKeepsBlock(t *testing.T) {
 	}
 }
 
+// Пока идёт PUT в Listmonk, ни замена задачи (EnqueueLatest из inbox), ни привязка этого подписчика
+// другим пользователем (сверка) не проходят: они ждут конца запроса.
+func TestUpsertPutHoldsClaimAndSubscriber(t *testing.T) {
+	e := newEnv(t)
+	e.lm.subs[9] = "a@ok.test"
+	e.exec(`INSERT INTO users (user_id, created_at, updated_at, version) VALUES (2, now(), now(), 1)`)
+	e.upsert(map[string]any{"subscriber_id": 9})
+	var replace, bind error
+	e.lm.onPut = func() {
+		ctx := context.Background()
+		try := func(q string, args ...any) error {
+			return pgx.BeginFunc(ctx, e.pool, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '300ms'`); err != nil {
+					return err
+				}
+				_, err := tx.Exec(ctx, q, args...)
+				return err
+			})
+		}
+		replace = try(`UPDATE external_call_outbox SET locked_by = 'newer'`)
+		bind = try(`SELECT pg_advisory_xact_lock($1, 9)`, subscriberLock)
+	}
+	e.runOnce()
+	for name, err := range map[string]error{"replace task": replace, "bind subscriber": bind} {
+		if err == nil || !strings.Contains(err.Error(), "55P03") {
+			t.Fatalf("%s during PUT: %v", name, err)
+		}
+	}
+	if e.lm.count("PUT ") != 1 || e.val(`SELECT status FROM external_call_outbox`) != "done" {
+		t.Fatalf("listmonk = %v", e.lm.calls)
+	}
+}
+
 // Пользователя нет — задача закрывается без вызовов.
 func TestUpsertUserMissing(t *testing.T) {
 	e := newEnv(t)
@@ -317,25 +355,44 @@ func TestEmptyBudgetClaimsOnlyListmonkWork(t *testing.T) {
 	}
 }
 
-// /health: красный, если самая старая задача в очереди старше порога; возраст по операциям в ответе.
+// /health: красный, если самая старая открытая задача ждёт дольше порога; возраст по операциям в ответе.
 func TestHealthOutboxAge(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
-	if details, err := Health(ctx, e.pool, time.Hour); err != nil || fmt.Sprint(details["outbox_oldest_idle_seconds"]) != "map[]" {
+	if details, err := Health(ctx, e.pool, time.Hour); err != nil || fmt.Sprint(details["outbox_oldest_seconds"]) != "map[]" {
 		t.Fatalf("empty: %v, %v", details, err)
 	}
 	e.upsert(nil)
 	e.enqueue(OpTeycaBlockConsent, "consent-block:1", map[string]any{"status": "blocked"})
-	e.exec(`UPDATE external_call_outbox SET updated_at = now() - interval '2 hours' WHERE operation = $1`, OpTeycaBlockConsent)
+	// Отсрочки обновляют updated_at, но не возраст ожидания.
+	e.exec(`UPDATE external_call_outbox SET created_at = now() - interval '2 hours' WHERE operation = $1`, OpTeycaBlockConsent)
 	details, err := Health(ctx, e.pool, time.Hour)
-	ages := details["outbox_oldest_idle_seconds"].(map[string]int64)
+	ages := details["outbox_oldest_seconds"].(map[string]int64)
 	if err == nil || err.Error() != "outbox pending too old or failing: teyca_block_consent" || ages[OpTeycaBlockConsent] < 7200 || ages[OpListmonkUpsert] > 5 {
 		t.Fatalf("details = %v, err = %v", details, err)
 	}
-	e.exec(`UPDATE external_call_outbox SET status = 'done' WHERE operation = $1`, OpTeycaBlockConsent)
+	e.exec(`UPDATE external_call_outbox SET status = 'dead' WHERE operation = $1`, OpTeycaBlockConsent)
+	if details, err := Health(ctx, e.pool, time.Hour); err != nil || details["outbox_dead_total"] != int64(1) {
+		t.Fatalf("dead: %v, %v", details, err)
+	}
+	// Закрытая задача, поставленная заново, ждёт с новой постановки; открытая — со старой.
+	latest := func() {
+		if err := pgx.BeginFunc(ctx, e.pool, func(tx pgx.Tx) error {
+			return EnqueueLatest(ctx, tx, Task{Operation: OpTeycaBlockConsent, DedupeKey: "consent-block:1", UserID: 1, Payload: map[string]any{}})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	latest()
 	if _, err := Health(ctx, e.pool, time.Hour); err != nil {
 		t.Fatal(err)
 	}
+	e.exec(`UPDATE external_call_outbox SET created_at = now() - interval '2 hours' WHERE operation = $1`, OpTeycaBlockConsent)
+	latest()
+	if _, err := Health(ctx, e.pool, time.Hour); err == nil {
+		t.Fatal("open task re-enqueued: age reset")
+	}
+	e.exec(`UPDATE external_call_outbox SET status = 'done' WHERE operation = $1`, OpTeycaBlockConsent)
 	// Падает снова и снова: возраст свежий после каждой попытки, но число попыток подряд видно.
 	e.exec(`UPDATE external_call_outbox SET status = 'failed', attempts = 12, updated_at = now() WHERE operation = $1`, OpListmonkUpsert)
 	if details, err := Health(ctx, e.pool, time.Hour); err == nil || err.Error() != "outbox pending too old or failing: listmonk_upsert" ||

@@ -10,7 +10,8 @@
 // меняет, GET отдаёт записанное (-cards — CSV «user_id,summ,summ_all,visits,visits_all» из users копии),
 // GET /stub/cards — итоговые значения всех карт. На user_id из -drop заглушка принимает POST бонуса
 // целиком и обрывает соединение без ответа — точка обрыва. На user_id из -hang POST бонуса принимается
-// и ответ не приходит, пока клиент не отключится: так процесс убивают посреди запроса (падение в sending). Listmonk держит подписчиков в памяти;
+// и ответ не приходит, пока клиент не отключится: так процесс убивают посреди запроса (падение в sending);
+// POST /stub/hang?ids=5,17 меняет этот набор на ходу (пустой ids — снять). Listmonk держит подписчиков в памяти;
 // -seed — CSV «subscriber_id,email,status,list_ids» из listmonk_users копии (см. README.md).
 package main
 
@@ -182,6 +183,19 @@ func teyca(w http.ResponseWriter, r *http.Request) {
 	e := entry{Svc: "teyca", Method: r.Method, Path: tokenPath.ReplaceAllString(r.URL.Path, "/v1/{token}/"), Body: string(body)}
 	if r.URL.Path == "/stub/cards" {
 		_ = json.NewEncoder(w).Encode(cards)
+		return
+	}
+	if r.URL.Path == "/loki/api/v1/push" { // LOKI_URL Python-прогона: логи принимаются и выбрасываются
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.URL.Path == "/stub/hang" { // заменить набор -hang без перезапуска (карты и подписчики в памяти)
+		hang = map[int64]bool{}
+		for _, s := range strings.Split(r.URL.Query().Get("ids"), ",") {
+			if id, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
+				hang[id] = true
+			}
+		}
 		return
 	}
 	m := passPath.FindStringSubmatch(r.URL.Path)

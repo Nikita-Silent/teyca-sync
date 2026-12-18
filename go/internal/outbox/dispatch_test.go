@@ -103,6 +103,26 @@ type env struct {
 	d    *Dispatcher
 	s    *stub
 	lm   *lmStub
+	clk  *fakeClock
+}
+
+// fakeClock — часы бюджета Teyca в тестах: стоят, пока их не сдвинут. Окно в 1 с не истекает само
+// под нагрузкой машины, а смена окна — явный шаг теста.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
 }
 
 func newEnv(t *testing.T) *env {
@@ -140,16 +160,30 @@ func newEnv(t *testing.T) *env {
 	lm := &lmStub{subs: map[int64]string{}, next: 500}
 	lsrv := httptest.NewServer(lm)
 	t.Cleanup(lsrv.Close)
-	e := &env{t: t, pool: pool, s: s, lm: lm, d: &Dispatcher{
+	clk := &fakeClock{t: time.Now()}
+	e := &env{t: t, pool: pool, s: s, lm: lm, clk: clk, d: &Dispatcher{
 		Pool:         pool,
 		Teyca:        &teyca.Client{BaseURL: srv.URL, Token: "tok", APIKey: "key", HTTP: &http.Client{Timeout: 5 * time.Second}},
-		Budget:       &teyca.Budget{Pool: pool, Limits: teyca.Limits{100, 100, 100, 100}},
+		Budget:       &teyca.Budget{Pool: pool, Limits: teyca.Limits{100, 100, 100, 100}, Clock: clk.Now},
 		OldDB:        oldb.New(""),
 		Listmonk:     &listmonk.Client{BaseURL: lsrv.URL, User: "u", Password: "p", HTTP: &http.Client{Timeout: 5 * time.Second}},
 		ConsentBonus: "100.0",
 	}}
 	e.exec(`INSERT INTO users (user_id, phone, created_at, updated_at, version) VALUES (1, '89001234567', now(), now(), 1)`)
 	return e
+}
+
+// waitLockWait ждёт, пока какой-нибудь сеанс тестовой БД не встанет в ожидание блокировки строки.
+func (e *env) waitLockWait() {
+	e.t.Helper()
+	for range 1000 {
+		if e.val(`SELECT count(*)::text FROM pg_stat_activity WHERE datname = current_database()
+			AND wait_event_type = 'Lock'`) != "0" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.t.Fatal("no session is waiting for a lock")
 }
 
 func (e *env) exec(q string, args ...any) {
@@ -538,20 +572,30 @@ func TestBudgetTwoPerWindowMakesProgress(t *testing.T) {
 		}
 		e.exec(`UPDATE external_call_outbox SET next_retry_at = NULL`)
 		e.runOnce()
+		e.clk.Advance(1100 * time.Millisecond) // следующее окно
 	}
 	if e.s.count("POST", "/bonuses") != 1 || e.s.count("GET", "") != 1 || e.s.find("PUT", "visits").body != `{"visits":4}` {
 		t.Fatalf("calls = %+v", e.s.calls)
 	}
 }
 
-// Один вызов Teyca на окно: после GET карты PUT сумм ждёт слот в пределах срока задачи, а не
-// начинает заново с GET (иначе прогресса нет никогда).
-func TestSumsOneCallPerWindowNoRepeatedGet(t *testing.T) {
+// В окне остался один слот: GET карты не делается — GET и PUT сумм резервируются вместе. В свежем окне
+// оба уходят, GET ровно один (иначе GET каждый раз отбирал бы единственный слот у PUT).
+func TestSumsGetAndPutReservedTogether(t *testing.T) {
 	e := newEnv(t)
-	e.d.Budget.Limits = teyca.Limits{1, 100, 100, 100}
+	e.d.Budget.Limits = teyca.Limits{2, 100, 100, 100}
 	e.s.card = `{"visits":1}`
 	e.merge(0.0, map[string]any{"visits": 3})
+	e.exec(`INSERT INTO teyca_call_budget (window_kind, window_start, used_count, updated_at) VALUES ('second', $1, 1, $1)`, e.clk.Now())
 	e.runOnce()
+	if e.s.count("GET", "") != 0 || e.state("merge_sums:1") != statePending {
+		t.Fatalf("state = %s, calls = %+v", e.state("merge_sums:1"), e.s.calls)
+	}
+	for range 2 { // GET и PUT сумм, затем key2 в следующем окне
+		e.clk.Advance(1100 * time.Millisecond)
+		e.exec(`UPDATE external_call_outbox SET next_retry_at = NULL`)
+		e.runOnce()
+	}
 	if e.state("merge_sums:1") != stateDone || e.s.count("GET", "") != 1 || e.s.find("PUT", "visits").body != `{"visits":4}` {
 		t.Fatalf("state = %s, calls = %+v", e.state("merge_sums:1"), e.s.calls)
 	}
@@ -683,12 +727,12 @@ func TestEmailRepairWinnerStepSaved(t *testing.T) {
 	e.exec(`INSERT INTO email_repair_log (id, normalized_email, incoming_user_id, existing_user_id, source_event_type,
 		status, attempts, created_at, updated_at) VALUES (12, 'x@ok.test', 1, 1, 'BACKFILL', 'db_applied', 0, now(), now())`)
 	e.enqueue(OpTeycaEmailRepairSync, KeyEmailRepairSync(12), map[string]any{"repair_id": 12, "winner_user_id": 2, "mark_bad_email": true})
-	e.exec(`INSERT INTO teyca_call_budget (window_kind, window_start, used_count, updated_at) VALUES ('second', now(), 1, now())`)
+	e.exec(`INSERT INTO teyca_call_budget (window_kind, window_start, used_count, updated_at) VALUES ('second', $1, 1, $1)`, e.clk.Now())
 	e.runOnce() // один слот: только победитель
 	if got := e.val(`SELECT (payload->>'winner_done') || '/' || status FROM external_call_outbox`); got != "true/pending" {
 		t.Fatalf("task = %v", got)
 	}
-	time.Sleep(1100 * time.Millisecond)
+	e.clk.Advance(1100 * time.Millisecond)
 	e.exec(`UPDATE external_call_outbox SET next_retry_at = NULL`)
 	e.runOnce()
 	if e.s.count("PUT", "passes/2") != 1 || e.s.count("PUT", "passes/1") != 1 {
@@ -696,22 +740,30 @@ func TestEmailRepairWinnerStepSaved(t *testing.T) {
 	}
 }
 
-// PUT сумм учитывается в окне, где он уходит: GET пересёк границу окна — PUT и key2 считаются в новом.
-func TestBudgetPutCountedInItsWindow(t *testing.T) {
+// GET пересёк границу окна, в котором зарезервирован PUT: PUT не уходит («не ушёл», pending), повтор в
+// новом окне резервирует GET и PUT заново и доходит до конца одним PUT.
+func TestBudgetPutNotSentAfterWindowPassed(t *testing.T) {
 	e := newEnv(t)
 	e.d.Budget.Limits = teyca.Limits{2, 100, 100, 100}
 	e.s.card = `{"visits":1}`
 	e.s.handle = func(w http.ResponseWriter, r *http.Request, c call) bool {
-		if r.Method == http.MethodGet {
-			time.Sleep(1100 * time.Millisecond)
+		if r.Method == http.MethodGet && e.s.count("GET", "") == 1 {
+			e.clk.Advance(1100 * time.Millisecond)
 		}
 		return false
 	}
 	e.merge(0, map[string]any{"visits": 3})
 	e.runOnce()
-	if got := e.val(`SELECT (SELECT status FROM external_call_outbox) || '/' || used_count FROM teyca_call_budget
-		WHERE window_kind = 'second'`); got != "done/2" {
-		t.Fatalf("task/used in the new window = %v, calls = %+v", got, e.s.calls)
+	if n := e.s.count("PUT", ""); n != 0 || e.state("merge_sums:1") != statePending {
+		t.Fatalf("PUT = %d, journal = %s", n, e.state("merge_sums:1"))
+	}
+	for range 2 { // GET и PUT сумм, затем key2 в следующем окне
+		e.clk.Advance(1100 * time.Millisecond)
+		e.exec(`UPDATE external_call_outbox SET next_retry_at = NULL`)
+		e.runOnce()
+	}
+	if e.s.find("PUT", "visits").body != `{"visits":4}` || e.s.count("PUT", "") != 2 || e.val(`SELECT status FROM external_call_outbox`) != "done" {
+		t.Fatalf("calls = %+v", e.s.calls)
 	}
 }
 
@@ -757,15 +809,15 @@ func TestResultWriteLockOrderMatchesInbox(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { _, err := e.d.RunOnce(ctx); done <- err }()
 	tx := <-inboxTx
-	time.Sleep(300 * time.Millisecond) // диспетчер дошёл до записи результата
-	start := time.Now()
+	e.waitLockWait() // диспетчер дошёл до записи результата и ждёт users
 	err := EnqueueLatest(ctx, tx, Task{Operation: OpTeycaBlockInvalidEmail, DedupeKey: KeyInvalidEmailBlock(1), UserID: 1,
 		Payload: map[string]any{"status": "blocked"}})
 	if err == nil {
 		err = tx.Commit(ctx)
 	}
-	if err != nil || time.Since(start) > 500*time.Millisecond {
-		t.Fatalf("inbox enqueue: %v after %v", err, time.Since(start))
+	// При встречном порядке блокировок одна из сторон получила бы 40P01 от детектора deadlock.
+	if err != nil {
+		t.Fatalf("inbox enqueue: %v", err)
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -793,7 +845,11 @@ func TestBudgetWindowPassedWhileWaitingForLock(t *testing.T) {
 				t.Error(err)
 				return false
 			}
-			go func() { time.Sleep(1100 * time.Millisecond); _ = tx.Rollback(ctx) }()
+			go func() { // окно сменилось, пока диспетчер ждал users; затем блокировка снимается
+				time.Sleep(200 * time.Millisecond)
+				e.clk.Advance(1100 * time.Millisecond)
+				_ = tx.Rollback(ctx)
+			}()
 		}
 		return false
 	}
@@ -803,7 +859,7 @@ func TestBudgetWindowPassedWhileWaitingForLock(t *testing.T) {
 		t.Fatalf("PUT = %d, journal = %s", n, e.state("merge_sums:1"))
 	}
 	for range 2 { // GET и PUT сумм, затем key2 в следующем окне
-		time.Sleep(1100 * time.Millisecond)
+		e.clk.Advance(1100 * time.Millisecond)
 		e.exec(`UPDATE external_call_outbox SET next_retry_at = NULL`)
 		e.runOnce()
 	}
