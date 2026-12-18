@@ -19,6 +19,8 @@ func TestString(t *testing.T) {
 		{Stage("outbox", errors.New("cannot encode a@b.c")), "outbox: error *errors.errorString"},
 		{Stage("old_db", Safef("old db %s: unsupported", "summ")), "old_db: old db summ: unsupported"},
 		{Stage("lock", fmt.Errorf("q: %w", context.DeadlineExceeded)), "lock: timeout"},
+		{Stage("not_sent", errors.Join(Safef("teyca 503"), nil)), "not_sent: teyca 503"},
+		{errors.Join(Stage("a", pg), Stage("b", context.Canceled)), "a: sqlstate=23505 constraint=uq_x; b: canceled"},
 		{nil, ""},
 	} {
 		if got := String(c.err); got != c.want {
