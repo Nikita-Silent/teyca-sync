@@ -280,7 +280,7 @@ teyca-sync replay-dead [--since] [--apply]
   - `pgx/v5` с ручным SQL — около 30 запросов, их проверяют интеграционные тесты;
   - `goose/v3` с `embed`;
   - `slog`, `os.Getenv`, `net.Resolver`.
-- **Listmonk** через REST последней версии (`/api/subscribers`, API-пользователь с заголовком `Authorization: token user:key`). Правило «только SDK» в `AGENTS.md` меняется на «только через `internal/listmonk`».
+- **Listmonk** через REST последней версии (`/api/subscribers`), авторизация — basic auth, как в §1.4: API-пользователь и его токен в роли пароля (`LISTMONK_USER`/`LISTMONK_PASSWORD`); Listmonk принимает basic auth и для API-пользователей. Проверка на тестовом Listmonk — в разделе 10. Правило «только SDK» в `AGENTS.md` меняется на «только через `internal/listmonk`».
 - **Раскладка:** `cmd/teyca-sync`, `internal/{config,httpapi,inbox,outbox,teyca,listmonk,oldb,sync,db}`.
 
 ---
@@ -433,6 +433,7 @@ E2E нет, внешние API подменяются `httptest`.
 
 **Что нужно до переключения** (не до кода):
 - проверить на тестовом Listmonk последней версии `PUT` с объединением списков и `preconfirm_subscriptions=true`: статусы подписок не должны меняться;
+- проверить на тестовом Listmonk, что API-пользователь с токеном в роли пароля проходит basic auth;
 - проверить `PUT` хука Teyca на тестовом хуке;
 - проверить на тестовой карте, какие из `summ`, `summ_all`, `visits`, `visits_all` принимает `PUT` (до шага 3 работ);
 - проверить `SHOW timezone`;
