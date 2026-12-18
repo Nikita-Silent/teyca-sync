@@ -334,13 +334,15 @@ teyca-sync replay-dead [--since] [--apply]
 2. Найти кандидатов — все незавершённые начисления, которые Python мог отправить. Признака «запрос ушёл» Python не хранит: журнал создаётся до POST, reaper сбрасывает `processing/0` в `pending/0`, `last_error` затирается. Поэтому берётся всё:
    ```sql
    SELECT 'consent' kind, user_id, NULL::numeric amount FROM bonus_accrual_log
-    WHERE coalesce((payload->>'bonus_done')::bool,false) = false AND payload->>'state' IS NULL
+    WHERE idempotency_key LIKE 'email_consent:%'
+      AND coalesce((payload->>'bonus_done')::bool,false) = false AND coalesce(payload->>'state','pending') = 'pending'
    UNION ALL
    SELECT 'merge', user_id, (payload->>'old_bonus_value')::numeric FROM external_call_outbox
     WHERE operation='merge_finalize' AND status <> 'done'
       AND coalesce((payload->>'bonus_done')::bool,false) = false
       AND coalesce((payload->>'old_bonus_value')::numeric,0) > 0;
    ```
+   consent в `pending` — тоже кандидат: при возврате после отката это строка, которую Go оставил `pending`, а Python смотрит только на `bonus_done` и мог отправить по ней POST, не записав флаг. При первом переходе строк со `state` нет, и результат тот же. Ограничение `email_consent:` нужно, потому что строки Go `merge:` и `merge_sums:` тоже бывают в `pending`.
 3. **По умолчанию все кандидаты становятся `needs_review`**, и владелец проверяет их вручную.
    - Сужать список по логам Python стоит, только если кандидатов десятки и больше.
    - Логи Python лежат в Loki, а Loki владелец выключает. Поэтому логи нужно **выгрузить до отключения**.
@@ -366,10 +368,14 @@ teyca-sync replay-dead [--since] [--apply]
 
 ### Откат
 
-1. Остановить Go `serve`, дождаться выхода. Python `app` в это время продолжает принимать, если он ещё не остановлен.
-2. **После остановки Go** и до запуска Python `worker` выгрузить в файл все записи `sending` и `needs_review`: тип, `user_id`, сумма, время, а также их количество. Сверить количество с выгрузкой: Python при записи затрёт `state`, а DELETE удалит строки.
-3. Запустить Python `app`, проверить доступность снаружи и переключить хуки как в этапе 2. Затем запустить Python `worker`.
-4. Записи `sending` и `needs_review` Python видит как `bonus_done=true` и POST не повторяет.
+Приём переключается **до** остановки Go: Go останавливает HTTP вместе с воркерами, а события на закрытый порт Teyca может не повторить. Пока работают оба приёмника, они пишут в один `webhook_inbox`.
+
+1. Запустить Python `app`, проверить доступность снаружи и переключить хуки, как в этапе 2. Подождать 5 минут.
+2. Остановить Go `serve`, дождаться выхода.
+3. **После остановки Go** и до запуска Python `worker` выгрузить в файл все записи `sending` и `needs_review`: тип, `user_id`, сумма, время, а также их количество. Сверить количество с выгрузкой: Python при записи затрёт `state`, а DELETE удалит строки.
+4. Запустить Python `worker`.
+5. Записи `sending` и `needs_review` Python видит как `bonus_done=true` и POST не повторяет.
+6. При возврате на Go (этап 1, шаг 5) строки, удалённые DELETE Python, восстанавливаются из выгрузки на разбор. Записи из выгрузки во время работы Python не закрывать: Python перепишет payload и сотрёт `resolution`.
 
 **Вывод Python** — через 30 дней: удалить Python-код и сервис `go-app` переименовать в `app`, сменить токен Teyca.
 
