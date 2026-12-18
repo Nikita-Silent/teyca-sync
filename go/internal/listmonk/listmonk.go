@@ -72,7 +72,18 @@ func (s *subscriber) id() (int64, bool) {
 
 // Check вызывается перед каждым изменением в Listmonk: id — подписчик, которого изменит PUT, 0 — перед
 // созданием. Ошибка — изменения нет (захват задачи потерян, подписчик связан с другим пользователем).
-type Check func(ctx context.Context, id int64) error
+// release вызывается сразу после запроса: до него проверенное не может измениться (блокировки в БД).
+type Check func(ctx context.Context, id int64) (release func(), err error)
+
+// guarded — изменение в Listmonk под проверкой check, которая держится до конца запроса.
+func guarded(ctx context.Context, check Check, id int64, change func() error) error {
+	release, err := check(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return change()
+}
 
 // Upsert — upsert_subscriber из app/clients/listmonk.py:592-796. check — перед каждым POST и PUT.
 func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attribs map[string]any, subscriberID *int64, check Check) (State, error) {
@@ -98,10 +109,7 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 		}
 		effective := *subscriberID
 		current := statusOr(sub.Status)
-		if err := check(ctx, effective); err != nil {
-			return State{}, err
-		}
-		err = c.update(ctx, sub, email, name, attribs, lists, current)
+		err = guarded(ctx, check, effective, func() error { return c.update(ctx, sub, email, name, attribs, lists, current) })
 		var le *Error
 		if err != nil {
 			if !errors.As(err, &le) || !le.Conflict || email == "" {
@@ -120,10 +128,9 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 				return State{}, diag.Safef("listmonk: subscriber without id")
 			}
 			effective = id
-			if err := check(ctx, id); err != nil {
-				return State{}, err
-			}
-			if err := c.update(ctx, ex, email, name, attribs, lists, statusOr(ex.Status)); err != nil {
+			if err := guarded(ctx, check, id, func() error {
+				return c.update(ctx, ex, email, name, attribs, lists, statusOr(ex.Status))
+			}); err != nil {
 				return State{}, err
 			}
 		}
@@ -135,10 +142,9 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 	var created struct {
 		Data subscriber `json:"data"`
 	}
-	if err := check(ctx, 0); err != nil {
-		return State{}, err
-	}
-	err := c.do(ctx, "create_subscriber", http.MethodPost, "/api/subscribers", body, &created)
+	err := guarded(ctx, check, 0, func() error {
+		return c.do(ctx, "create_subscriber", http.MethodPost, "/api/subscribers", body, &created)
+	})
 	var le *Error
 	if err != nil {
 		if !errors.As(err, &le) || !le.Conflict {
@@ -155,10 +161,9 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 		if !ok {
 			return State{}, diag.Safef("listmonk: subscriber without id")
 		}
-		if err := check(ctx, id); err != nil {
-			return State{}, err
-		}
-		if err := c.update(ctx, ex, email, name, attribs, lists, statusOr(ex.Status)); err != nil {
+		if err := guarded(ctx, check, id, func() error {
+			return c.update(ctx, ex, email, name, attribs, lists, statusOr(ex.Status))
+		}); err != nil {
 			return State{}, err
 		}
 		created.Data = *ex
