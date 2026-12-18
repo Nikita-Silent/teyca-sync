@@ -7,8 +7,10 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/lock"
 )
 
 // AlembicHead — ревизия Alembic, снимок которой лежит в schema.sql (Alembic заморожен).
@@ -17,51 +19,92 @@ const AlembicHead = "c1a2f7e9b4d6"
 //go:embed schema.sql
 var schemaSQL string
 
-// NewProvider собирает goose-провайдер со всеми миграциями.
-func NewProvider(db *sql.DB) (*goose.Provider, error) {
-	return goose.NewProvider(goose.DialectPostgres, db, nil,
-		goose.WithGoMigrations(goose.NewGoMigration(1, &goose.GoFunc{RunTx: upInitial}, nil)),
-	)
+var migrations = []*goose.Migration{
+	goose.NewGoMigration(1, &goose.GoFunc{RunTx: upInitial}, nil),
+}
+
+type querier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// checkAlembic: если Python-схема есть, она ровно на AlembicHead и в ней есть обе очереди.
+// Возвращает, есть ли Python-схема. Вызывается и в migrate, и в serve, и внутри 0001.
+func checkAlembic(ctx context.Context, q querier) (bool, error) {
+	var present bool
+	if err := q.QueryRowContext(ctx, `SELECT to_regclass('public.alembic_version') IS NOT NULL`).Scan(&present); err != nil {
+		return false, err
+	}
+	if !present {
+		return false, nil
+	}
+	var n int
+	var rev sql.NullString
+	if err := q.QueryRowContext(ctx, `SELECT count(*), min(version_num) FROM public.alembic_version`).Scan(&n, &rev); err != nil {
+		return true, fmt.Errorf("read alembic_version: %w", err)
+	}
+	if n != 1 || rev.String != AlembicHead {
+		return true, fmt.Errorf("alembic revision %q (%d rows), want exactly %q: Python schema is not at the frozen head", rev.String, n, AlembicHead)
+	}
+	var queues bool
+	if err := q.QueryRowContext(ctx, `SELECT to_regclass('public.webhook_inbox') IS NOT NULL
+		AND to_regclass('public.external_call_outbox') IS NOT NULL`).Scan(&queues); err != nil {
+		return true, err
+	}
+	if !queues {
+		return true, errors.New("alembic at head but webhook_inbox or external_call_outbox is missing")
+	}
+	return true, nil
 }
 
 // upInitial: на пустой БД создаёт схему прода; на БД Python-прода только сверяет ревизию.
 func upInitial(ctx context.Context, tx *sql.Tx) error {
-	var hasAlembic bool
-	if err := tx.QueryRowContext(ctx, `SELECT to_regclass('public.alembic_version') IS NOT NULL`).Scan(&hasAlembic); err != nil {
+	present, err := checkAlembic(ctx, tx)
+	if err != nil || present {
 		return err
 	}
-	if !hasAlembic {
-		_, err := tx.ExecContext(ctx, schemaSQL)
-		return err
-	}
-	var rev string
-	if err := tx.QueryRowContext(ctx, `SELECT version_num FROM alembic_version`).Scan(&rev); err != nil {
-		return fmt.Errorf("read alembic_version: %w", err)
-	}
-	if rev != AlembicHead {
-		return fmt.Errorf("alembic revision %q, want %q: upgrade Python schema first", rev, AlembicHead)
-	}
-	var tablesOK bool
-	err := tx.QueryRowContext(ctx, `SELECT to_regclass('public.webhook_inbox') IS NOT NULL
-		AND to_regclass('public.external_call_outbox') IS NOT NULL`).Scan(&tablesOK)
-	if err != nil {
-		return err
-	}
-	if !tablesOK {
-		return errors.New("alembic at head but webhook_inbox or external_call_outbox is missing")
-	}
-	return nil
+	_, err = tx.ExecContext(ctx, schemaSQL)
+	return err
 }
 
-// CheckVersion возвращает ошибку, если версия схемы в БД не равна последней миграции бинаря.
-func CheckVersion(ctx context.Context, p *goose.Provider) error {
-	cur, err := p.GetDBVersion(ctx)
+// Migrate сверяет Python-схему до любых записей, затем применяет миграции goose.
+// Создаёт служебную goose_db_version; параллельные запуски сериализует advisory-блокировка goose.
+func Migrate(ctx context.Context, db *sql.DB) error {
+	if _, err := checkAlembic(ctx, db); err != nil {
+		return err
+	}
+	locker, err := lock.NewPostgresSessionLocker()
 	if err != nil {
 		return err
 	}
-	sources := p.ListSources()
-	want := sources[len(sources)-1].Version
-	if cur != want {
+	p, err := goose.NewProvider(goose.DialectPostgres, db, nil,
+		goose.WithGoMigrations(migrations...), goose.WithSessionLocker(locker))
+	if err != nil {
+		return err
+	}
+	results, err := p.Up(ctx)
+	for _, r := range results {
+		slog.Info("migration_applied", "version", r.Source.Version, "duration", r.Duration)
+	}
+	return err
+}
+
+// CheckSchema — проверка перед serve, только чтение: Python-схема на head и goose на последней версии.
+func CheckSchema(ctx context.Context, db *sql.DB) error {
+	if _, err := checkAlembic(ctx, db); err != nil {
+		return err
+	}
+	var ok bool
+	if err := db.QueryRowContext(ctx, `SELECT to_regclass('public.goose_db_version') IS NOT NULL`).Scan(&ok); err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("goose_db_version is missing: run migrate")
+	}
+	var cur int64
+	if err := db.QueryRowContext(ctx, `SELECT coalesce(max(version_id), 0) FROM public.goose_db_version WHERE is_applied`).Scan(&cur); err != nil {
+		return err
+	}
+	if want := migrations[len(migrations)-1].Version; cur != want {
 		return fmt.Errorf("schema version %d, binary expects %d: run migrate", cur, want)
 	}
 	return nil

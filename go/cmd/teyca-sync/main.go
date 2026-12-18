@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -44,31 +45,27 @@ func run(args []string) error {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
-	provider, err := db.NewProvider(conn)
-	if err != nil {
-		return err
-	}
 	if args[0] == "migrate" {
-		results, err := provider.Up(ctx)
-		for _, r := range results {
-			slog.Info("migration_applied", "version", r.Source.Version, "duration", r.Duration)
-		}
+		return db.Migrate(ctx, conn)
+	}
+	if err := db.CheckSchema(ctx, conn); err != nil {
 		return err
 	}
-	if err := db.CheckVersion(ctx, provider); err != nil {
-		return err
-	}
-	return serve(ctx, cfg.ListenAddr, httpapi.Handler(conn.PingContext))
+	return serve(ctx, ":8000", httpapi.Handler(conn.PingContext))
 }
 
 func serve(ctx context.Context, addr string, h http.Handler) error {
-	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
 	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
+	go func() { errc <- srv.Serve(ln) }()
 	slog.Info("serve_started", "addr", addr)
 	select {
 	case err := <-errc:
-		return fmt.Errorf("listen: %w", err)
+		return fmt.Errorf("serve: %w", err)
 	case <-ctx.Done():
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -10,7 +10,6 @@ import (
 // Config — настройки процесса.
 type Config struct {
 	DatabaseURL string
-	ListenAddr  string
 }
 
 // Load читает окружение и проверяет только обязательные переменные (Н8).
@@ -20,5 +19,5 @@ func Load() (Config, error) {
 	if dsn == "" {
 		return Config{}, errors.New("DATABASE_URL is required")
 	}
-	return Config{DatabaseURL: dsn, ListenAddr: ":8000"}, nil
+	return Config{DatabaseURL: dsn}, nil
 }

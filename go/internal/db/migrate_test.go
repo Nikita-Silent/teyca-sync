@@ -52,67 +52,86 @@ func mustExec(t *testing.T, conn *sql.DB, q string) {
 	}
 }
 
+func tableExists(t *testing.T, conn *sql.DB, name string) bool {
+	t.Helper()
+	var ok bool
+	if err := conn.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, "public."+name).Scan(&ok); err != nil {
+		t.Fatal(err)
+	}
+	return ok
+}
+
 func TestMigrateEmptyCreatesSchema(t *testing.T) {
 	ctx := context.Background()
 	conn := freshDB(t)
-	p, err := NewProvider(conn)
-	if err != nil {
+	if err := CheckSchema(ctx, conn); err == nil {
+		t.Fatal("CheckSchema must fail before migrate")
+	}
+	if tableExists(t, conn, "goose_db_version") {
+		t.Fatal("CheckSchema must not create goose_db_version")
+	}
+	if err := Migrate(ctx, conn); err != nil {
 		t.Fatal(err)
 	}
-	if err := CheckVersion(ctx, p); err == nil {
-		t.Fatal("CheckVersion must fail before migrate")
+	for _, name := range []string{"users", "webhook_inbox", "external_call_outbox", "bonus_accrual_log"} {
+		if !tableExists(t, conn, name) {
+			t.Fatalf("table %s missing", name)
+		}
 	}
-	if _, err := p.Up(ctx); err != nil {
+	if err := CheckSchema(ctx, conn); err != nil {
 		t.Fatal(err)
 	}
-	var n int
-	if err := conn.QueryRow(`SELECT count(*) FROM information_schema.tables WHERE table_schema='public'
-		AND table_name IN ('users','webhook_inbox','external_call_outbox','bonus_accrual_log')`).Scan(&n); err != nil {
+	if err := Migrate(ctx, conn); err != nil { // повторный migrate ничего не делает
 		t.Fatal(err)
-	}
-	if n != 4 {
-		t.Fatalf("tables = %d, want 4", n)
-	}
-	if err := CheckVersion(ctx, p); err != nil {
-		t.Fatal(err)
-	}
-	// Повторный migrate ничего не делает.
-	if res, err := p.Up(ctx); err != nil || len(res) != 0 {
-		t.Fatalf("second Up: %v, %d applied", err, len(res))
 	}
 }
 
-func TestMigrateAlembicHeadIsNoop(t *testing.T) {
+func pythonHead(t *testing.T) *sql.DB {
+	t.Helper()
 	conn := freshDB(t)
 	mustExec(t, conn, schemaSQL)
 	mustExec(t, conn, `CREATE TABLE alembic_version (version_num varchar(32) PRIMARY KEY);
 		INSERT INTO alembic_version VALUES ('`+AlembicHead+`');
 		INSERT INTO users (user_id) VALUES (1)`)
-	p, err := NewProvider(conn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Up(context.Background()); err != nil {
+	return conn
+}
+
+func TestMigrateAlembicHeadIsNoop(t *testing.T) {
+	ctx := context.Background()
+	conn := pythonHead(t)
+	if err := Migrate(ctx, conn); err != nil {
 		t.Fatal(err)
 	}
 	var n int
 	if err := conn.QueryRow(`SELECT count(*) FROM users`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("users = %d, %v; want the existing row untouched", n, err)
 	}
+	if err := CheckSchema(ctx, conn); err != nil {
+		t.Fatal(err)
+	}
+	// Alembic сдвинули после 0001 — и migrate, и serve отказываются.
+	mustExec(t, conn, `UPDATE alembic_version SET version_num = 'fb09beff5a97'`)
+	if err := Migrate(ctx, conn); err == nil {
+		t.Fatal("Migrate must fail on a changed alembic revision")
+	}
+	if err := CheckSchema(ctx, conn); err == nil {
+		t.Fatal("CheckSchema must fail on a changed alembic revision")
+	}
+	mustExec(t, conn, `UPDATE alembic_version SET version_num = '`+AlembicHead+`';
+		INSERT INTO alembic_version VALUES ('other')`)
+	if err := CheckSchema(ctx, conn); err == nil {
+		t.Fatal("CheckSchema must fail on several alembic rows")
+	}
 }
 
-func TestMigrateOlderAlembicFails(t *testing.T) {
+func TestMigrateOlderAlembicFailsWithoutWrites(t *testing.T) {
 	conn := freshDB(t)
 	mustExec(t, conn, `CREATE TABLE alembic_version (version_num varchar(32) PRIMARY KEY);
 		INSERT INTO alembic_version VALUES ('fb09beff5a97')`)
-	p, err := NewProvider(conn)
-	if err != nil {
-		t.Fatal(err)
+	if err := Migrate(context.Background(), conn); err == nil || !strings.Contains(err.Error(), "fb09beff5a97") {
+		t.Fatalf("Migrate err = %v, want alembic revision error", err)
 	}
-	if _, err := p.Up(context.Background()); err == nil || !strings.Contains(err.Error(), "fb09beff5a97") {
-		t.Fatalf("Up err = %v, want alembic revision error", err)
-	}
-	if err := CheckVersion(context.Background(), p); err == nil {
-		t.Fatal("CheckVersion must fail after a failed migrate")
+	if tableExists(t, conn, "goose_db_version") {
+		t.Fatal("rejected migrate must not create goose_db_version")
 	}
 }

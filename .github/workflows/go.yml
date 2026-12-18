@@ -43,7 +43,10 @@ jobs:
           version: v2.15.0
           working-directory: go
       - name: deadcode
-        run: go run golang.org/x/tools/cmd/deadcode@v0.54.0 ./...
+        # deadcode сам всегда выходит с 0 — проваливаем шаг, если он что-то нашёл.
+        run: |
+          out="$(go run golang.org/x/tools/cmd/deadcode@v0.54.0 ./...)"
+          test -z "$out" || { echo "$out"; exit 1; }
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: test

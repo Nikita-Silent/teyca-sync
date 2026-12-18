@@ -3,12 +3,24 @@
 Спека: `docs/specs/go-rewrite.md` (PR #28). Python-прод в корне репозитория не трогаем до переключения.
 
 ```sh
-DATABASE_URL=postgres://... go run ./cmd/teyca-sync migrate  # миграции goose; на БД прода — только сверка ревизии Alembic
-DATABASE_URL=postgres://... go run ./cmd/teyca-sync serve    # :8000, /live и /health; не стартует при чужой версии схемы
+DATABASE_URL=postgres://... go run ./cmd/teyca-sync migrate  # миграции goose
+DATABASE_URL=postgres://... go run ./cmd/teyca-sync serve    # :8000, /live и /health
 TEST_DATABASE_URL=postgres://postgres:...@localhost:5432/postgres?sslmode=disable go test -race ./...
 ```
 
-`internal/db/schema.sql` — снимок схемы на ревизии Alembic `c1a2f7e9b4d6` (`pg_dump --schema-only`); Alembic заморожен.
+## Схема
+
+- `migrate` и `serve` сначала проверяют Python-схему: если есть `public.alembic_version`, в ней ровно одна строка `c1a2f7e9b4d6` и есть `webhook_inbox`, `external_call_outbox`. Иначе — отказ без записей в БД.
+- `migrate` на пустой БД создаёт схему из `internal/db/schema.sql`; на БД прода таблицы прода не трогает, но создаёт служебную `goose_db_version` (журнал миграций goose) — нужно право `CREATE` в схеме `public`. Параллельные `migrate` сериализуются advisory-блокировкой goose.
+- `serve` только читает: при отсутствии `goose_db_version` или другой версии — отказ с подсказкой «run migrate».
+- Снимок `schema.sql` — ревизия Alembic `c1a2f7e9b4d6`, Alembic заморожен. Пересборка (из корня репозитория, на одноразовом Postgres 18):
+  ```sh
+  docker run -d --rm --name schema-pg -e POSTGRES_PASSWORD=pg -p 55432:5432 postgres:18
+  DATABASE_URL=postgresql+asyncpg://postgres:pg@127.0.0.1:55432/postgres uv run alembic upgrade head
+  PGPASSWORD=pg pg_dump -h 127.0.0.1 -p 55432 -U postgres --schema-only --no-owner --no-privileges postgres \
+    | grep -v '^--\|^SET \|^SELECT pg_catalog\|^\\\(un\)\?restrict' | cat -s   # затем убрать alembic_version
+  ```
+  Сверка с текущим снимком — `diff` этого вывода с `schema.sql` без шапки.
 CI — `.github/workflows/go.yml`, только на self-hosted раннере. `deadcode` без `-test`: код, нужный только тестам, считается мёртвым.
 
 ## Граница доверия для CI (обязательно до регистрации раннера)
@@ -17,4 +29,5 @@ CI — `.github/workflows/go.yml`, только на self-hosted раннере.
 
 - Settings → Actions → General → «Approval for running fork pull request workflows from contributors» → **Require approval for all external contributors** (в старом интерфейсе — «Require approval for all outside collaborators»).
 - Перед одобрением запуска читать diff PR, особенно `.github/workflows/` и `go/**/*_test.go`.
-- Раннер — отдельный пользователь без доступа к секретам прода; в workflow секретов нет.
+- Раннер — одноразовый (`./config.sh --ephemeral`, новая ВМ или контейнер на каждое задание) Linux x64 со своим Docker, отдельным пользователем, без доступа к внутренней сети, общим дискам и учётным данным прода. В workflow секретов нет.
+- Условие `if:` в `go.yml` границей не считается: его меняет сам PR.
