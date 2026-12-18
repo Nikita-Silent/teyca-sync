@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -126,7 +127,7 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func TestCreate(t *testing.T) {
 	f, c := newFake(t)
-	st, err := c.Upsert(context.Background(), " A@Ok.Test ", []int64{2, 1, 2, 0}, map[string]any{"first_name": "Ann", "last_name": "Lee"}, nil)
+	st, err := c.Upsert(context.Background(), " A@Ok.Test ", []int64{2, 1, 2, 0}, map[string]any{"first_name": "Ann", "last_name": "Lee"}, nil, noCheck)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +144,7 @@ func TestCreate(t *testing.T) {
 func TestUpdateKeepsStatusAndUnionsLists(t *testing.T) {
 	f, c := newFake(t)
 	id := f.add("a@ok.test", "blocklisted", 5)
-	st, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, map[string]any{"fio": "Ann Lee"}, &id)
+	st, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, map[string]any{"fio": "Ann Lee"}, &id, noCheck)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +162,7 @@ func TestUpdateKeepsStatusAndUnionsLists(t *testing.T) {
 func TestCreateConflictUpdatesByEmail(t *testing.T) {
 	f, c := newFake(t)
 	id := f.add("o'neil@ok.test", "enabled", 3)
-	st, err := c.Upsert(context.Background(), "o'neil@ok.test", []int64{1}, nil, nil)
+	st, err := c.Upsert(context.Background(), "o'neil@ok.test", []int64{1}, nil, nil, noCheck)
 	if err != nil || st.ID != id || fmt.Sprint(st.ListIDs) != "[1 3]" {
 		t.Fatalf("state = %+v, err = %v, calls = %v", st, err, f.calls)
 	}
@@ -179,7 +180,7 @@ func TestUpdateConflictFallsBackToEmail(t *testing.T) {
 		}
 		return 0, ""
 	}
-	st, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &stale)
+	st, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &stale, noCheck)
 	if err != nil || st.ID != owner {
 		t.Fatalf("state = %+v, err = %v", st, err)
 	}
@@ -189,7 +190,7 @@ func TestUpdateConflictFallsBackToEmail(t *testing.T) {
 func TestMissingSubscriberRecreated(t *testing.T) {
 	_, c := newFake(t)
 	gone := int64(7)
-	st, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &gone)
+	st, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &gone, noCheck)
 	if err != nil || st.ID == gone {
 		t.Fatalf("state = %+v, err = %v", st, err)
 	}
@@ -200,17 +201,74 @@ func TestErrorsCarryNoPII(t *testing.T) {
 	f, c := newFake(t)
 	f.putErr = func(int64) (int, string) { return 500, "a@ok.test failed" }
 	id := f.add("a@ok.test", "enabled", 1)
-	_, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &id)
+	_, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &id, noCheck)
 	var le *Error
 	if !errors.As(err, &le) || le.Conflict || err.Error() != "listmonk update_subscriber: status 500" {
 		t.Fatalf("err = %v", err)
 	}
 	c.Password = "wrong"
-	if _, err := c.Upsert(context.Background(), "b@ok.test", []int64{1}, nil, nil); err == nil || strings.Contains(err.Error(), "ok.test") {
+	if _, err := c.Upsert(context.Background(), "b@ok.test", []int64{1}, nil, nil, noCheck); err == nil || strings.Contains(err.Error(), "ok.test") {
 		t.Fatalf("err = %v", err)
 	}
-	if _, err := c.Upsert(context.Background(), "b@ok.test", nil, nil, nil); err == nil {
+	if _, err := c.Upsert(context.Background(), "b@ok.test", nil, nil, nil, noCheck); err == nil {
 		t.Fatal("empty list ids accepted")
+	}
+}
+
+// Редирект не выполняется (basic auth не уходит по Location), а в тексте ошибки нет ни Location, ни
+// URL запроса с email; то же для транспортной ошибки с сырым Location.
+func TestRedirectNotFollowedAndNotLogged(t *testing.T) {
+	var followed atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/next") {
+			followed.Store(true)
+		}
+		w.Header().Set("Location", "/next/email=a@example.test/key=synthetic-secret")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, User: "api", Password: "pw", HTTP: &http.Client{Timeout: 5 * time.Second}}
+	_, err := c.Upsert(context.Background(), "a@example.test", []int64{1}, nil, nil, noCheck)
+	if err == nil || followed.Load() || err.Error() != "listmonk create_subscriber: status 302" {
+		t.Fatalf("err = %v, followed = %v", err, followed.Load())
+	}
+	// Транспортная ошибка с сырыми данными в тексте: в ошибку идёт только класс.
+	c.HTTP = &http.Client{Transport: rtFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("bad Location /email=a@example.test/key=synthetic-secret")
+	})}
+	_, err = c.Upsert(context.Background(), "a@example.test", []int64{1}, nil, nil, noCheck)
+	if err == nil || err.Error() != "listmonk create_subscriber: transport" {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+type rtFunc func(*http.Request) (*http.Response, error)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func noCheck(context.Context, int64) error { return nil }
+
+// Конфликт email: перед PUT найденного по email подписчика вызывается проверка, и её отказ
+// оставляет запись в Listmonk нетронутой.
+func TestConflictFallbackChecksBeforePut(t *testing.T) {
+	f, c := newFake(t)
+	other := f.add("a@ok.test", "blocklisted", 1)
+	var checked []int64
+	deny := errors.New("taken")
+	_, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, nil, func(_ context.Context, id int64) error {
+		checked = append(checked, id)
+		if id == other {
+			return deny
+		}
+		return nil
+	})
+	if !errors.Is(err, deny) || fmt.Sprint(checked) != fmt.Sprintf("[0 %d]", other) {
+		t.Fatalf("err = %v, checked = %v", err, checked)
+	}
+	for _, call := range f.calls {
+		if strings.HasPrefix(call, "PUT ") {
+			t.Fatalf("PUT after denied check: %v", f.calls)
+		}
 	}
 }
 

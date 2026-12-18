@@ -281,36 +281,41 @@ func NeedsReview(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 // в очереди по операциям против порога (Н2, хвост с приоритетом 2). Ошибка — /health красный.
 // Это возраст без движения (от updated_at), а не с постановки: повтор и enqueue_latest его сбрасывают,
 // поэтому голодание хвоста он ловит, а «застряла в повторах» — нет (это проверка dead, шаг 6).
+// failingAttempts — столько попыток подряд без успеха делают /health красным (backoff 1 с·2^n до 15 мин: ~1 ч).
+const failingAttempts = 12
+
 func Health(ctx context.Context, pool *pgxpool.Pool, maxAge time.Duration) (map[string]any, error) {
 	n, err := NeedsReview(ctx, pool)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := pool.Query(ctx, `SELECT operation, floor(extract(epoch FROM now() - min(updated_at)))::bigint
+	// Возраст сбрасывается каждой попыткой, поэтому задача, которая падает с паузой меньше порога, по нему
+	// не видна. Срок без прогресса — число попыток подряд: failingAttempts при штатном backoff — около часа.
+	rows, err := pool.Query(ctx, `SELECT operation, floor(extract(epoch FROM now() - min(updated_at)))::bigint, max(attempts)
 		FROM external_call_outbox WHERE status IN ('pending', 'failed') GROUP BY operation ORDER BY operation`)
 	if err != nil {
 		return nil, err
 	}
-	ages := map[string]int64{}
+	ages, tries := map[string]int64{}, map[string]int64{}
 	var stale []string
 	var op string
-	var age int64
-	if _, err := pgx.ForEachRow(rows, []any{&op, &age}, func() error {
-		ages[op] = age
-		if time.Duration(age)*time.Second > maxAge {
+	var age, attempts int64
+	if _, err := pgx.ForEachRow(rows, []any{&op, &age, &attempts}, func() error {
+		ages[op], tries[op] = age, attempts
+		if time.Duration(age)*time.Second > maxAge || attempts >= failingAttempts {
 			stale = append(stale, op)
 		}
 		return nil
 	}); err != nil {
 		return nil, err
 	}
-	details := map[string]any{"bonus_needs_review": n, "outbox_oldest_idle_seconds": ages,
-		"outbox_pending_max_age_seconds": int64(maxAge.Seconds())}
+	details := map[string]any{"bonus_needs_review": n, "outbox_oldest_idle_seconds": ages, "outbox_max_attempts": tries,
+		"outbox_pending_max_age_seconds": int64(maxAge.Seconds()), "outbox_failing_attempts": int64(failingAttempts)}
 	switch {
 	case n > 0:
 		return details, diag.Safef("bonus_accrual_log needs_review: %d", n)
 	case len(stale) > 0:
-		return details, diag.Safef("outbox pending too old: %s", strings.Join(stale, ","))
+		return details, diag.Safef("outbox pending too old or failing: %s", strings.Join(stale, ","))
 	}
 	return details, nil
 }

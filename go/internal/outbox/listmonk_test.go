@@ -20,9 +20,13 @@ type lmStub struct {
 	subs  map[int64]string
 	next  int64
 	calls []string
+	onGet func() // вызывается на GET (вне блокировки заглушки)
 }
 
 func (l *lmStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && l.onGet != nil {
+		l.onGet()
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.calls = append(l.calls, r.Method+" "+r.URL.Path)
@@ -188,6 +192,35 @@ func TestUpsertDuplicateEmailSchedulesRepair(t *testing.T) {
 	}
 }
 
+// Устаревший subscriber_id указывает на подписчика другого пользователя: PUT в Listmonk не уходит,
+// задача повторится с понятной ошибкой.
+func TestUpsertStaleSubscriberOfAnotherUserNotChanged(t *testing.T) {
+	e := newEnv(t)
+	e.exec(`INSERT INTO users (user_id, created_at, updated_at, version) VALUES (2, now(), now(), 1)`)
+	e.exec(`INSERT INTO listmonk_users (user_id, subscriber_id, email, consent_pending) VALUES (2, 9, 'b@ok.test', false)`)
+	e.lm.subs[9] = "b@ok.test"
+	e.upsert(map[string]any{"subscriber_id": 9})
+	e.runOnce()
+	if got := e.val(`SELECT status || '|' || last_error FROM external_call_outbox`); got != "failed|listmonk_users: subscriber_id is mapped to another user" {
+		t.Fatalf("task = %v", got)
+	}
+	if e.lm.count("PUT ") != 0 || e.lm.subs[9] != "b@ok.test" || len(e.s.calls) != 0 {
+		t.Fatalf("listmonk = %v, teyca = %+v", e.lm.calls, e.s.calls)
+	}
+}
+
+// Захват сменился во время начального GET (EnqueueLatest): старый прогон PUT не делает.
+func TestUpsertClaimLostDuringGetNoPut(t *testing.T) {
+	e := newEnv(t)
+	e.lm.subs[9] = "a@ok.test"
+	e.upsert(map[string]any{"subscriber_id": 9})
+	e.lm.onGet = func() { e.exec(`UPDATE external_call_outbox SET locked_by = 'newer'`) }
+	_, _ = e.d.RunOnce(context.Background())
+	if e.lm.count("PUT ") != 0 || e.lm.count("POST ") != 0 {
+		t.Fatalf("listmonk = %v", e.lm.calls)
+	}
+}
+
 // Пользователя нет — задача закрывается без вызовов.
 func TestUpsertUserMissing(t *testing.T) {
 	e := newEnv(t)
@@ -260,10 +293,20 @@ func TestHealthOutboxAge(t *testing.T) {
 	e.exec(`UPDATE external_call_outbox SET updated_at = now() - interval '2 hours' WHERE operation = $1`, OpTeycaBlockConsent)
 	details, err := Health(ctx, e.pool, time.Hour)
 	ages := details["outbox_oldest_idle_seconds"].(map[string]int64)
-	if err == nil || err.Error() != "outbox pending too old: teyca_block_consent" || ages[OpTeycaBlockConsent] < 7200 || ages[OpListmonkUpsert] > 5 {
+	if err == nil || err.Error() != "outbox pending too old or failing: teyca_block_consent" || ages[OpTeycaBlockConsent] < 7200 || ages[OpListmonkUpsert] > 5 {
 		t.Fatalf("details = %v, err = %v", details, err)
 	}
 	e.exec(`UPDATE external_call_outbox SET status = 'done' WHERE operation = $1`, OpTeycaBlockConsent)
+	if _, err := Health(ctx, e.pool, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	// Падает снова и снова: возраст свежий после каждой попытки, но число попыток подряд видно.
+	e.exec(`UPDATE external_call_outbox SET status = 'failed', attempts = 12, updated_at = now() WHERE operation = $1`, OpListmonkUpsert)
+	if details, err := Health(ctx, e.pool, time.Hour); err == nil || err.Error() != "outbox pending too old or failing: listmonk_upsert" ||
+		details["outbox_max_attempts"].(map[string]int64)[OpListmonkUpsert] != 12 {
+		t.Fatalf("failing: %v, %v", details, err)
+	}
+	e.exec(`UPDATE external_call_outbox SET attempts = 11 WHERE operation = $1`, OpListmonkUpsert)
 	if _, err := Health(ctx, e.pool, time.Hour); err != nil {
 		t.Fatal(err)
 	}
