@@ -89,6 +89,9 @@ func run(args []string, addr string) error {
 		H:           &inbox.Handler{Pool: pool, OldDB: old, MX: inbox.NewMXChecker(), ListIDs: cfg.ListmonkListIDs},
 		Concurrency: cfg.InboxConcurrency,
 	}
+	if cfg.ListmonkURL == "" || len(cfg.ListmonkListIDs) == 0 { // как Python: не обязательны, но listmonk_upsert без них уйдёт в dead
+		slog.Warn("listmonk_not_configured", "url_set", cfg.ListmonkURL != "", "list_ids", len(cfg.ListmonkListIDs))
+	}
 	dispatcher := &outbox.Dispatcher{
 		Pool:   pool,
 		Teyca:  &teyca.Client{BaseURL: cfg.TeycaBaseURL, Token: cfg.TeycaToken, APIKey: cfg.TeycaAPIKey, HTTP: &http.Client{Timeout: 30 * time.Second}},

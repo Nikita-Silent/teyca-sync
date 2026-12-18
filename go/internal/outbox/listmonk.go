@@ -29,10 +29,7 @@ func (d *Dispatcher) listmonkUpsert(ctx context.Context, c claim) error {
 	email := strings.ToLower(strings.TrimSpace(payloadString(c.Payload, "email")))
 	attribs, _ := c.Payload["attributes"].(map[string]any)
 	listIDs := payloadIntList(c.Payload, "list_ids")
-	sub, hasSub, err := payloadInt(c.Payload, "subscriber_id")
-	if err != nil {
-		return err
-	}
+	sub, hasSub, _ := payloadInt(c.Payload, "subscriber_id") // как _payload_optional_int: не целое — id нет, создаём по email
 	var subID *int64
 	if hasSub {
 		subID = &sub
@@ -163,10 +160,7 @@ func (d *Dispatcher) consentBonus(ctx context.Context, c claim) error {
 
 // listmonkDelete — :482-501: DELETE подписчика; без subscriber_id задача закрывается.
 func (d *Dispatcher) listmonkDelete(ctx context.Context, c claim) error {
-	sub, ok, err := payloadInt(c.Payload, "subscriber_id")
-	if err != nil {
-		return err
-	}
+	sub, ok, _ := payloadInt(c.Payload, "subscriber_id") // не целое — как None в Python: удалять нечего
 	if ok {
 		if err := d.guard(ctx, c); err != nil {
 			return err
