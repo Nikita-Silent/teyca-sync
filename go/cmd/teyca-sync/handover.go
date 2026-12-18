@@ -84,7 +84,10 @@ func (t *takeoverArgs) run(ctx context.Context, pool *pgxpool.Pool) error {
 		slog.Info("takeover_candidate", "kind", c.Kind, "user_id", c.UserID, "amount", amount, "not_sent", t.notSent[c.ID()])
 	}
 	slog.Info("takeover_plan", "apply", t.apply, "candidates", len(r.Candidates), "needs_review", r.NeedsReview,
-		"pending", r.Pending, "imported", len(t.imported), "reimported", r.Reimported)
+		"pending", r.Pending, "imported", len(t.imported), "reimported", r.Reimported, "restored_after_python_delete", r.Restored)
+	if r.Restored > 0 { // Python DELETE удалил строки на разборе — они восстановлены из выгрузки
+		slog.Warn("takeover_restored_deleted_records", "count", r.Restored)
+	}
 	return nil
 }
 

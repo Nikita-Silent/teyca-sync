@@ -13,7 +13,11 @@
    docker compose --profile go run --rm go-app migrate
    ```
 3. `psql "$DATABASE_URL" -c 'SHOW timezone'` — должно быть `UTC`. Если нет — сначала выставить UTC (Python пишет наивное `utcnow()`).
-4. `stop_grace_period: 90s` у Python `worker` уже в `compose.yaml`; применить: `docker compose up -d worker` (перезапуск worker).
+4. `stop_grace_period: 90s` у Python `worker` уже в `compose.yaml`. Применить так, чтобы старый контейнер (с прежними 10 с) не был убит посреди POST:
+   ```sh
+   docker compose stop -t 90 worker
+   docker compose up -d worker
+   ```
 5. В `AGENTS.md` строка «Alembic заморожен» — уже в этом PR.
 6. Кандидаты этапа 1, только план:
    ```sh
@@ -28,7 +32,7 @@
    docker compose stop worker
    docker compose ps -a worker   # State: exited
    ```
-2. План (тот же SELECT, что в спеке):
+2. План (SELECT из спеки; consent — и строки `pending`, которые Go оставил до отката: Python смотрит только на `bonus_done` и мог отправить по ним POST):
    ```sh
    docker compose --profile go run --rm go-app takeover
    ```
@@ -42,7 +46,7 @@
    ```sh
    docker compose --profile go run --rm go-app takeover --apply [--not-sent consent:12,merge:15]
    ```
-   Если `--not-sent` назовёт не кандидата, команда откажет и ничего не запишет. Повтор безопасен.
+   Если `--not-sent` назовёт не кандидата, команда откажет и ничего не запишет. Повтор безопасен; повтор без `--not-sent` отправит отпущенных в `pending` на разбор. `takeover_plan` считает только реально записанные строки. Запись блокирует журнал и outbox и ждёт открытых транзакций не дольше 5 с (`lock_timeout`, SQLSTATE 55P03 — значит, кто-то ещё пишет: проверить, что Python `worker` остановлен). План без `--apply` блокировок не берёт.
 5. **Возврат после отката.** К шагу 4 добавить выгрузку отката (см. ниже). Неразобранные записи из неё снова станут `needs_review`; записи с решением владельца (`resolution`) не трогаются.
    ```sh
    docker compose --profile go run --rm --user "$(id -u):$(id -g)" -v "$PWD/handover:/handover:ro" go-app \
@@ -79,12 +83,18 @@ API хуков Teyca (`docs/teyca-api.md`, раздел «Webhook»): `GET /v1/{
 
 ## Откат
 
-1. Остановить Go и дождаться выхода. Python `app` в это время принимает, если он ещё не остановлен.
+Приём переключается **до** остановки Go, как в этапе 2: Go останавливает HTTP вместе с воркерами, а события, пришедшие на закрытый порт, Teyca может не повторить. Пока оба приёмника работают, они пишут в один `webhook_inbox` — это безопасно.
+
+1. Запустить Python `app`, проверить доступность снаружи и переключить три хука на Python, как в этапе 2 (по одному, с `GET` и `webhook_received` в логе Python). Подождать 5 минут.
+   ```sh
+   docker compose up -d app
+   ```
+2. Остановить Go и дождаться выхода:
    ```sh
    docker compose --profile go stop go-app
    docker compose --profile go ps -a go-app   # State: exited
    ```
-2. **После остановки Go и до запуска Python `worker`** выгрузить все записи `sending` и `needs_review`: тип, `user_id`, сумма, время. Файл не перезаписывается: если он есть, команда откажет.
+3. **После остановки Go и до запуска Python `worker`** выгрузить все записи `sending` и `needs_review`: тип, `user_id`, сумма, время. Файл не перезаписывается: если он есть, команда откажет.
    ```sh
    mkdir -p handover
    docker compose --profile go run --rm --user "$(id -u):$(id -g)" -v "$PWD/handover:/handover" go-app \
@@ -93,10 +103,12 @@ API хуков Teyca (`docs/teyca-api.md`, раздел «Webhook»): `GET /v1/{
    psql "$DATABASE_URL" -Atc "SELECT count(*) FROM bonus_accrual_log WHERE payload->>'state' IN ('sending', 'needs_review')"
    ```
    Три числа должны совпасть: `records` в логе `rollback_export_done`, `wc -l` и `count`. Python при записи затрёт `state`, а DELETE удалит строки, поэтому файл — единственный список разбора на время Python. Хранить вместе с бэкапом.
-3. Запустить Python `app` (`docker compose up -d app`), проверить доступность снаружи и переключить хуки обратно, как в этапе 2. Затем запустить Python `worker`: `docker compose up -d worker`.
-4. Записи `sending` и `needs_review` Python видит как `bonus_done=true` и POST не повторяет.
+4. Запустить Python `worker`: `docker compose up -d worker`.
+5. Записи `sending` и `needs_review` Python видит как `bonus_done=true` и POST не повторяет.
 
-Возврат на Go — снова этап 1, с `--import` этой выгрузки (шаг 5).
+**Записи из выгрузки во время работы Python не закрывать.** Python переписывает payload целиком и сотрёт `resolution`, и после возврата запись снова встанет на разбор. Разбирать до отката или после возврата на Go.
+
+Возврат на Go — снова этап 1, с `--import` этой выгрузки (шаг 5). Строки, которые за это время удалил DELETE Python (он, в отличие от Go, удаляет журнал пользователя), восстанавливаются из выгрузки на разбор; в логе — `takeover_restored_deleted_records`.
 
 ## Ручной разбор записей `needs_review`
 
