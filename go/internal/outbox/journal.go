@@ -86,6 +86,14 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 				WHERE idempotency_key = $1 AND payload->>'state' = 'pending'`, s.key)
 			return err
 		}
+		// Пользователя удалили (DELETE между чтением журнала и CAS) — POST по удалённой карте не шлём.
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE user_id = $1)`, c.UserID).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return diag.Safef("journal %s: user deleted", s.reason)
+		}
 		tag, err := tx.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'sending', updated_at = now(),
 			payload = payload || jsonb_build_object('state', 'sending', 'bonus_done', true, 'amount', $2::jsonb,
 				'attempt_id', $3::text, 'attempt_started_at', now()) WHERE idempotency_key = $1 AND payload->>'state' = 'pending'`,
@@ -122,7 +130,7 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 	switch {
 	case sendErr != nil: // проверка не удалась — запрос не отправлялся
 		sendErr = errors.Join(errNotSent, sendErr)
-	case !live, !time.Now().Before(until):
+	case !live, !time.Now().Before(until), d.tooLate(ctx):
 		sendErr = errNotSent
 	default:
 		sendErr = s.send(ctx, amount)
@@ -133,13 +141,21 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 		return d.finishAttempt(ctx, s.key, attempt, stateDone, "")
 	case errors.Is(sendErr, errNotSent), errors.As(sendErr, &te) && te.NotSent:
 		// Доказано, что запрос не ушёл: pending и bonus_done=false в обеих записях одной транзакцией.
-		// Захват потерян — флаг задачи не вернуть, и pending с bonus_done=true выглядел бы как
-		// начисление Python; такую запись оставляем на разбор.
+		// Без флага Python (бонус за согласие) захват не нужен: журнал — единственная запись, вернуть
+		// его в pending по своей попытке можно всегда.
+		if !s.pythonFlag {
+			_, err := d.Pool.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'pending', updated_at = now(),
+				payload = payload || '{"state":"pending","bonus_done":false}'
+				WHERE idempotency_key = $1 AND payload->>'state' = 'sending' AND payload->>'attempt_id' = $2`, s.key, attempt)
+			return errors.Join(sendErr, err)
+		}
+		// С флагом Python захват потерян — флаг задачи не вернуть, и pending с bonus_done=true выглядел
+		// бы как начисление Python; такую запись оставляем на разбор.
 		err := d.fenced(ctx, c, func(tx pgx.Tx, _ map[string]any) error {
 			tag, err := tx.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'pending', updated_at = now(),
 				payload = payload || '{"state":"pending","bonus_done":false}'
 				WHERE idempotency_key = $1 AND payload->>'state' = 'sending' AND payload->>'attempt_id' = $2`, s.key, attempt)
-			if err != nil || tag.RowsAffected() != 1 || !s.pythonFlag {
+			if err != nil || tag.RowsAffected() != 1 {
 				return err
 			}
 			_, err = tx.Exec(ctx, `UPDATE external_call_outbox SET payload = payload || '{"bonus_done":false}', updated_at = now()
@@ -149,7 +165,7 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 		if errors.Is(err, errClaimLost) {
 			return errors.Join(err, d.finishAttempt(ctx, s.key, attempt, stateNeedsReview, "not sent, claim lost"))
 		}
-		if s.pythonFlag && err == nil {
+		if err == nil {
 			c.Payload["bonus_done"] = false
 		}
 		return errors.Join(sendErr, err)
@@ -158,6 +174,13 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 		slog.Error("money_step_needs_review", "key", s.key, "user_id", c.UserID, "error", diag.String(sendErr))
 		return d.finishAttempt(ctx, s.key, attempt, stateNeedsReview, diag.String(sendErr))
 	}
+}
+
+// tooLate — до срока задачи не хватает таймаута HTTP-клиента Teyca: денежный запрос мог бы
+// оборваться сроком задачи уже после записи в соединение, и исход стал бы неизвестен.
+func (d *Dispatcher) tooLate(ctx context.Context) bool {
+	dl, ok := ctx.Deadline()
+	return ok && time.Until(dl) < d.Teyca.HTTP.Timeout
 }
 
 // finishAttempt записывает исход своей попытки. Условие на attempt_id и sending: ручное решение
@@ -242,7 +265,8 @@ func NeedsReview(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 
 // Health — данные /health по outbox: записи журнала на разборе (Н1) и возраст самой старой задачи
 // в очереди по операциям против порога (Н2, хвост с приоритетом 2). Ошибка — /health красный.
-// Возраст — от updated_at: необработанная задача его не меняет, а повтор и enqueue_latest обновляют.
+// Это возраст без движения (от updated_at), а не с постановки: повтор и enqueue_latest его сбрасывают,
+// поэтому голодание хвоста он ловит, а «застряла в повторах» — нет (это проверка dead, шаг 6).
 func Health(ctx context.Context, pool *pgxpool.Pool, maxAge time.Duration) (map[string]any, error) {
 	n, err := NeedsReview(ctx, pool)
 	if err != nil {
@@ -266,7 +290,7 @@ func Health(ctx context.Context, pool *pgxpool.Pool, maxAge time.Duration) (map[
 	}); err != nil {
 		return nil, err
 	}
-	details := map[string]any{"bonus_needs_review": n, "outbox_oldest_pending_seconds": ages,
+	details := map[string]any{"bonus_needs_review": n, "outbox_oldest_idle_seconds": ages,
 		"outbox_pending_max_age_seconds": int64(maxAge.Seconds())}
 	switch {
 	case n > 0:

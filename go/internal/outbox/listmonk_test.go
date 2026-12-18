@@ -252,14 +252,14 @@ func TestEmptyBudgetClaimsOnlyListmonkWork(t *testing.T) {
 func TestHealthOutboxAge(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
-	if details, err := Health(ctx, e.pool, time.Hour); err != nil || fmt.Sprint(details["outbox_oldest_pending_seconds"]) != "map[]" {
+	if details, err := Health(ctx, e.pool, time.Hour); err != nil || fmt.Sprint(details["outbox_oldest_idle_seconds"]) != "map[]" {
 		t.Fatalf("empty: %v, %v", details, err)
 	}
 	e.upsert(nil)
 	e.enqueue(OpTeycaBlockConsent, "consent-block:1", map[string]any{"status": "blocked"})
 	e.exec(`UPDATE external_call_outbox SET updated_at = now() - interval '2 hours' WHERE operation = $1`, OpTeycaBlockConsent)
 	details, err := Health(ctx, e.pool, time.Hour)
-	ages := details["outbox_oldest_pending_seconds"].(map[string]int64)
+	ages := details["outbox_oldest_idle_seconds"].(map[string]int64)
 	if err == nil || err.Error() != "outbox pending too old: teyca_block_consent" || ages[OpTeycaBlockConsent] < 7200 || ages[OpListmonkUpsert] > 5 {
 		t.Fatalf("details = %v, err = %v", details, err)
 	}
@@ -271,5 +271,69 @@ func TestHealthOutboxAge(t *testing.T) {
 		VALUES (1, 'r', 'merge:1', 'needs_review', '{"state":"needs_review"}', now(), now())`)
 	if details, err := Health(ctx, e.pool, time.Hour); err == nil || details["bonus_needs_review"] != int64(1) {
 		t.Fatalf("needs_review: %v, %v", details, err)
+	}
+}
+
+// P2: захват потерян между CAS и POST бонуса за согласие — запрос точно не ушёл, флага Python нет,
+// поэтому журнал возвращается в pending, а не на разбор.
+func TestConsentClaimLostBeforePostBackToPending(t *testing.T) {
+	e := newEnv(t)
+	e.exec(`CREATE FUNCTION steal() RETURNS trigger AS $$ BEGIN
+		IF NEW.payload->>'state' = 'sending' THEN UPDATE external_call_outbox SET locked_by = 'other'; END IF;
+		RETURN NEW; END $$ LANGUAGE plpgsql;
+		CREATE TRIGGER steal AFTER UPDATE ON bonus_accrual_log FOR EACH ROW EXECUTE FUNCTION steal()`)
+	e.upsert(nil)
+	e.runOnce()
+	if got := e.val(`SELECT status || '/' || (payload->>'state') || '/' || (payload->>'bonus_done') FROM bonus_accrual_log`); got != "pending/pending/false" {
+		t.Fatalf("journal = %v", got)
+	}
+	if e.s.count("POST", "") != 0 {
+		t.Fatalf("calls = %+v", e.s.calls)
+	}
+}
+
+// P2: до срока задачи осталось меньше таймаута Teyca (Listmonk был медленным) — POST не отправляется,
+// журнал pending, задача повторится; на разбор ничего не уходит.
+func TestConsentNoPostWithoutTimeLeft(t *testing.T) {
+	e := newEnv(t)
+	e.d.Teyca.HTTP.Timeout = opTimeout + time.Minute
+	e.upsert(nil)
+	e.runOnce()
+	if got := e.val(`SELECT (SELECT payload->>'state' FROM bonus_accrual_log) || '/' || status FROM external_call_outbox`); got != "pending/failed" {
+		t.Fatalf("journal/task = %v", got)
+	}
+	if e.s.count("POST", "") != 0 {
+		t.Fatalf("calls = %+v", e.s.calls)
+	}
+}
+
+// P3: пользователя удалили между чтением журнала и CAS — POST по удалённой карте не уходит.
+func TestMoneyStepUserDeletedBeforeCAS(t *testing.T) {
+	e := newEnv(t)
+	e.upsert(nil)
+	e.exec(`UPDATE external_call_outbox SET status = 'processing', locked_by = 'mine', locked_at = now()`)
+	var id int64
+	_ = e.pool.QueryRow(context.Background(), `SELECT id FROM external_call_outbox`).Scan(&id)
+	c := claim{ID: id, Token: "mine", Op: OpListmonkUpsert, UserID: 1, Payload: map[string]any{}}
+	sent := false
+	err := e.d.runMoneyStep(context.Background(), c, moneyStep{key: "email_consent:1", reason: "email_consent", amount: json.Number("100.0"),
+		prepare: func(ctx context.Context) (any, error) {
+			_, err := e.pool.Exec(ctx, `DELETE FROM users WHERE user_id = 1`)
+			return json.Number("100.0"), err
+		},
+		send: func(context.Context, any) error { sent = true; return nil },
+	})
+	if err == nil || err.Error() != "journal email_consent: user deleted" || sent {
+		t.Fatalf("err = %v, sent = %v", err, sent)
+	}
+}
+
+// P3: subscriber_id в payload не целое — как None в Python: подписчик создаётся по email.
+func TestUpsertBadSubscriberIDCreatesByEmail(t *testing.T) {
+	e := newEnv(t)
+	e.upsert(map[string]any{"subscriber_id": "abc"})
+	e.runOnce()
+	if e.lm.count("POST ") != 1 || e.val(`SELECT subscriber_id FROM listmonk_users`) != int64(501) {
+		t.Fatalf("listmonk = %v", e.lm.calls)
 	}
 }
