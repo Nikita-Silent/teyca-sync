@@ -126,8 +126,8 @@ func TestOwnerSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.CheckSumm != nil || d.VisitsAll != nil {
-		t.Fatalf("missing columns must give no value: %v %v", d.CheckSumm, d.VisitsAll)
+	if d.CheckSumm != nil || d.VisitsAll == nil || *d.VisitsAll != 7 {
+		t.Fatalf("check_summ must be absent, visits_all from check_count: %v %v", d.CheckSumm, d.VisitsAll)
 	}
 	if *d.Bonus != 150 || d.SummLast.String() != "450" || d.Summ.String() != "3150" || d.SummAll.String() != "3150" ||
 		*d.Visits != 7 || !d.HasMergeData() {
