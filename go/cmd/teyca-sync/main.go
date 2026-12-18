@@ -1,5 +1,6 @@
 // Command teyca-sync: migrate — миграции схемы; serve — HTTP и воркеры; replay-dead — вернуть dead-строки
-// webhook_inbox в очередь.
+// webhook_inbox в очередь; takeover и rollback-export — переключение и откат (спека, раздел 5);
+// healthcheck — проверка /live для Docker (в образе distroless нет curl).
 package main
 
 import (
@@ -41,18 +42,36 @@ func main() {
 }
 
 func run(args []string, addr string) error {
-	usage := diag.Safef("usage: teyca-sync migrate|serve|replay-dead [--since T] [--event-type T] [--batch-size N] [--apply]")
-	if len(args) == 0 || (args[0] != "replay-dead" && len(args) != 1) {
+	usage := diag.Safef("usage: teyca-sync migrate|serve|healthcheck|replay-dead|takeover|rollback-export [flags]")
+	if len(args) == 0 {
 		return usage
 	}
-	var replay *replayArgs
+	var tool func(context.Context, *pgxpool.Pool) error // разовая команда над БД
 	switch args[0] {
 	case "migrate", "serve":
+		if len(args) != 1 {
+			return usage
+		}
+	case "healthcheck":
+		return healthcheck(addr)
 	case "replay-dead":
-		var err error
-		if replay, err = parseReplay(args[1:]); err != nil {
+		r, err := parseReplay(args[1:])
+		if err != nil {
 			return err
 		}
+		tool = r.run
+	case "takeover":
+		t, err := parseTakeover(args[1:])
+		if err != nil {
+			return err
+		}
+		tool = t.run
+	case "rollback-export":
+		e, err := parseExport(args[1:])
+		if err != nil {
+			return err
+		}
+		tool = e.run
 	default:
 		return usage
 	}
@@ -83,8 +102,8 @@ func run(args []string, addr string) error {
 	if err := db.CheckSchema(ctx, conn); err != nil {
 		return err
 	}
-	if replay != nil {
-		return replay.run(ctx, pool)
+	if tool != nil {
+		return tool(ctx, pool)
 	}
 
 	// Пороги молчания: самый долгий прогон цикла плюс пауза между прогонами.

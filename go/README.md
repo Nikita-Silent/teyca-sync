@@ -6,6 +6,9 @@
 DATABASE_URL=postgres://... go run ./cmd/teyca-sync migrate  # миграции goose
 DATABASE_URL=postgres://... go run ./cmd/teyca-sync serve    # :8000: POST $WEBHOOK, /live, /ready, /health; inbox-воркеры
 DATABASE_URL=postgres://... go run ./cmd/teyca-sync replay-dead [--since 2026-08-28T00:00:00] [--event-type CREATE] [--batch-size 200] [--apply]
+DATABASE_URL=postgres://... go run ./cmd/teyca-sync takeover [--not-sent consent:12,merge:15] [--import FILE] [--apply]  # этап 1 переключения
+DATABASE_URL=postgres://... go run ./cmd/teyca-sync rollback-export --out FILE  # откат: записи на разбор в файл
+go run ./cmd/teyca-sync healthcheck  # GET :8000/live, для HEALTHCHECK в образе distroless
 TEST_DATABASE_URL=postgres://postgres:...@localhost:5432/postgres?sslmode=disable go test -race ./...
 ```
 
@@ -19,7 +22,11 @@ TEST_DATABASE_URL=postgres://postgres:...@localhost:5432/postgres?sslmode=disabl
 - Циклы (inbox, outbox, consent-sync, reconcile) отмечаются перед каждым прогоном. Порог молчания — самый долгий прогон плюс пауза (inbox 2 мин, outbox 10 мин, consent-sync и reconcile — интервал + 30 мин). Если цикл молчит втрое дольше порога, watchdog завершает процесс (`exit 1`), и Docker его перезапускает.
 - `replay-dead` — как `service_workers/run_replay_dead_webhook_inbox.py`: без `--apply` только план, с ним dead-строки под фильтрами возвращаются в `pending` с нулевым счётчиком попыток. В лог идут id, тип, попытки и время, без payload и `last_error`.
 
-Разовый прогон перед переключением — `docs/specs/replay/README.md`.
+Разовый прогон перед переключением — `docs/specs/replay/README.md`. Переключение и откат — `docs/specs/switch/README.md`.
+
+## Образ
+
+`go/Dockerfile`: сборка на `golang:1.27.5-bookworm`, запуск на `gcr.io/distroless/static-debian12:nonroot` (Б4). В `compose.yaml` образ подключён как сервис `go-app` в профиле `go` (порт 8001): обычный `docker compose up` его не запускает.
 
 ## Схема
 

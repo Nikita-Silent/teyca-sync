@@ -79,4 +79,11 @@ diff py.posts go.posts
 
 ## 5. Цикл переходов Go → Python → Go
 
-Проверяется на копии Go после сравнения, по шагам переключения и отката (`docs/specs/switch/`, следующий PR). Порядок: новый UPDATE и DELETE в `webhook_inbox`, падение Go в `sending` (заглушка с `-hang <user_id>` принимает POST бонуса и не отвечает; в это время `kill -9` процесса `serve`), откат на Python, возврат на Go. Проверяется реальное число POST в журнале заглушки и то, что записи на разбор сохранились.
+На копии Go после сравнения, по шагам `docs/specs/switch/README.md`, но командами `go run` вместо compose. Заглушка Go перезапускается с `-hang $HANG`: на этом `user_id` она примет POST бонуса и не ответит.
+
+1. В `webhook_inbox` копии добавить новый UPDATE (с бонусом для `$HANG`) и DELETE другого пользователя; запустить `serve`. Когда в журнале заглушки появится POST `$HANG` с `"hang":true`, выполнить `kill -9` процесса `serve`. Журнал Go остаётся в `sending`.
+2. Откат: `DATABASE_URL="$GO_URL" go run ./go/cmd/teyca-sync rollback-export --out rollback.jsonl`. Число строк должно совпасть с `count(*)` `sending` и `needs_review`.
+3. Python `worker` на копии Go (заглушка Python): он не должен отправить POST для `$HANG` и для записей из выгрузки — проверить по журналу заглушки.
+4. Остановить Python и вернуться на Go: `takeover --apply --import rollback.jsonl`, затем `serve`.
+
+Что проверяется: в журналах заглушек на каждый `(тип, user_id)` не больше одного POST за весь цикл, кроме точек обрыва Python; `$HANG` и записи из выгрузки после возврата снова в `needs_review`; DELETE-пользователь не получил ни одного запроса после удаления.
