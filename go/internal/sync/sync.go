@@ -36,6 +36,10 @@ var errMappingConflict = errors.New("listmonk mapping conflict")
 // и восстановленным не считается.
 var errMappingGone = errors.New("listmonk mapping gone")
 
+// errAlreadyMapped — у пользователя уже есть маппинг на другого подписчика: фаза 1 его не перепривязывает
+// (решение владельца по ревью PR #33).
+var errAlreadyMapped = errors.New("listmonk user already mapped")
+
 // minPause — пауза между прогонами с работой: бэклог не превращается в полные обходы Listmonk подряд.
 const minPause = time.Second
 
@@ -168,16 +172,22 @@ func (r *Runner) markConsent(ctx context.Context, userID int64, d listmonk.Delta
 		if !isBlocked {
 			return nil
 		}
-		trace := fmt.Sprintf("consent-sync:%d:%d", userID, d.ID)
-		source := fmt.Sprintf("consent-sync:%d", d.ID)
-		if _, err := outbox.EnqueueOnce(ctx, tx, outbox.Task{Operation: outbox.OpTeycaBlockConsent,
-			DedupeKey: fmt.Sprintf("consent-block:%d", userID), UserID: userID, Payload: map[string]any{"status": "blocked"},
-			TraceID: &trace, SourceEvent: &source}); err != nil {
+		if err := enqueueBlock(ctx, tx, "consent-sync", userID, d.ID); err != nil {
 			return err
 		}
 		slog.Info("consent_sync_blocked", "user_id", userID, "subscriber_id", d.ID)
 		return nil
 	})
+}
+
+// enqueueBlock — задача teyca_block_consent «один раз» на пользователя: ключ общий для consent-sync и сверки.
+func enqueueBlock(ctx context.Context, tx pgx.Tx, origin string, userID, subID int64) error {
+	trace := fmt.Sprintf("%s:%d:%d", origin, userID, subID)
+	source := fmt.Sprintf("%s:%d", origin, subID)
+	_, err := outbox.EnqueueOnce(ctx, tx, outbox.Task{Operation: outbox.OpTeycaBlockConsent,
+		DedupeKey: fmt.Sprintf("consent-block:%d", userID), UserID: userID, Payload: map[string]any{"status": "blocked"},
+		TraceID: &trace, SourceEvent: &source})
+	return err
 }
 
 // Reconcile — один прогон reconcile (listmonk_reconcile_worker.py:160-245): фаза 1 по изменениям
@@ -280,7 +290,13 @@ func (r *Runner) reconcileDelta(ctx context.Context, d listmonk.Delta, listID in
 		log.Info("listmonk_reconcile_unmapped")
 		return false, nil
 	}
-	err = r.writeMapping(ctx, userID, d.ID, d.Email, d.Status, d.ListIDs, d.Attribs, nil)
+	// Заблокированный подписчик: блокировка уходит в Teyca той же транзакцией, что и маппинг, —
+	// consent-sync уже прошёл его по закладке и сам не поставит (решение владельца по ревью PR #33).
+	err = r.writeMapping(ctx, userID, d.ID, d.Email, d.Status, d.ListIDs, d.Attribs, nil, blocked(d, r.ListIDs))
+	if errors.Is(err, errAlreadyMapped) {
+		log.Info("listmonk_reconcile_user_already_mapped", "user_id", userID)
+		return false, nil
+	}
 	if errors.Is(err, errMappingGone) {
 		log.Info("listmonk_reconcile_user_deleted", "user_id", userID)
 		return false, nil
@@ -396,7 +412,7 @@ func (r *Runner) consistency(ctx context.Context) (int, error) {
 			log.Error("listmonk_reconcile_restore_failed", "error", diag.String(err)) // ответ по одной строке проход не обрывает
 			continue
 		}
-		err = r.writeMapping(ctx, x.userID, st.ID, deref(x.email), st.Status, st.ListIDs, attribs, &x.subID)
+		err = r.writeMapping(ctx, x.userID, st.ID, deref(x.email), st.Status, st.ListIDs, attribs, &x.subID, false)
 		switch {
 		case errors.Is(err, errMappingGone):
 			log.Warn("listmonk_reconcile_consistency_mapping_changed_after_restore", "new_subscriber_id", st.ID)
@@ -419,7 +435,7 @@ func (r *Runner) consistency(ctx context.Context) (int, error) {
 // expectSub — маппинг пользователя должен всё ещё указывать на этот subscriber_id (восстановление);
 // сменился или пропал — ничего не пишется.
 func (r *Runner) writeMapping(ctx context.Context, userID, subID int64, email, status string, lists []int64,
-	attribs map[string]any, expectSub *int64) error {
+	attribs map[string]any, expectSub *int64, block bool) error {
 	email = strings.ToLower(strings.TrimSpace(email))
 	attrJSON, err := json.Marshal(attribs)
 	if err != nil {
@@ -438,7 +454,15 @@ func (r *Runner) writeMapping(ctx context.Context, userID, subID int64, email, s
 		if err != nil {
 			return err
 		}
-		if expectSub != nil {
+		if expectSub == nil {
+			var mapped bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM listmonk_users WHERE user_id = $1 AND subscriber_id IS NOT NULL)`, userID).Scan(&mapped); err != nil {
+				return err
+			}
+			if mapped {
+				return errAlreadyMapped
+			}
+		} else {
 			var current int64
 			err := tx.QueryRow(ctx, `SELECT subscriber_id FROM listmonk_users WHERE user_id = $1 FOR UPDATE`, userID).Scan(&current)
 			if errors.Is(err, pgx.ErrNoRows) || err == nil && current != *expectSub {
@@ -467,7 +491,10 @@ func (r *Runner) writeMapping(ctx context.Context, userID, subID int64, email, s
 				status = EXCLUDED.status, list_ids = EXCLUDED.list_ids, attributes = EXCLUDED.attributes,
 				consent_pending = true, updated_at = now()`,
 			userID, subID, email, status, strings.Join(parts, ","), string(attrJSON))
-		return err
+		if err != nil || !block {
+			return err
+		}
+		return enqueueBlock(ctx, tx, "reconcile", userID, subID)
 	})
 }
 

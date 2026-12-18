@@ -345,6 +345,7 @@ func TestUpdatedReadsAllPages(t *testing.T) {
 }
 
 // Фаза 1 reconcile: связь по attribs.user_id, иначе по email (ровно один), consent_pending=true, без бонуса;
+// уже связанный пользователь не перепривязывается; blocklisted — сразу задача блокировки;
 // занятый другим маппингом email — без маппинга, закладка сдвигается. Неоднозначный email в users
 // невозможен: там уникальный индекс lower(trim(email)).
 func TestReconcileMapsUnmappedSubscribers(t *testing.T) {
@@ -362,20 +363,31 @@ func TestReconcileMapsUnmappedSubscribers(t *testing.T) {
 	e.lm.add(33, "dup@ok.test", "enabled", t0.Add(2*time.Second), target)
 	e.lm.add(34, "taken@ok.test", "enabled", t0.Add(3*time.Second), target)
 	e.lm.add(66, "x@ok.test", "enabled", t0.Add(4*time.Second), target)
+	e.user(7, "y@ok.test", 77) // уже связан с другим подписчиком — не перепривязывается
+	e.lm.add(77, "y@ok.test", "enabled", t0.Add(-time.Hour), target)
+	s = e.lm.add(78, "other@ok.test", "enabled", t0.Add(5*time.Second), target)
+	s.Attribs = map[string]any{"user_id": 7}
 	n, err := e.r.Reconcile(context.Background())
 	if err != nil || n != 3 {
 		t.Fatalf("restored = %d, err = %v", n, err)
 	}
 	got := e.val(`SELECT string_agg(user_id || ':' || subscriber_id || ':' || coalesce(email, '-') || ':' || status || ':' ||
 		consent_pending || ':' || list_ids, ',' ORDER BY user_id) FROM listmonk_users`)
-	if got != "1:31:a@ok.test:enabled:true:1,2:32:b@ok.test:blocklisted:true:1,3:33:dup@ok.test:enabled:true:1,6:66:taken@ok.test:enabled:true:1" {
+	if got != "1:31:a@ok.test:enabled:true:1,2:32:b@ok.test:blocklisted:true:1,3:33:dup@ok.test:enabled:true:1,6:66:taken@ok.test:enabled:true:1,"+
+		"7:77:y@ok.test:enabled:true:1" {
 		t.Fatalf("listmonk_users = %v", got)
 	}
 	if a := e.val(`SELECT attributes->>'big' FROM listmonk_users WHERE user_id = 1`); a != "12345678901234567890" {
 		t.Fatalf("attribs = %v", a)
 	}
-	if e.watermark(sourceReconcile) != "10:00:04/66" || e.val(`SELECT count(*) FROM external_call_outbox`) != int64(0) {
+	if e.watermark(sourceReconcile) != "10:00:05/78" {
 		t.Fatalf("watermark = %s", e.watermark(sourceReconcile))
+	}
+	// Привязанный blocklisted-подписчик — блокировка в Teyca тем же ключом, что у consent-sync.
+	tasks := e.val(`SELECT string_agg(operation || ':' || dedupe_key || ':' || (payload->>'status') || ':' || trace_id, ',')
+		FROM external_call_outbox`)
+	if tasks != "teyca_block_consent:consent-block:2:blocked:reconcile:2:32" {
+		t.Fatalf("tasks = %v", tasks)
 	}
 }
 
