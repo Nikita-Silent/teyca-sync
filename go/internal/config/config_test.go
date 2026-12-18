@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -76,5 +77,28 @@ func TestTeycaLimitAtLeastTwo(t *testing.T) {
 	t.Setenv("TEYCA_RATE_LIMIT_PER_SECOND", "1")
 	if _, err := Load(); err == nil || err.Error() != "TEYCA_RATE_LIMIT_PER_SECOND: must be at least 2" {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestListmonkAndHealthSettings(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	c, err := Load()
+	if err != nil || c.ConsentBonus != "100.0" || c.ListmonkTimeout != 15*time.Second || c.PendingMaxAge != time.Hour {
+		t.Fatalf("defaults = %+v, %v", c, err)
+	}
+	for _, bad := range []string{"0", "1e2", "0100", "-5", "abc"} {
+		t.Setenv("CONSENT_BONUS_AMOUNT", bad)
+		if _, err := Load(); err == nil || err.Error() != "CONSENT_BONUS_AMOUNT: must be a positive decimal like 100.0" {
+			t.Errorf("CONSENT_BONUS_AMOUNT=%q: %v", bad, err)
+		}
+	}
+	t.Setenv("CONSENT_BONUS_AMOUNT", " 50.5 ")
+	t.Setenv("OUTBOX_PENDING_MAX_AGE_SECONDS", "0")
+	if _, err := Load(); err == nil || err.Error() != "OUTBOX_PENDING_MAX_AGE_SECONDS: must be a positive number of seconds" {
+		t.Fatalf("err = %v", err)
+	}
+	t.Setenv("OUTBOX_PENDING_MAX_AGE_SECONDS", "90")
+	if c, err := Load(); err != nil || c.ConsentBonus != "50.5" || c.PendingMaxAge != 90*time.Second {
+		t.Fatalf("c = %+v, %v", c, err)
 	}
 }

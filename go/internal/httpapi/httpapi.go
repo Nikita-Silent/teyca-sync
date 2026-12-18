@@ -30,8 +30,9 @@ type Options struct {
 	MaxBodyBytes int64
 	// Ping — проверка БД для /ready.
 	Ping func(context.Context) error
-	// Health — проверка для /health (БД и записи журнала бонусов на разборе, Н1); nil — как Ping.
-	Health func(context.Context) error
+	// Health — проверка для /health (журнал бонусов на разборе, возраст очереди outbox); nil — как Ping.
+	// Данные попадают в ответ и при ошибке.
+	Health func(context.Context) (map[string]any, error)
 	// Insert пишет событие в webhook_inbox; false — такой source_event_id уже есть.
 	Insert func(ctx context.Context, sourceEventID, eventType string, payload []byte, traceID string) (bool, error)
 }
@@ -56,7 +57,21 @@ func Handler(o Options) http.Handler {
 	}
 	ready, health := check(o.Ping), check(o.Ping)
 	if o.Health != nil {
-		health = check(o.Health)
+		health = func(w http.ResponseWriter, r *http.Request) {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			body, err := o.Health(ctx)
+			if body == nil {
+				body = map[string]any{}
+			}
+			body["status"] = "ok"
+			status := http.StatusOK
+			if err != nil {
+				slog.Error("health_check_failed", "error", diag.String(err))
+				body["status"], status = "error", http.StatusServiceUnavailable
+			}
+			writeJSON(w, status, body)
+		}
 	}
 	for _, p := range []string{"", o.Webhook} { // Webhook нормализован в config: "/x" без слэша в конце
 		mux.HandleFunc("GET "+p+"/live", live)

@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/listmonk"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/pynum"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/teyca"
@@ -23,8 +24,9 @@ import (
 // OpTeycaBlockConsent — key1=blocked по отписке из consent-sync.
 const OpTeycaBlockConsent = "teyca_block_consent"
 
-// teycaOps — операции этого шага; все вызывают Teyca. Операции Listmonk — шаг 4.
-var teycaOps = []string{OpTeycaBlockInvalidEmail, OpMergeFinalize, OpTeycaBlockConsent, OpTeycaEmailRepairSync}
+// ops — операции outbox, которые разбирает цикл.
+var ops = []string{OpListmonkUpsert, OpListmonkDelete, OpTeycaBlockInvalidEmail, OpMergeFinalize, OpTeycaBlockConsent,
+	OpTeycaEmailRepairSync}
 
 const (
 	maxAttempts  = 25
@@ -48,7 +50,10 @@ type Dispatcher struct {
 	Teyca    *teyca.Client
 	Budget   *teyca.Budget
 	OldDB    *oldb.Repo
-	lastReap time.Time
+	Listmonk *listmonk.Client
+	// ConsentBonus — CONSENT_BONUS_AMOUNT, строкой как str(Decimal) в Python.
+	ConsentBonus string
+	lastReap     time.Time
 }
 
 type claim struct {
@@ -97,7 +102,9 @@ func (d *Dispatcher) reviewInterrupted(ctx context.Context) error {
 	return nil
 }
 
-// RunOnce берёт одну задачу и выполняет её. false — задач нет или бюджет Teyca исчерпан.
+// RunOnce берёт одну задачу и выполняет её. false — подходящих задач нет.
+// При пустом бюджете Teyca берутся только задачи без вызовов Teyca (Н2): listmonk_delete и listmonk_upsert,
+// у пользователя которого бонус за согласие и key1 уже сделаны.
 // Захваченная задача выполняется и после отмены ctx (остановка), но не дольше opTimeout.
 func (d *Dispatcher) RunOnce(ctx context.Context) (bool, error) {
 	if time.Since(d.lastReap) >= reapInterval { // по времени, а не по пустой очереди
@@ -106,19 +113,22 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (bool, error) {
 		}
 		d.lastReap = time.Now()
 	}
-	if left, err := d.Budget.Remaining(ctx); err != nil || left <= 0 {
-		return false, err // при пустом бюджете Teyca-задачи не захватываются
+	left, err := d.Budget.Remaining(ctx)
+	if err != nil {
+		return false, err
 	}
 	c := claim{Token: rand.Text()}
 	var payload []byte
-	err := d.Pool.QueryRow(ctx, `UPDATE external_call_outbox SET status = 'processing', locked_at = now(), locked_by = $1, updated_at = now()
-		WHERE id = (SELECT id FROM external_call_outbox WHERE operation = ANY($2) AND status IN ('pending', 'failed')
+	err = d.Pool.QueryRow(ctx, `UPDATE external_call_outbox SET status = 'processing', locked_at = now(), locked_by = $1, updated_at = now()
+		WHERE id = (SELECT id FROM external_call_outbox o WHERE operation = ANY($2) AND status IN ('pending', 'failed')
 			AND (next_retry_at IS NULL OR next_retry_at <= now())
+			AND ($3 OR operation = 'listmonk_delete' OR (operation = 'listmonk_upsert' AND EXISTS(SELECT 1 FROM bonus_accrual_log b
+				WHERE b.idempotency_key = 'email_consent:' || o.user_id AND b.payload->>'key1_done' = 'true')))
 			ORDER BY CASE operation WHEN 'teyca_block_invalid_email' THEN 0 WHEN 'teyca_block_consent' THEN 2
 				WHEN 'teyca_email_repair_sync' THEN 2 ELSE 1 END, created_at, id
 			LIMIT 1 FOR UPDATE SKIP LOCKED)
 		RETURNING id, operation, user_id, coalesce(payload, '{}'), attempts, trace_id, source_event_id`,
-		c.Token, teycaOps).Scan(&c.ID, &c.Op, &c.UserID, &payload, &c.Attempts, &c.TraceID, &c.SourceEvent)
+		c.Token, ops, left > 0).Scan(&c.ID, &c.Op, &c.UserID, &payload, &c.Attempts, &c.TraceID, &c.SourceEvent)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -152,6 +162,10 @@ func (d *Dispatcher) process(ctx context.Context, c claim) error {
 		return d.emailRepair(ctx, c)
 	case OpMergeFinalize:
 		return d.mergeFinalize(ctx, c)
+	case OpListmonkUpsert:
+		return d.listmonkUpsert(ctx, c)
+	case OpListmonkDelete:
+		return d.listmonkDelete(ctx, c)
 	}
 	return diag.Safef("unsupported operation %q", c.Op)
 }

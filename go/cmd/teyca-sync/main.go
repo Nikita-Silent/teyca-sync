@@ -21,6 +21,7 @@ import (
 	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/httpapi"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/inbox"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/listmonk"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/outbox"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/teyca"
@@ -70,12 +71,8 @@ func run(args []string, addr string) error {
 	handler := httpapi.Handler(httpapi.Options{
 		Webhook: cfg.Webhook, AuthEnabled: cfg.AuthEnabled, AuthToken: cfg.AuthToken, MaxBodyBytes: cfg.MaxBodyBytes,
 		Ping: pool.Ping,
-		Health: func(ctx context.Context) error {
-			n, err := outbox.NeedsReview(ctx, pool)
-			if err == nil && n > 0 {
-				err = diag.Safef("bonus_accrual_log needs_review: %d", n) // Н1: красный, пока есть записи на разборе
-			}
-			return err
+		Health: func(ctx context.Context) (map[string]any, error) {
+			return outbox.Health(ctx, pool, cfg.PendingMaxAge) // красный при needs_review и старой очереди
 		},
 		Insert: func(ctx context.Context, sourceEventID, eventType string, payload []byte, traceID string) (bool, error) {
 			return inbox.Insert(ctx, pool, sourceEventID, eventType, payload, traceID)
@@ -96,6 +93,9 @@ func run(args []string, addr string) error {
 		Teyca:  &teyca.Client{BaseURL: cfg.TeycaBaseURL, Token: cfg.TeycaToken, APIKey: cfg.TeycaAPIKey, HTTP: &http.Client{Timeout: 30 * time.Second}},
 		Budget: &teyca.Budget{Pool: pool, Limits: cfg.TeycaLimits},
 		OldDB:  old,
+		Listmonk: &listmonk.Client{BaseURL: cfg.ListmonkURL, User: cfg.ListmonkUser, Password: cfg.ListmonkPassword,
+			HTTP: &http.Client{Timeout: cfg.ListmonkTimeout}},
+		ConsentBonus: cfg.ConsentBonus,
 	}
 	wctx, stopWorkers := context.WithCancel(ctx)
 	var wg sync.WaitGroup

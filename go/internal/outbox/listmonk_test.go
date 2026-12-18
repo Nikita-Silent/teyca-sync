@@ -1,0 +1,275 @@
+package outbox
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Nikita-Silent/teyca-sync/go/internal/teyca"
+)
+
+// lmStub — Listmonk: подписчики id → email, журнал запросов «METHOD path».
+type lmStub struct {
+	mu    sync.Mutex
+	subs  map[int64]string
+	next  int64
+	calls []string
+}
+
+func (l *lmStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, r.Method+" "+r.URL.Path)
+	body, _ := io.ReadAll(r.Body)
+	var in struct {
+		Email string `json:"email"`
+	}
+	_ = json.Unmarshal(body, &in)
+	out := func(id int64) map[string]any {
+		return map[string]any{"id": id, "email": l.subs[id], "status": "enabled", "lists": []map[string]any{{"id": 1}}}
+	}
+	write := func(v any) { _ = json.NewEncoder(w).Encode(map[string]any{"data": v}) }
+	var id int64
+	_, _ = fmt.Sscanf(r.URL.Path, "/api/subscribers/%d", &id)
+	switch r.Method {
+	case http.MethodGet:
+		res := []any{}
+		for sid := range l.subs {
+			if r.URL.Query().Get("query") == fmt.Sprintf("subscribers.id=%d", sid) {
+				res = append(res, out(sid))
+			}
+		}
+		write(map[string]any{"results": res})
+	case http.MethodPost:
+		l.next++
+		l.subs[l.next] = in.Email
+		write(out(l.next))
+	case http.MethodPut:
+		l.subs[id] = in.Email
+		write(out(id))
+	case http.MethodDelete:
+		if _, ok := l.subs[id]; !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		delete(l.subs, id)
+		write(true)
+	}
+}
+
+func (l *lmStub) count(prefix string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, c := range l.calls {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func (e *env) upsert(extra map[string]any) {
+	p := map[string]any{"email": "A@ok.test", "list_ids": []any{1, "2", "x"}, "attributes": map[string]any{"fio": "Ann"},
+		"subscriber_id": nil, "event_type": "CREATE"}
+	for k, v := range extra {
+		p[k] = v
+	}
+	e.t.Helper()
+	e.exec(`INSERT INTO external_call_outbox (operation, dedupe_key, user_id, status, payload, attempts, created_at, updated_at)
+		VALUES ($1, $2, 1, 'pending', $3, 0, now(), now())
+		ON CONFLICT ON CONSTRAINT uq_external_call_outbox_dedupe_key DO UPDATE SET status = 'pending', payload = EXCLUDED.payload,
+			next_retry_at = NULL, locked_by = NULL`, OpListmonkUpsert, KeyListmonkSync(1), mustJSON(p))
+}
+
+func mustJSON(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// Новый подписчик: маппинг с consent_pending, бонус за согласие "100.0" один раз, key1=confirmed.
+// Повтор upsert бонус не начисляет.
+func TestListmonkUpsertMapsAndPaysConsentOnce(t *testing.T) {
+	e := newEnv(t)
+	e.upsert(nil)
+	e.runOnce()
+	if got := e.val(`SELECT subscriber_id || '/' || email || '/' || status || '/' || list_ids || '/' || consent_pending || '/' ||
+		(attributes->>'fio') FROM listmonk_users`); got != "501/a@ok.test/enabled/1/true/Ann" {
+		t.Fatalf("mapping = %v", got)
+	}
+	if got := e.s.find("POST", "value").body; got != `{"bonus":[{"value":"100.0"}]}` {
+		t.Fatalf("POST = %q", got)
+	}
+	if got := e.s.find("PUT", "key1").body; got != `{"key1":"confirmed"}` {
+		t.Fatalf("key1 = %q", got)
+	}
+	if got := e.val(`SELECT status || '/' || (payload->>'state') || '/' || (payload->>'key1_done') || '/' || (payload->>'amount')
+		FROM bonus_accrual_log WHERE idempotency_key = 'email_consent:1'`); got != "done/done/true/100.0" {
+		t.Fatalf("journal = %v", got)
+	}
+	e.upsert(map[string]any{"subscriber_id": 501})
+	e.runOnce()
+	if e.s.count("POST", "") != 1 || e.s.count("PUT", "") != 1 || e.lm.count("PUT ") != 1 {
+		t.Fatalf("teyca = %+v, listmonk = %v", e.s.calls, e.lm.calls)
+	}
+	if e.val(`SELECT status FROM external_call_outbox`) != "done" {
+		t.Fatal("not done")
+	}
+}
+
+// Строка Python: бонус сделан, key1 нет — POST не уходит, key1 отправляется.
+func TestConsentPythonRowSendsOnlyKey1(t *testing.T) {
+	e := newEnv(t)
+	e.exec(`INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
+		VALUES (1, 'email_consent', 'email_consent:1', 'pending', '{"bonus_done":true,"key1_done":false}', now(), now())`)
+	e.upsert(nil)
+	e.runOnce()
+	if e.s.count("POST", "") != 0 || e.s.count("PUT", "") != 1 {
+		t.Fatalf("calls = %+v", e.s.calls)
+	}
+	if got := e.val(`SELECT status || '/' || (payload->>'key1_done') FROM bonus_accrual_log`); got != "done/true" {
+		t.Fatalf("journal = %v", got)
+	}
+}
+
+// Обрыв после POST бонуса за согласие: needs_review, key1 всё равно отправляется (как Python с bonus_done=true).
+func TestConsentDroppedNeedsReviewKey1Sent(t *testing.T) {
+	e := newEnv(t)
+	e.s.handle = func(w http.ResponseWriter, r *http.Request, c call) bool {
+		if r.Method == http.MethodPost {
+			return drop(w)
+		}
+		return false
+	}
+	e.upsert(nil)
+	e.runOnce()
+	if got := e.val(`SELECT status || '/' || (payload->>'key1_done') FROM bonus_accrual_log`); got != "needs_review/true" {
+		t.Fatalf("journal = %v", got)
+	}
+	if e.s.count("POST", "") != 1 || e.s.find("PUT", "key1").body == "" || e.val(`SELECT status FROM external_call_outbox`) != "done" {
+		t.Fatalf("calls = %+v", e.s.calls)
+	}
+}
+
+// subscriber_id уже у другого пользователя: маппинг не пишется, бонуса нет, повтор (не done).
+func TestUpsertDuplicateSubscriberRetries(t *testing.T) {
+	e := newEnv(t)
+	e.exec(`INSERT INTO users (user_id, created_at, updated_at, version) VALUES (2, now(), now(), 1)`)
+	e.exec(`INSERT INTO listmonk_users (user_id, subscriber_id, email, consent_pending) VALUES (2, 501, 'b@ok.test', false)`)
+	e.upsert(nil)
+	e.runOnce()
+	if got := e.val(`SELECT status || '|' || last_error FROM external_call_outbox`); got != "failed|listmonk_users: subscriber_id is mapped to another user" {
+		t.Fatalf("task = %v", got)
+	}
+	if len(e.s.calls) != 0 || e.val(`SELECT count(*) FROM listmonk_users WHERE user_id = 1`) != int64(0) {
+		t.Fatalf("calls = %+v", e.s.calls)
+	}
+}
+
+// Email уже у другого пользователя: pending-запись ремонта, повтор, бонуса нет.
+func TestUpsertDuplicateEmailSchedulesRepair(t *testing.T) {
+	e := newEnv(t)
+	e.exec(`INSERT INTO users (user_id, created_at, updated_at, version) VALUES (2, now(), now(), 1)`)
+	e.exec(`INSERT INTO listmonk_users (user_id, subscriber_id, email, consent_pending) VALUES (2, 9, ' A@ok.test', false)`)
+	e.upsert(nil)
+	e.runOnce()
+	if got := e.val(`SELECT normalized_email || '/' || incoming_user_id || '/' || existing_user_id || '/' || status || '/' ||
+		source_event_type FROM email_repair_log`); got != "a@ok.test/1/2/pending/CREATE" {
+		t.Fatalf("repair = %v", got)
+	}
+	if got := e.val(`SELECT status FROM external_call_outbox`); got != "failed" || len(e.s.calls) != 0 {
+		t.Fatalf("task = %v, calls = %+v", got, e.s.calls)
+	}
+}
+
+// Пользователя нет — задача закрывается без вызовов.
+func TestUpsertUserMissing(t *testing.T) {
+	e := newEnv(t)
+	e.upsert(nil)
+	e.exec(`DELETE FROM users`)
+	e.runOnce()
+	if e.val(`SELECT status FROM external_call_outbox`) != "done" || len(e.lm.calls) != 0 {
+		t.Fatalf("listmonk = %v", e.lm.calls)
+	}
+}
+
+func TestListmonkDelete(t *testing.T) {
+	e := newEnv(t)
+	e.lm.subs[77] = "a@ok.test"
+	e.enqueue(OpListmonkDelete, KeyListmonkDelete(1), map[string]any{"subscriber_id": 77})
+	e.runOnce()
+	if e.val(`SELECT status FROM external_call_outbox`) != "done" || len(e.lm.subs) != 0 {
+		t.Fatal("not deleted")
+	}
+	// 404 — ошибка и повтор, как в проде.
+	e.exec(`UPDATE external_call_outbox SET status = 'pending'`)
+	e.runOnce()
+	if e.val(`SELECT status FROM external_call_outbox`) != "failed" {
+		t.Fatal("404 accepted")
+	}
+	// Без subscriber_id — закрыть без вызова.
+	e2 := newEnv(t)
+	e2.enqueue(OpListmonkDelete, KeyListmonkDelete(1), map[string]any{"subscriber_id": nil})
+	e2.runOnce()
+	if e2.val(`SELECT status FROM external_call_outbox`) != "done" || len(e2.lm.calls) != 0 {
+		t.Fatal("delete without id")
+	}
+}
+
+// Пустой бюджет Teyca: берутся listmonk_delete и upsert с уже сделанным согласием; upsert без него ждёт.
+func TestEmptyBudgetClaimsOnlyListmonkWork(t *testing.T) {
+	e := newEnv(t)
+	e.d.Budget.Limits = teyca.Limits{0, 0, 0, 0}
+	e.upsert(nil)
+	if worked, err := e.d.RunOnce(context.Background()); worked || err != nil {
+		t.Fatalf("upsert without consent claimed: %v, %v", worked, err)
+	}
+	// Бонус есть, key1 ещё нет — нужен PUT в Teyca, задача тоже ждёт бюджета.
+	e.exec(`INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
+		VALUES (1, 'email_consent', 'email_consent:1', 'pending', '{"bonus_done":true,"key1_done":false}', now(), now())`)
+	if worked, err := e.d.RunOnce(context.Background()); worked || err != nil {
+		t.Fatalf("upsert with key1 pending claimed: %v, %v", worked, err)
+	}
+	e.exec(`UPDATE bonus_accrual_log SET status = 'done', payload = '{"bonus_done":true,"key1_done":true}'`)
+	e.runOnce()
+	if e.val(`SELECT status FROM external_call_outbox`) != "done" || len(e.s.calls) != 0 {
+		t.Fatalf("calls = %+v", e.s.calls)
+	}
+	e.enqueue(OpListmonkDelete, KeyListmonkDelete(1), map[string]any{"subscriber_id": 501})
+	e.runOnce()
+	if e.val(`SELECT status FROM external_call_outbox WHERE operation = 'listmonk_delete'`) != "done" {
+		t.Fatal("delete not claimed")
+	}
+}
+
+// /health: красный, если самая старая задача в очереди старше порога; возраст по операциям в ответе.
+func TestHealthOutboxAge(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	if details, err := Health(ctx, e.pool, time.Hour); err != nil || fmt.Sprint(details["outbox_oldest_pending_seconds"]) != "map[]" {
+		t.Fatalf("empty: %v, %v", details, err)
+	}
+	e.upsert(nil)
+	e.enqueue(OpTeycaBlockConsent, "consent-block:1", map[string]any{"status": "blocked"})
+	e.exec(`UPDATE external_call_outbox SET updated_at = now() - interval '2 hours' WHERE operation = $1`, OpTeycaBlockConsent)
+	details, err := Health(ctx, e.pool, time.Hour)
+	ages := details["outbox_oldest_pending_seconds"].(map[string]int64)
+	if err == nil || err.Error() != "outbox pending too old: teyca_block_consent" || ages[OpTeycaBlockConsent] < 7200 || ages[OpListmonkUpsert] > 5 {
+		t.Fatalf("details = %v, err = %v", details, err)
+	}
+	e.exec(`UPDATE external_call_outbox SET status = 'done' WHERE operation = $1`, OpTeycaBlockConsent)
+	if _, err := Health(ctx, e.pool, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	e.exec(`INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
+		VALUES (1, 'r', 'merge:1', 'needs_review', '{"state":"needs_review"}', now(), now())`)
+	if details, err := Health(ctx, e.pool, time.Hour); err == nil || details["bonus_needs_review"] != int64(1) {
+		t.Fatalf("needs_review: %v, %v", details, err)
+	}
+}

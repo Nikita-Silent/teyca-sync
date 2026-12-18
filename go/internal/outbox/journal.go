@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -237,4 +238,41 @@ func NeedsReview(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 	var n int64
 	err := pool.QueryRow(ctx, `SELECT count(*) FROM bonus_accrual_log WHERE payload->>'state' = 'needs_review'`).Scan(&n)
 	return n, err
+}
+
+// Health — данные /health по outbox: записи журнала на разборе (Н1) и возраст самой старой задачи
+// в очереди по операциям против порога (Н2, хвост с приоритетом 2). Ошибка — /health красный.
+// Возраст — от updated_at: необработанная задача его не меняет, а повтор и enqueue_latest обновляют.
+func Health(ctx context.Context, pool *pgxpool.Pool, maxAge time.Duration) (map[string]any, error) {
+	n, err := NeedsReview(ctx, pool)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := pool.Query(ctx, `SELECT operation, floor(extract(epoch FROM now() - min(updated_at)))::bigint
+		FROM external_call_outbox WHERE status IN ('pending', 'failed') GROUP BY operation ORDER BY operation`)
+	if err != nil {
+		return nil, err
+	}
+	ages := map[string]int64{}
+	var stale []string
+	var op string
+	var age int64
+	if _, err := pgx.ForEachRow(rows, []any{&op, &age}, func() error {
+		ages[op] = age
+		if time.Duration(age)*time.Second > maxAge {
+			stale = append(stale, op)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	details := map[string]any{"bonus_needs_review": n, "outbox_oldest_pending_seconds": ages,
+		"outbox_pending_max_age_seconds": int64(maxAge.Seconds())}
+	switch {
+	case n > 0:
+		return details, diag.Safef("bonus_accrual_log needs_review: %d", n)
+	case len(stale) > 0:
+		return details, diag.Safef("outbox pending too old: %s", strings.Join(stale, ","))
+	}
+	return details, nil
 }
