@@ -208,9 +208,8 @@ func TestBonusDroppedAfterPostNeedsReviewOnce(t *testing.T) {
 	if got := e.state("merge:1"); got != stateNeedsReview {
 		t.Fatalf("state = %s", got)
 	}
-	// Шаги после бонуса идут, как у Python с bonus_done=true; задача закрыта.
-	if got := e.val(`SELECT status || '/' || (payload->>'bonus_done') || '/' || (SELECT count(*) FROM merge_log)
-		FROM external_call_outbox`); got != "done/true/1" {
+	// Шаги после бонуса идут дальше; задача закрыта.
+	if got := e.val(`SELECT status || '/' || (SELECT count(*) FROM merge_log) FROM external_call_outbox`); got != "done/1" {
 		t.Fatalf("task = %v", got)
 	}
 	if n, _ := NeedsReview(context.Background(), e.pool); n != 1 {
@@ -272,15 +271,15 @@ func (f *failMethod) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 
-func TestBonusNotSentReturnsPendingInBothRecords(t *testing.T) {
+func TestBonusNotSentReturnsPending(t *testing.T) {
 	e := newEnv(t)
 	tr := &failMethod{method: http.MethodPost, fail: true}
 	e.d.Teyca.HTTP = &http.Client{Transport: tr}
 	e.merge(150.0, map[string]any{})
 	e.runOnce()
-	if got := e.val(`SELECT (SELECT payload->>'state' || '/' || (payload->>'bonus_done') FROM bonus_accrual_log) || '|' ||
-		(SELECT status || '/' || (payload->>'bonus_done') FROM external_call_outbox) || '|' ||
-		(SELECT payload->>'amount' FROM bonus_accrual_log)`); got != "pending/false|failed/false|150" {
+	if got := e.val(`SELECT (SELECT payload->>'state' FROM bonus_accrual_log) || '|' ||
+		(SELECT status FROM external_call_outbox) || '|' ||
+		(SELECT payload->>'amount' FROM bonus_accrual_log)`); got != "pending|failed|150" {
 		t.Fatalf("records = %v", got)
 	}
 	tr.fail = false
@@ -320,10 +319,6 @@ func TestCrashAfterPostLeavesSendingThenReview(t *testing.T) {
 	}
 	if got := e.state("merge:1"); got != stateSending {
 		t.Fatalf("state = %s", got)
-	}
-	// Python, если поднимут его, бонус не повторит: флаг стоит до POST.
-	if got := e.val(`SELECT payload->>'bonus_done' FROM external_call_outbox`); got != "true" {
-		t.Fatalf("bonus_done = %v", got)
 	}
 	if err := e.d.reviewInterrupted(context.Background()); err != nil { // старт нового процесса
 		t.Fatal(err)
@@ -395,7 +390,7 @@ func TestSumsWrittenOnceExactly(t *testing.T) {
 	if got := e.val(`SELECT payload->>'state' || '|' || (payload->'amount')::text FROM bonus_accrual_log WHERE idempotency_key = 'merge_sums:1'`); got != `done|{"summ": 1100.6, "visits": 5}` {
 		t.Fatalf("journal = %v", got)
 	}
-	// Повтор после 2xx (откат на Python и обратно, переигрывание) не прибавляет второй раз.
+	// Повтор после 2xx (переигрывание события) не прибавляет второй раз.
 	e.replay()
 	e.runOnce()
 	if n := e.s.count("PUT", "passes/1") - 1; n != 1 { // второй PUT — только key2 первого прогона
@@ -427,7 +422,6 @@ func TestDeleteBetweenSumsAndMergeLogNoRepeat(t *testing.T) {
 	e.exec(`DELETE FROM listmonk_users WHERE user_id = 1; DELETE FROM merge_log WHERE user_id = 1; DELETE FROM users WHERE user_id = 1`)
 	// Тот же клиент возвращается (запоздалый UPDATE или повторный CREATE) и merge снова открыт.
 	e.exec(`INSERT INTO users (user_id, phone, created_at, updated_at, version) VALUES (1, '89001234567', now(), now(), 1)`)
-	e.exec(`UPDATE external_call_outbox SET payload = payload || '{"bonus_done":false}'`) // Python-флаг из нового события
 	e.s.handle = nil
 	e.replay()
 	e.runOnce()
@@ -565,26 +559,6 @@ func TestCASBlocksConcurrentSend(t *testing.T) {
 	}
 }
 
-// P1: Go → Python → Go. Go оставил журнал в pending, Python начислил и упал на key2:
-// флаг в задаче сверяется до POST, второго начисления нет.
-func TestPythonBonusAfterGoPendingNoRepost(t *testing.T) {
-	e := newEnv(t)
-	e.merge(150.0, map[string]any{})
-	e.exec(`INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
-		VALUES (1, 'merge_old_db', 'merge:1', 'pending', '{"state":"pending","bonus_done":false,"amount":150}', now(), now())`)
-	e.exec(`UPDATE external_call_outbox SET payload = payload || '{"bonus_done":true,"key2_done":false}'`)
-	e.runOnce()
-	if n := e.s.count("POST", "/bonuses"); n != 0 {
-		t.Fatalf("POST count = %d", n)
-	}
-	if got := e.val(`SELECT payload->>'state' || '/' || (payload->>'resolution') FROM bonus_accrual_log`); got != "done/python_bonus_done" {
-		t.Fatalf("journal = %v", got)
-	}
-	if e.s.find("PUT", "key2").body == "" || e.val(`SELECT status FROM external_call_outbox`) != "done" {
-		t.Fatalf("key2/merge not finished: %+v", e.s.calls)
-	}
-}
-
 // P1: редирект на POST не исполняется: ровно один сетевой вызов, исход 3xx — на разбор.
 func TestBonusRedirectNotFollowed(t *testing.T) {
 	for _, code := range []int{http.StatusTemporaryRedirect, http.StatusFound} {
@@ -625,8 +599,9 @@ func TestClaimLostDuringPost(t *testing.T) {
 	}
 }
 
-// P2: запрос не ушёл, но захват потерян: флаг задачи не вернуть — запись на разбор, а не pending.
-func TestNotSentWithLostClaimGoesToReview(t *testing.T) {
+// P2: запрос не ушёл, а захват потерян: своя попытка всё равно возвращается в pending (журнал — единственная
+// запись), POST сделает тот, кто владеет задачей.
+func TestNotSentWithLostClaimReturnsPending(t *testing.T) {
 	e := newEnv(t)
 	e.d.Teyca.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		_, _ = e.pool.Exec(context.Background(), `UPDATE external_call_outbox SET locked_by = 'other'`)
@@ -634,8 +609,8 @@ func TestNotSentWithLostClaimGoesToReview(t *testing.T) {
 	})}
 	e.merge(150.0, map[string]any{})
 	e.runOnce()
-	if got := e.val(`SELECT payload->>'state' || '/' || (SELECT payload->>'bonus_done' FROM external_call_outbox) FROM bonus_accrual_log`); got != "needs_review/true" {
-		t.Fatalf("got %v", got)
+	if got := e.state("merge:1"); got != statePending {
+		t.Fatalf("journal = %s", got)
 	}
 }
 
@@ -709,31 +684,7 @@ func TestBudgetPutCountedInItsWindow(t *testing.T) {
 	}
 }
 
-// P1 второго круга: строка Python без state и bonus_done=false уходит в needs_review — флаг задачи
-// тоже true, иначе Python после отката отправит POST. Проверяется при сбое key2 (задача не закрыта).
-func TestLegacyNeedsReviewSetsTaskFlag(t *testing.T) {
-	e := newEnv(t)
-	e.s.handle = func(w http.ResponseWriter, r *http.Request, c call) bool {
-		if r.Method == http.MethodPut {
-			w.WriteHeader(http.StatusInternalServerError)
-			return true
-		}
-		return false
-	}
-	e.merge(150.0, map[string]any{})
-	e.exec(`INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
-		VALUES (1, 'merge_old_db', 'merge:1', 'pending', '{"bonus_done":false,"key1_done":false}', now(), now())`)
-	e.runOnce()
-	if got := e.val(`SELECT status || '/' || (payload->>'bonus_done') || '/' || (payload->>'key2_done')
-		FROM external_call_outbox`); got != "failed/true/false" || e.state("merge:1") != stateNeedsReview {
-		t.Fatalf("task = %v, journal = %s", got, e.state("merge:1"))
-	}
-	if e.s.count("POST", "") != 0 {
-		t.Fatalf("POST sent: %+v", e.s.calls)
-	}
-}
-
-// P2 второго круга: захват сменился после CAS, но до HTTP — денежный запрос не уходит.
+// P2 второго круга: захват сменился после CAS, но до HTTP — денежный запрос не уходит, попытка в pending.
 func TestClaimLostBetweenCASAndPost(t *testing.T) {
 	e := newEnv(t)
 	e.merge(150.0, map[string]any{})
@@ -747,7 +698,7 @@ func TestClaimLostBetweenCASAndPost(t *testing.T) {
 	if n := e.s.count("POST", ""); n != 0 {
 		t.Fatalf("POST count = %d", n)
 	}
-	if got := e.state("merge:1"); got != stateNeedsReview {
+	if got := e.state("merge:1"); got != statePending {
 		t.Fatalf("journal = %s", got)
 	}
 }
@@ -857,5 +808,38 @@ func TestPythonTaskSumsFromOwnerOldDB(t *testing.T) {
 	e.runOnce()
 	if put := e.s.find("PUT", "summ"); put.body != `{"summ":3250,"summ_all":3350,"visits":9,"visits_all":12}` {
 		t.Fatalf("PUT = %+v", put)
+	}
+}
+
+// Задача Python, по которой он начислил бонус до переключения (флаг bonus_done в задаче, строки журнала нет):
+// шаг считается сделанным — POST нет, строка не создаётся, остальные шаги идут.
+func TestPythonFlaggedBonusNotRepeated(t *testing.T) {
+	e := newEnv(t)
+	e.merge(150.0, map[string]any{})
+	e.exec(`UPDATE external_call_outbox SET payload = payload || '{"bonus_done":true}'`)
+	e.runOnce()
+	if n := e.s.count("POST", ""); n != 0 {
+		t.Fatalf("POST count = %d", n)
+	}
+	if got := e.val(`SELECT count(*)::text FROM bonus_accrual_log`); got != "0" {
+		t.Fatalf("journal rows = %s", got)
+	}
+	if got := e.val(`SELECT status FROM external_call_outbox`); got != "done" {
+		t.Fatalf("task = %s", got)
+	}
+}
+
+// Запрос не ушёл, но попытку за это время закрыли (решение владельца): возврат в pending её не трогает.
+func TestNotSentKeepsResolvedAttempt(t *testing.T) {
+	e := newEnv(t)
+	e.d.Teyca.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		_, _ = e.pool.Exec(context.Background(), `UPDATE bonus_accrual_log SET payload = payload ||
+			'{"state":"done","resolution":"owner_decision"}'`)
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	})}
+	e.merge(150.0, map[string]any{})
+	e.runOnce()
+	if got := e.state("merge:1"); got != stateDone {
+		t.Fatalf("journal = %s", got)
 	}
 }

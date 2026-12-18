@@ -259,7 +259,7 @@ func (d *Dispatcher) finish(ctx context.Context, c claim, payload map[string]any
 	return d.complete(ctx, c, payload, nil)
 }
 
-// saveProgress сохраняет флаги шагов в payload задачи (Python читает их при откате).
+// saveProgress сохраняет флаги шагов в payload задачи: повтор продолжает с несделанного шага.
 func (d *Dispatcher) saveProgress(ctx context.Context, c claim) error {
 	b, err := json.Marshal(c.Payload)
 	if err != nil {
