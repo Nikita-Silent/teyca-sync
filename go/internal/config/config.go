@@ -22,11 +22,20 @@ type Config struct {
 	InboxConcurrency int
 	ExportDBURL      string
 	ListmonkListIDs  []int64
+	TeycaBaseURL     string
+	TeycaToken       string
+	TeycaAPIKey      string
+	TeycaLimits      [4]int // в секунду, минуту, час, сутки
 }
 
 // Load читает настройки serve и проверяет только обязательные переменные (Н8).
 func Load() (Config, error) {
-	c := Config{AuthToken: os.Getenv("WEBHOOK_AUTH_TOKEN")}
+	c := Config{
+		AuthToken:    os.Getenv("WEBHOOK_AUTH_TOKEN"),
+		TeycaBaseURL: env("TEYCA_BASE_URL", "https://api.teyca.ru"),
+		TeycaToken:   os.Getenv("TEYCA_TOKEN"),
+		TeycaAPIKey:  os.Getenv("TEYCA_API_KEY"),
+	}
 	var err error
 	if c.DatabaseURL, err = DatabaseURL(); err != nil {
 		return Config{}, err
@@ -46,6 +55,15 @@ func Load() (Config, error) {
 	}
 	if c.InboxConcurrency, err = strconv.Atoi(env("WEBHOOK_INBOX_MAX_CONCURRENCY", "4")); err != nil {
 		return Config{}, errors.New("WEBHOOK_INBOX_MAX_CONCURRENCY: not an integer")
+	}
+	for i, kv := range [][2]string{{"TEYCA_RATE_LIMIT_PER_SECOND", "5"}, {"TEYCA_RATE_LIMIT_PER_MINUTE", "50"},
+		{"TEYCA_RATE_LIMIT_PER_HOUR", "500"}, {"TEYCA_RATE_LIMIT_PER_DAY", "5000"}} {
+		if c.TeycaLimits[i], err = strconv.Atoi(env(kv[0], kv[1])); err != nil {
+			return Config{}, fmt.Errorf("%s: not an integer", kv[0])
+		}
+		if c.TeycaLimits[i] < 2 { // суммы слияния: GET и PUT подряд должны помещаться в окно
+			return Config{}, fmt.Errorf("%s: must be at least 2", kv[0])
+		}
 	}
 	// Как parse_list_ids: нечисловые куски молча пропускаются.
 	for _, part := range strings.Split(os.Getenv("LISTMONK_LIST_IDS"), ",") {

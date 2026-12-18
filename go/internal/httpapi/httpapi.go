@@ -29,8 +29,10 @@ type Options struct {
 	AuthEnabled  bool
 	AuthToken    string
 	MaxBodyBytes int64
-	// Ping — проверка БД для /ready и /health.
+	// Ping — проверка БД для /ready.
 	Ping func(context.Context) error
+	// Health — проверка для /health (БД и записи журнала бонусов на разборе, Н1); nil — как Ping.
+	Health func(context.Context) error
 	// Insert пишет событие в webhook_inbox; false — такой source_event_id уже есть.
 	Insert func(ctx context.Context, sourceEventID, eventType string, payload []byte, traceID string) (bool, error)
 }
@@ -41,20 +43,26 @@ func Handler(o Options) http.Handler {
 	live := func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	}
-	ready := func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		defer cancel()
-		if err := o.Ping(ctx); err != nil {
-			slog.Error("health_db_unavailable", "error", diag.String(err))
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error"})
-			return
+	check := func(f func(context.Context) error) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			if err := f(ctx); err != nil {
+				slog.Error("health_check_failed", "error", diag.String(err))
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error"})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	}
+	ready, health := check(o.Ping), check(o.Ping)
+	if o.Health != nil {
+		health = check(o.Health)
 	}
 	for _, p := range []string{"", o.Webhook} { // Webhook нормализован в config: "/x" без слэша в конце
 		mux.HandleFunc("GET "+p+"/live", live)
 		mux.HandleFunc("GET "+p+"/ready", ready)
-		mux.HandleFunc("GET "+p+"/health", ready)
+		mux.HandleFunc("GET "+p+"/health", health)
 	}
 	mux.HandleFunc("POST "+o.Webhook, o.webhook)
 	return mux

@@ -55,6 +55,14 @@ func String(err error) string {
 			continue
 		case *safeError:
 			return strings.Join(append(parts, x.Error()), ": ")
+		case interface{ Unwrap() []error }: // errors.Join: описываем каждую часть
+			var sub []string
+			for _, c := range x.Unwrap() {
+				if c != nil {
+					sub = append(sub, String(c))
+				}
+			}
+			return strings.Join(append(parts, strings.Join(sub, "; ")), ": ")
 		}
 		if errors.As(e, &pg) {
 			s := "sqlstate=" + pg.Code

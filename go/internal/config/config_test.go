@@ -70,3 +70,11 @@ func TestConfigErrorsHideValues(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestTeycaLimitAtLeastTwo(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	t.Setenv("TEYCA_RATE_LIMIT_PER_SECOND", "1")
+	if _, err := Load(); err == nil || err.Error() != "TEYCA_RATE_LIMIT_PER_SECOND: must be at least 2" {
+		t.Fatalf("err = %v", err)
+	}
+}

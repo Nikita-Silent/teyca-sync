@@ -22,6 +22,8 @@ import (
 	"github.com/Nikita-Silent/teyca-sync/go/internal/httpapi"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/inbox"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/outbox"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/teyca"
 )
 
 func main() {
@@ -68,6 +70,13 @@ func run(args []string, addr string) error {
 	handler := httpapi.Handler(httpapi.Options{
 		Webhook: cfg.Webhook, AuthEnabled: cfg.AuthEnabled, AuthToken: cfg.AuthToken, MaxBodyBytes: cfg.MaxBodyBytes,
 		Ping: pool.Ping,
+		Health: func(ctx context.Context) error {
+			n, err := outbox.NeedsReview(ctx, pool)
+			if err == nil && n > 0 {
+				err = diag.Safef("bonus_accrual_log needs_review: %d", n) // Н1: красный, пока есть записи на разборе
+			}
+			return err
+		},
 		Insert: func(ctx context.Context, sourceEventID, eventType string, payload []byte, traceID string) (bool, error) {
 			return inbox.Insert(ctx, pool, sourceEventID, eventType, payload, traceID)
 		},
@@ -82,12 +91,25 @@ func run(args []string, addr string) error {
 		H:           &inbox.Handler{Pool: pool, OldDB: old, MX: inbox.NewMXChecker(), ListIDs: cfg.ListmonkListIDs},
 		Concurrency: cfg.InboxConcurrency,
 	}
+	dispatcher := &outbox.Dispatcher{
+		Pool:   pool,
+		Teyca:  &teyca.Client{BaseURL: cfg.TeycaBaseURL, Token: cfg.TeycaToken, APIKey: cfg.TeycaAPIKey, HTTP: &http.Client{Timeout: 30 * time.Second}},
+		Budget: &teyca.Budget{Pool: pool, Limits: cfg.TeycaLimits},
+		OldDB:  old,
+	}
 	wctx, stopWorkers := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	wg.Add(1)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		worker.Run(wctx)
+	}()
+	go func() {
+		defer wg.Done()
+		if err := dispatcher.Run(wctx); err != nil {
+			slog.Error("outbox_dispatcher_stopped", "error", diag.String(err))
+			stop() // без outbox сервис неполноценен — останавливаемся целиком
+		}
 	}()
 	defer wg.Wait()     // начатые события дорабатываются в пределах срока события
 	defer stopWorkers() // любой выход из HTTP останавливает воркеры (defer — в обратном порядке)
