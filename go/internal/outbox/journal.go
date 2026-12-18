@@ -34,8 +34,8 @@ var errJournalMoved = errors.New("journal state changed")
 // moneyStep — один денежный вызов, который нельзя повторить вслепую (бонус или запись сумм).
 type moneyStep struct {
 	key, reason string
-	// pythonFlag: Python знает о шаге только по bonus_done в payload merge_finalize — держим его в том же состоянии
-	// и сверяемся с ним до каждого POST (Go → Python → Go).
+	// pythonFlag: до переключения Python отмечал шаг только флагом bonus_done в payload merge_finalize
+	// (takeover ставит его же кандидатам на разбор). Флаг стоит — шаг сделан, строку журнала не создаём.
 	pythonFlag bool
 	// amount — известная заранее сумма (бонус): пишется в строку уже при создании (Н1). nil — станет известна в prepare.
 	amount any
@@ -90,16 +90,7 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 		return diag.Safef("journal %s: amount encode failed", s.reason)
 	}
 	attempt := rand.Text() // идентификатор попытки: результат пишется только в свою попытку
-	pythonDone := false
-	err = d.fenced(ctx, c, func(tx pgx.Tx, payload map[string]any) error {
-		// Флаг Python в задаче читается под блокировкой строки: Python мог начислить, пока работал он.
-		if s.pythonFlag && payloadBool(payload, "bonus_done") {
-			pythonDone = true
-			_, err := tx.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'done', processed_at = now(), updated_at = now(),
-				payload = payload || '{"state":"done","bonus_done":true,"resolution":"python_bonus_done"}'
-				WHERE idempotency_key = $1 AND payload->>'state' = 'pending'`, s.key)
-			return err
-		}
+	err = d.fenced(ctx, c, func(tx pgx.Tx, _ map[string]any) error {
 		// Пользователя удалили (DELETE между чтением журнала и CAS) — POST по удалённой карте не шлём.
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE user_id = $1)`, c.UserID).Scan(&exists); err != nil {
@@ -109,7 +100,7 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 			return diag.Safef("journal %s: user deleted", s.reason)
 		}
 		tag, err := tx.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'sending', updated_at = now(),
-			payload = payload || jsonb_build_object('state', 'sending', 'bonus_done', true, 'amount', $2::jsonb,
+			payload = payload || jsonb_build_object('state', 'sending', 'amount', $2::jsonb,
 				'attempt_id', $3::text, 'attempt_started_at', now()) WHERE idempotency_key = $1 AND payload->>'state' = 'pending'`,
 			s.key, string(amountJSON), attempt)
 		if err != nil {
@@ -118,21 +109,10 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 		if tag.RowsAffected() != 1 {
 			return errJournalMoved // захват наш, а журнал сменили — POST не отправляем, перечитываем
 		}
-		if s.pythonFlag {
-			_, err = tx.Exec(ctx, `UPDATE external_call_outbox SET payload = payload || '{"bonus_done":true}', updated_at = now()
-				WHERE id = $1 AND locked_by = $2`, c.ID, c.Token)
-		}
-		return err
+		return nil
 	})
-	if err != nil || pythonDone {
-		if pythonDone {
-			slog.Warn("money_step_done_by_python", "key", s.key, "user_id", c.UserID)
-			c.Payload["bonus_done"] = true
-		}
+	if err != nil {
 		return err
-	}
-	if s.pythonFlag {
-		c.Payload["bonus_done"] = true
 	}
 
 	// Перед HTTP — ещё раз захват и своя попытка (Н1): после коммита CAS их могли сменить.
@@ -154,34 +134,11 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 	case sendErr == nil:
 		return d.finishAttempt(ctx, s.key, attempt, stateDone, "")
 	case errors.Is(sendErr, errNotSent), errors.As(sendErr, &te) && te.NotSent:
-		// Доказано, что запрос не ушёл: pending и bonus_done=false в обеих записях одной транзакцией.
-		// Без флага Python (бонус за согласие) захват не нужен: журнал — единственная запись, вернуть
-		// его в pending по своей попытке можно всегда.
-		if !s.pythonFlag {
-			_, err := d.Pool.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'pending', updated_at = now(),
-				payload = payload || '{"state":"pending","bonus_done":false}'
-				WHERE idempotency_key = $1 AND payload->>'state' = 'sending' AND payload->>'attempt_id' = $2`, s.key, attempt)
-			return errors.Join(sendErr, err)
-		}
-		// С флагом Python захват потерян — флаг задачи не вернуть, и pending с bonus_done=true выглядел
-		// бы как начисление Python; такую запись оставляем на разбор.
-		err := d.fenced(ctx, c, func(tx pgx.Tx, _ map[string]any) error {
-			tag, err := tx.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'pending', updated_at = now(),
-				payload = payload || '{"state":"pending","bonus_done":false}'
-				WHERE idempotency_key = $1 AND payload->>'state' = 'sending' AND payload->>'attempt_id' = $2`, s.key, attempt)
-			if err != nil || tag.RowsAffected() != 1 {
-				return err
-			}
-			_, err = tx.Exec(ctx, `UPDATE external_call_outbox SET payload = payload || '{"bonus_done":false}', updated_at = now()
-				WHERE id = $1 AND locked_by = $2`, c.ID, c.Token)
-			return err
-		})
-		if errors.Is(err, errClaimLost) {
-			return errors.Join(err, d.finishAttempt(ctx, s.key, attempt, stateNeedsReview, "not sent, claim lost"))
-		}
-		if err == nil {
-			c.Payload["bonus_done"] = false
-		}
+		// Доказано, что запрос не ушёл: своя попытка возвращается в pending. Захват для этого не нужен —
+		// журнал единственная запись, а условие на attempt_id не тронет чужую попытку и ручное решение.
+		_, err := d.Pool.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'pending', updated_at = now(),
+			payload = payload || '{"state":"pending"}'
+			WHERE idempotency_key = $1 AND payload->>'state' = 'sending' AND payload->>'attempt_id' = $2`, s.key, attempt)
 		return errors.Join(sendErr, err)
 	default:
 		// Любой другой исход (обрыв после отправки, таймаут, 3xx, 4xx, 429, 5xx): деньги могли дойти.
@@ -202,18 +159,17 @@ func (d *Dispatcher) tooLate(ctx context.Context) bool {
 func (d *Dispatcher) finishAttempt(ctx context.Context, key, attempt, state, errText string) error {
 	_, err := d.Pool.Exec(ctx, `UPDATE bonus_accrual_log SET status = $2::text, error_text = NULLIF($3::text, ''), updated_at = now(),
 		processed_at = CASE WHEN $2::text = 'done' THEN now() ELSE processed_at END,
-		payload = payload || jsonb_build_object('state', $2::text, 'bonus_done', true)
+		payload = payload || jsonb_build_object('state', $2::text)
 		WHERE idempotency_key = $1 AND payload->>'state' = 'sending' AND payload->>'attempt_id' = $4`, key, state, errText, attempt)
 	return err
 }
 
-// loadState создаёт запись журнала, если её нет, и читает состояние. Строка Python без state:
-// bonus_done=true — done, иначе Python мог отправить POST — needs_review. sending вне активной
-// попытки — тоже needs_review. Для шага с флагом Python done и needs_review в той же транзакции
-// ставят bonus_done=true в задаче: иначе Python после отката отправит POST по ложному флагу.
+// loadState создаёт запись журнала, если её нет, и читает состояние. Строка Python без state (до
+// переключения): bonus_done=true — done, иначе Python мог отправить POST — needs_review. sending вне
+// активной попытки — тоже needs_review.
 func (d *Dispatcher) loadState(ctx context.Context, c claim, s moneyStep) (string, error) {
 	if !s.pythonFlag || !payloadBool(c.Payload, "bonus_done") { // иначе шаг уже сделал Python: строку не создаём
-		initial := map[string]any{"state": statePending, "bonus_done": false, "key1_done": false}
+		initial := map[string]any{"state": statePending, "key1_done": false}
 		if s.amount != nil {
 			initial["amount"] = s.amount
 		}
@@ -228,12 +184,12 @@ func (d *Dispatcher) loadState(ctx context.Context, c claim, s moneyStep) (strin
 		}
 	}
 	var state string
-	err := d.fenced(ctx, c, func(tx pgx.Tx, task map[string]any) error {
+	err := d.fenced(ctx, c, func(tx pgx.Tx, _ map[string]any) error {
 		var raw []byte
 		err := tx.QueryRow(ctx, `SELECT coalesce(payload, '{}') FROM bonus_accrual_log WHERE idempotency_key = $1 FOR UPDATE`,
 			s.key).Scan(&raw)
 		switch {
-		case errors.Is(err, pgx.ErrNoRows): // флаг Python уже стоит (строки нет) или её удалил DELETE
+		case errors.Is(err, pgx.ErrNoRows): // флаг Python стоит — строку не создавали
 			state = stateDone
 			return nil
 		case err != nil:
@@ -252,21 +208,13 @@ func (d *Dispatcher) loadState(ctx context.Context, c claim, s moneyStep) (strin
 			const why = "unknown outcome of an earlier attempt"
 			slog.Error("money_step_needs_review", "key", s.key, "user_id", c.UserID, "reason", why)
 			if _, err := tx.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'needs_review', error_text = $2, updated_at = now(),
-				payload = payload || '{"state":"needs_review","bonus_done":true}' WHERE idempotency_key = $1`, s.key, why); err != nil {
+				payload = payload || '{"state":"needs_review"}' WHERE idempotency_key = $1`, s.key, why); err != nil {
 				return err
 			}
 			state = stateNeedsReview
 		}
-		if !s.pythonFlag || state == statePending || payloadBool(task, "bonus_done") {
-			return nil
-		}
-		_, err = tx.Exec(ctx, `UPDATE external_call_outbox SET payload = payload || '{"bonus_done":true}', updated_at = now()
-			WHERE id = $1`, c.ID)
-		return err
+		return nil
 	})
-	if err == nil && s.pythonFlag && state != statePending {
-		c.Payload["bonus_done"] = true
-	}
 	return state, err
 }
 
