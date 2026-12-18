@@ -1,8 +1,10 @@
 package inbox
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"strings"
 	"testing"
@@ -42,6 +44,10 @@ func TestMXChecker(t *testing.T) {
 		calls++
 		return answers[d]()
 	}}
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(prev)
 	ctx := context.Background()
 	for d, want := range map[string]bool{"ok.test": true, "nx.test": false, "broken.test": true, "null.test": false} {
 		e := "u@" + strings.ToUpper(d)
@@ -53,5 +59,8 @@ func TestMXChecker(t *testing.T) {
 	c.deliverable(ctx, &e)
 	if calls != 4 {
 		t.Fatalf("lookups = %d, want 4 (cache per domain)", calls)
+	}
+	if !strings.Contains(logs.String(), "email_domain_mx_check_failed_open") || strings.Contains(strings.ToLower(logs.String()), "broken.test") {
+		t.Fatalf("fail-open log must exist without the domain: %s", logs.String())
 	}
 }

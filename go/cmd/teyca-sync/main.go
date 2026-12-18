@@ -130,8 +130,12 @@ func run(args []string, addr string) error {
 	return serve(ctx, ln, handler)
 }
 
+// readTimeout — срок чтения запроса вместе с телом. Меньше срока остановки (30 с): начатый при SIGTERM
+// запрос либо дочитывается и записывается, либо получает 408 и повторяется Teyca. var — для теста.
+var readTimeout = 20 * time.Second
+
 func serve(ctx context.Context, ln net.Listener, h http.Handler) error {
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: readTimeout}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 	slog.Info("serve_started", "addr", ln.Addr().String())

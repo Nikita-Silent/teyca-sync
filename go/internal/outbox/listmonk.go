@@ -12,7 +12,11 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/listmonk"
 )
+
+// errSubscriberTaken — подписчик, которого изменил бы upsert, связан с другим пользователем.
+var errSubscriberTaken = diag.Safef("listmonk_users: subscriber_id is mapped to another user")
 
 // subscriberLock — пространство pg_advisory_xact_lock для subscriber_id (LISTMONK_SUBSCRIBER_LOCK_NAMESPACE).
 const subscriberLock = 2002
@@ -41,8 +45,29 @@ func (d *Dispatcher) listmonkUpsert(ctx context.Context, c claim) error {
 	if err := d.guard(ctx, c); err != nil {
 		return err
 	}
-	st, err := d.Listmonk.Upsert(ctx, email, listIDs, attribs, subID)
-	if err != nil {
+	// Перед каждым изменением в Listmonk: захват ещё наш (EnqueueLatest мог сменить его во время GET)
+	// и подписчик не связан с другим пользователем (устаревший subscriber_id, email чужой записи).
+	var takenID int64
+	check := func(ctx context.Context, id int64) error {
+		if err := d.guard(ctx, c); err != nil || id == 0 {
+			return err
+		}
+		var other bool
+		if err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM listmonk_users WHERE subscriber_id = $1 AND user_id <> $2)`,
+			id, c.UserID).Scan(&other); err != nil {
+			return err
+		}
+		if other {
+			takenID = id
+			return errSubscriberTaken
+		}
+		return nil
+	}
+	st, err := d.Listmonk.Upsert(ctx, email, listIDs, attribs, subID, check)
+	switch {
+	case errors.Is(err, errSubscriberTaken):
+		st = listmonk.State{ID: takenID} // Listmonk не менялся; ниже — тот же разбор конфликта, что после записи
+	case err != nil:
 		return err
 	}
 	attrJSON, err := json.Marshal(orEmpty(attribs))
@@ -62,15 +87,6 @@ func (d *Dispatcher) listmonkUpsert(ctx context.Context, c claim) error {
 		}
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, subscriberLock, st.ID); err != nil {
 			return err
-		}
-		var taken bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM listmonk_users WHERE subscriber_id = $1 AND user_id <> $2)`,
-			st.ID, c.UserID).Scan(&taken); err != nil {
-			return err
-		}
-		if taken {
-			dup = diag.Safef("listmonk_users: subscriber_id is mapped to another user")
-			return nil
 		}
 		if email != "" {
 			rows, err := tx.Query(ctx, `SELECT user_id FROM listmonk_users WHERE lower(trim(email)) = $1 AND user_id <> $2
@@ -98,6 +114,15 @@ func (d *Dispatcher) listmonkUpsert(ctx context.Context, c claim) error {
 				dup = diag.Safef("listmonk_users: email is mapped to another user")
 				return nil
 			}
+		}
+		var taken bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM listmonk_users WHERE subscriber_id = $1 AND user_id <> $2)`,
+			st.ID, c.UserID).Scan(&taken); err != nil {
+			return err
+		}
+		if taken {
+			dup = diag.Safef("listmonk_users: subscriber_id is mapped to another user")
+			return nil
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO listmonk_users (user_id, subscriber_id, email, status, list_ids, attributes,
 				consent_pending, created_at, updated_at)

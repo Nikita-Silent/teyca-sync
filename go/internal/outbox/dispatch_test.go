@@ -413,6 +413,48 @@ func TestSumsWrittenOnceExactly(t *testing.T) {
 	}
 }
 
+// DELETE клиента между принятым PUT сумм и merge_log (key2 упал), затем возврат того же события:
+// журнал — денежный маркер, DELETE его не трогает, поэтому ни бонус, ни суммы второй раз не уходят.
+func TestDeleteBetweenSumsAndMergeLogNoRepeat(t *testing.T) {
+	e := newEnv(t)
+	e.s.card = `{"visits":1}`
+	e.s.handle = func(w http.ResponseWriter, r *http.Request, c call) bool {
+		if r.Method == http.MethodPut && strings.Contains(c.body, "merge ") {
+			w.WriteHeader(http.StatusBadRequest) // key2 не записан: merge_log нет
+			return true
+		}
+		return false
+	}
+	e.merge(150.0, map[string]any{"visits": 3})
+	e.runOnce()
+	if e.state("merge:1") != stateDone || e.state("merge_sums:1") != stateDone {
+		t.Fatalf("states = %s %s", e.state("merge:1"), e.state("merge_sums:1"))
+	}
+	// Что делает DELETE inbox (handleDelete): профиль, маппинг и merge_log, журнал остаётся.
+	e.exec(`DELETE FROM listmonk_users WHERE user_id = 1; DELETE FROM merge_log WHERE user_id = 1; DELETE FROM users WHERE user_id = 1`)
+	// Тот же клиент возвращается (запоздалый UPDATE или повторный CREATE) и merge снова открыт.
+	e.exec(`INSERT INTO users (user_id, phone, created_at, updated_at, version) VALUES (1, '89001234567', now(), now(), 1)`)
+	e.exec(`UPDATE external_call_outbox SET payload = payload || '{"bonus_done":false}'`) // Python-флаг из нового события
+	e.s.handle = nil
+	e.replay()
+	e.runOnce()
+	if e.s.count("POST", "/bonuses") != 1 || e.s.count("GET", "") != 1 || countBody(e.s, "visits") != 1 {
+		t.Fatalf("calls = %+v", e.s.calls)
+	}
+}
+
+func countBody(s *stub, sub string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, c := range s.calls {
+		if strings.Contains(c.body, sub) {
+			n++
+		}
+	}
+	return n
+}
+
 func TestSumsDroppedNeedsReview(t *testing.T) {
 	e := newEnv(t)
 	e.s.handle = func(w http.ResponseWriter, r *http.Request, c call) bool {
@@ -472,24 +514,34 @@ func TestBudgetTwoPerWindowMakesProgress(t *testing.T) {
 	e.d.Budget.Limits = teyca.Limits{2, 100, 100, 100}
 	e.s.card = `{"visits":1}`
 	e.merge(150.0, map[string]any{"visits": 3})
-	e.runOnce() // POST и GET; слота на PUT в этом окне нет
-	if got := e.val(`SELECT status || '/' || attempts || '/' || (next_retry_at > now()) FROM external_call_outbox`); got != "pending/1/true" {
-		t.Fatalf("task = %v", got)
-	}
-	if e.state("merge:1") != stateDone || e.s.count("PUT", "") != 0 {
-		t.Fatalf("state = %s, calls = %+v", e.state("merge:1"), e.s.calls)
-	}
 	for i := 0; e.val(`SELECT status FROM external_call_outbox`) != "done"; i++ {
 		if i > 3 {
 			t.Fatal("no progress")
 		}
-		time.Sleep(1100 * time.Millisecond)
 		e.exec(`UPDATE external_call_outbox SET next_retry_at = NULL`)
 		e.runOnce()
 	}
-	if e.s.count("POST", "/bonuses") != 1 || e.s.count("PUT", "") != 2 || e.s.find("PUT", "visits").body != `{"visits":4}` {
+	if e.s.count("POST", "/bonuses") != 1 || e.s.count("GET", "") != 1 || e.s.find("PUT", "visits").body != `{"visits":4}` {
 		t.Fatalf("calls = %+v", e.s.calls)
 	}
+}
+
+// Один вызов Teyca на окно: после GET карты PUT сумм ждёт слот в пределах срока задачи, а не
+// начинает заново с GET (иначе прогресса нет никогда).
+func TestSumsOneCallPerWindowNoRepeatedGet(t *testing.T) {
+	e := newEnv(t)
+	e.d.Budget.Limits = teyca.Limits{1, 100, 100, 100}
+	e.s.card = `{"visits":1}`
+	e.merge(0.0, map[string]any{"visits": 3})
+	e.runOnce()
+	if e.state("merge_sums:1") != stateDone || e.s.count("GET", "") != 1 || e.s.find("PUT", "visits").body != `{"visits":4}` {
+		t.Fatalf("state = %s, calls = %+v", e.state("merge_sums:1"), e.s.calls)
+	}
+}
+
+func TestEmptyBudgetClaimsNothing(t *testing.T) {
+	e := newEnv(t)
+	e.merge(150.0, map[string]any{})
 	// Пустой бюджет: задачи не захватываются.
 	e.d.Budget.Limits = teyca.Limits{0, 0, 0, 0}
 	if worked, err := e.d.RunOnce(context.Background()); worked || err != nil {

@@ -214,8 +214,26 @@ func TestDeleteKeepsBonusJournalUnderReview(t *testing.T) {
 	if got := e.val(`SELECT (SELECT count(*) FROM users) + (SELECT count(*) FROM listmonk_users) + (SELECT count(*) FROM merge_log)`); got != int64(0) {
 		t.Fatalf("rows left = %v", got)
 	}
-	if got := e.val(`SELECT string_agg(idempotency_key, ',') FROM bonus_accrual_log`); got != "merge:1" {
-		t.Fatalf("journal = %v, want only the row under review", got)
+	if got := e.val(`SELECT string_agg(idempotency_key, ',' ORDER BY idempotency_key) FROM bonus_accrual_log`); got != "email_consent:1,merge:1" {
+		t.Fatalf("journal = %v, want every money marker kept", got)
+	}
+}
+
+// Запоздалый UPDATE после DELETE возвращает профиль (порядок проверять уже не по чему), но денежный
+// маркер оплаченного бонуса за согласие остаётся, и повторного начисления нет.
+func TestStaleUpdateAfterDeleteKeepsPaidMarker(t *testing.T) {
+	e := newEnv(t, "")
+	p := map[string]any{"user_id": 1, "email": "a@ok.test"}
+	e.push("CREATE", p, t0, t0)
+	e.run()
+	e.exec(`INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
+		VALUES (1, 'email_consent', 'email_consent:1', 'done', '{"state":"done","bonus_done":true}', now(), now())`)
+	e.push("DELETE", p, t0.Add(2*time.Minute), t0.Add(time.Minute))
+	e.run()
+	e.push("UPDATE", p, t0.Add(time.Minute), t0.Add(2*time.Minute))
+	e.run()
+	if got := e.val(`SELECT payload->>'state' || ':' || status FROM bonus_accrual_log WHERE idempotency_key = 'email_consent:1'`); got != "done:done" {
+		t.Fatalf("marker = %v", got)
 	}
 }
 

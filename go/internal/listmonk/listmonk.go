@@ -30,15 +30,16 @@ type Client struct {
 type Error struct {
 	Action   string
 	Status   int
-	Conflict bool // email уже занят другим подписчиком
-	Err      error
+	Conflict bool   // email уже занят другим подписчиком
+	Class    string // задан кодом: без статуса — что именно не удалось
+	Err      error  // исходная причина — только для классификации, в текст не идёт (URL, Location, email)
 }
 
 func (e *Error) Error() string {
 	if e.Status != 0 {
 		return fmt.Sprintf("listmonk %s: status %d", e.Action, e.Status)
 	}
-	return fmt.Sprintf("listmonk %s: %v", e.Action, e.Err)
+	return fmt.Sprintf("listmonk %s: %s", e.Action, e.Class)
 }
 
 func (e *Error) Unwrap() error { return e.Err }
@@ -74,8 +75,12 @@ func (s *subscriber) id() (int64, bool) {
 	return n, err == nil
 }
 
-// Upsert — upsert_subscriber из app/clients/listmonk.py:592-796.
-func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attribs map[string]any, subscriberID *int64) (State, error) {
+// Check вызывается перед каждым изменением в Listmonk: id — подписчик, которого изменит PUT, 0 — перед
+// созданием. Ошибка — изменения нет (захват задачи потерян, подписчик связан с другим пользователем).
+type Check func(ctx context.Context, id int64) error
+
+// Upsert — upsert_subscriber из app/clients/listmonk.py:592-796. check — перед каждым POST и PUT.
+func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attribs map[string]any, subscriberID *int64, check Check) (State, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	lists := normalizeLists(listIDs)
 	if len(lists) == 0 {
@@ -94,10 +99,13 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 			if email == "" {
 				return State{}, diag.Safef("listmonk: subscriber_id=%d not found and email is empty", *subscriberID)
 			}
-			return c.Upsert(ctx, email, lists, attribs, nil)
+			return c.Upsert(ctx, email, lists, attribs, nil, check)
 		}
 		effective := *subscriberID
 		current := statusOr(sub.Status)
+		if err := check(ctx, effective); err != nil {
+			return State{}, err
+		}
 		err = c.update(ctx, sub, email, name, attribs, lists, current)
 		var le *Error
 		if err != nil {
@@ -112,8 +120,13 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 			if ex == nil {
 				return State{}, diag.Safef("listmonk: email conflict for subscriber_id=%d, but no subscriber by email", *subscriberID)
 			}
-			if id, ok := ex.id(); ok {
-				effective = id
+			id, ok := ex.id()
+			if !ok {
+				return State{}, diag.Safef("listmonk: subscriber without id")
+			}
+			effective = id
+			if err := check(ctx, id); err != nil {
+				return State{}, err
 			}
 			if err := c.update(ctx, ex, email, name, attribs, lists, statusOr(ex.Status)); err != nil {
 				return State{}, err
@@ -127,6 +140,9 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 	var created struct {
 		Data subscriber `json:"data"`
 	}
+	if err := check(ctx, 0); err != nil {
+		return State{}, err
+	}
 	err := c.do(ctx, "create_subscriber", http.MethodPost, "/api/subscribers", body, &created)
 	var le *Error
 	if err != nil {
@@ -139,6 +155,13 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 		}
 		if ex == nil {
 			return State{}, diag.Safef("listmonk: 409 on create, but no subscriber by email")
+		}
+		id, ok := ex.id()
+		if !ok {
+			return State{}, diag.Safef("listmonk: subscriber without id")
+		}
+		if err := check(ctx, id); err != nil {
+			return State{}, err
 		}
 		if err := c.update(ctx, ex, email, name, attribs, lists, statusOr(ex.Status)); err != nil {
 			return State{}, err
@@ -242,30 +265,36 @@ func (c *Client) do(ctx context.Context, action, method, path string, body, out 
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return fail(&Error{Action: action, Err: errors.New("encode body")})
+			return fail(&Error{Action: action, Class: "encode body"})
 		}
 		rd = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.BaseURL, "/")+path, rd)
 	if err != nil {
-		return fail(&Error{Action: action, Err: errors.New("build request")})
+		return fail(&Error{Action: action, Class: "build request"})
 	}
 	req.SetBasicAuth(c.User, c.Password)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.HTTP.Do(req)
+	// Редиректы запрещены: basic auth не должен уходить по Location, 3xx — обычный не-2xx исход.
+	hc := *c.HTTP
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := hc.Do(req)
 	if err != nil {
-		var uerr *url.Error
-		if errors.As(err, &uerr) {
-			err = uerr.Err // без URL: в query бывает email
+		class := "transport"
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			class = "timeout"
+		case errors.Is(err, context.Canceled):
+			class = "canceled"
 		}
-		return fail(&Error{Action: action, Err: err})
+		return fail(&Error{Action: action, Class: class, Err: err})
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
-		return fail(&Error{Action: action, Err: errors.New("read body")})
+		return fail(&Error{Action: action, Class: "read body", Err: err})
 	}
 	if len(data) > maxBody { // обрезанное тело дало бы «invalid JSON» без причины
 		return fail(&Error{Action: action, Err: errors.New("response too large")})
@@ -281,7 +310,7 @@ func (c *Client) do(ctx context.Context, action, method, path string, body, out 
 	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {
-			return fail(&Error{Action: action, Err: errors.New("invalid JSON response")})
+			return fail(&Error{Action: action, Class: "invalid JSON response"})
 		}
 	}
 	return nil

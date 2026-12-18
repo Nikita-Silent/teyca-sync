@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -134,6 +135,11 @@ func (o Options) webhook(w http.ResponseWriter, r *http.Request) {
 	if errors.As(err, &tooLarge) {
 		log.Warn("webhook_body_too_large", "limit", o.MaxBodyBytes)
 		fail(w, http.StatusRequestEntityTooLarge, "Payload too large")
+		return
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) { // тело не дочитано за ReadTimeout сервера: ошибка, чтобы Teyca повторила
+		log.Warn("webhook_body_read_timeout")
+		fail(w, http.StatusRequestTimeout, "Request body timeout")
 		return
 	}
 	if err != nil { // клиент оборвал соединение
