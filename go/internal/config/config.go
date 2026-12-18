@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -26,15 +28,27 @@ type Config struct {
 	TeycaToken       string
 	TeycaAPIKey      string
 	TeycaLimits      [4]int // в секунду, минуту, час, сутки
+	ListmonkURL      string
+	ListmonkUser     string
+	ListmonkPassword string
+	ListmonkTimeout  time.Duration
+	ConsentBonus     string        // CONSENT_BONUS_AMOUNT, как его отправляет Python: str(Decimal)
+	PendingMaxAge    time.Duration // порог возраста самой старой задачи outbox для /health (Н2)
 }
+
+var bonusAmount = regexp.MustCompile(`^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$`)
 
 // Load читает настройки serve и проверяет только обязательные переменные (Н8).
 func Load() (Config, error) {
 	c := Config{
-		AuthToken:    os.Getenv("WEBHOOK_AUTH_TOKEN"),
-		TeycaBaseURL: env("TEYCA_BASE_URL", "https://api.teyca.ru"),
-		TeycaToken:   os.Getenv("TEYCA_TOKEN"),
-		TeycaAPIKey:  os.Getenv("TEYCA_API_KEY"),
+		AuthToken:        os.Getenv("WEBHOOK_AUTH_TOKEN"),
+		TeycaBaseURL:     env("TEYCA_BASE_URL", "https://api.teyca.ru"),
+		TeycaToken:       os.Getenv("TEYCA_TOKEN"),
+		TeycaAPIKey:      os.Getenv("TEYCA_API_KEY"),
+		ListmonkURL:      os.Getenv("LISTMONK_URL"),
+		ListmonkUser:     os.Getenv("LISTMONK_USER"),
+		ListmonkPassword: os.Getenv("LISTMONK_PASSWORD"),
+		ConsentBonus:     strings.TrimSpace(env("CONSENT_BONUS_AMOUNT", "100.0")),
 	}
 	var err error
 	if c.DatabaseURL, err = DatabaseURL(); err != nil {
@@ -64,6 +78,20 @@ func Load() (Config, error) {
 		if c.TeycaLimits[i] < 2 { // суммы слияния: GET и PUT подряд должны помещаться в окно
 			return Config{}, fmt.Errorf("%s: must be at least 2", kv[0])
 		}
+	}
+	// Простая десятичная запись без ведущих нулей: тогда str(Decimal) в Python совпадает с текстом.
+	if !bonusAmount.MatchString(c.ConsentBonus) {
+		return Config{}, errors.New("CONSENT_BONUS_AMOUNT: must be a positive decimal like 100.0")
+	}
+	for _, kv := range []struct {
+		name, def string
+		dst       *time.Duration
+	}{{"LISTMONK_REQUEST_TIMEOUT_SECONDS", "15", &c.ListmonkTimeout}, {"OUTBOX_PENDING_MAX_AGE_SECONDS", "3600", &c.PendingMaxAge}} {
+		f, err := strconv.ParseFloat(env(kv.name, kv.def), 64)
+		if err != nil || f <= 0 || f > 1e9 {
+			return Config{}, fmt.Errorf("%s: must be a positive number of seconds", kv.name)
+		}
+		*kv.dst = time.Duration(f * float64(time.Second))
 	}
 	// Как parse_list_ids: нечисловые куски молча пропускаются.
 	for _, part := range strings.Split(os.Getenv("LISTMONK_LIST_IDS"), ",") {

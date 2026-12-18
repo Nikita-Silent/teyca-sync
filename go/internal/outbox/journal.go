@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -80,6 +82,14 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 	}
 	attempt := rand.Text() // идентификатор попытки: результат пишется только в свою попытку
 	err = d.fenced(ctx, c, func(tx pgx.Tx, _ map[string]any) error {
+		// Пользователя удалили (DELETE между чтением журнала и CAS) — POST по удалённой карте не шлём.
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE user_id = $1)`, c.UserID).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return diag.Safef("journal %s: user deleted", s.reason)
+		}
 		tag, err := tx.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'sending', updated_at = now(),
 			payload = payload || jsonb_build_object('state', 'sending', 'amount', $2::jsonb,
 				'attempt_id', $3::text, 'attempt_started_at', now()) WHERE idempotency_key = $1 AND payload->>'state' = 'pending'`,
@@ -105,7 +115,7 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 	switch {
 	case sendErr != nil: // проверка не удалась — запрос не отправлялся
 		sendErr = errors.Join(errNotSent, sendErr)
-	case !live, !d.Budget.Now().Before(until):
+	case !live, !d.Budget.Now().Before(until), d.tooLate(ctx):
 		sendErr = errNotSent
 	default:
 		sendErr = s.send(ctx, amount)
@@ -126,6 +136,13 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 		slog.Error("money_step_needs_review", "key", s.key, "user_id", c.UserID, "error", diag.String(sendErr))
 		return d.finishAttempt(ctx, s.key, attempt, stateNeedsReview, diag.String(sendErr))
 	}
+}
+
+// tooLate — до срока задачи не хватает таймаута HTTP-клиента Teyca: денежный запрос мог бы
+// оборваться сроком задачи уже после записи в соединение, и исход стал бы неизвестен.
+func (d *Dispatcher) tooLate(ctx context.Context) bool {
+	dl, ok := ctx.Deadline()
+	return ok && time.Until(dl) < d.Teyca.HTTP.Timeout
 }
 
 // finishAttempt записывает исход своей попытки. Условие на attempt_id и sending: ручное решение
@@ -197,4 +214,48 @@ func NeedsReview(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 	var n int64
 	err := pool.QueryRow(ctx, `SELECT count(*) FROM bonus_accrual_log WHERE payload->>'state' = 'needs_review'`).Scan(&n)
 	return n, err
+}
+
+// Health — данные /health по outbox: записи журнала на разборе (Н1) и возраст самой старой открытой задачи
+// по операциям против порога (Н2, хвост с приоритетом 2). Ошибка — /health красный. Возраст считается
+// от created_at (с какого момента задача ждёт, см. EnqueueLatest): повторы и отсрочки его не сбрасывают.
+// failingAttempts — столько попыток подряд без успеха делают /health красным (backoff 1 с·2^n до 15 мин: ~1 ч).
+const failingAttempts = 12
+
+func Health(ctx context.Context, pool *pgxpool.Pool, maxAge time.Duration) (map[string]any, error) {
+	n, err := NeedsReview(ctx, pool)
+	if err != nil {
+		return nil, err
+	}
+	var dead int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM external_call_outbox WHERE status = 'dead'`).Scan(&dead); err != nil {
+		return nil, err
+	}
+	rows, err := pool.Query(ctx, `SELECT operation, floor(extract(epoch FROM now() - min(created_at)))::bigint, max(attempts)
+		FROM external_call_outbox WHERE status IN ('pending', 'failed') GROUP BY operation ORDER BY operation`)
+	if err != nil {
+		return nil, err
+	}
+	ages, tries := map[string]int64{}, map[string]int64{}
+	var stale []string
+	var op string
+	var age, attempts int64
+	if _, err := pgx.ForEachRow(rows, []any{&op, &age, &attempts}, func() error {
+		ages[op], tries[op] = age, attempts
+		if time.Duration(age)*time.Second > maxAge || attempts >= failingAttempts {
+			stale = append(stale, op)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	details := map[string]any{"bonus_needs_review": n, "outbox_oldest_seconds": ages, "outbox_dead_total": dead, "outbox_max_attempts": tries,
+		"outbox_pending_max_age_seconds": int64(maxAge.Seconds()), "outbox_failing_attempts": int64(failingAttempts)}
+	switch {
+	case n > 0:
+		return details, diag.Safef("bonus_accrual_log needs_review: %d", n)
+	case len(stale) > 0:
+		return details, diag.Safef("outbox pending too old or failing: %s", strings.Join(stale, ","))
+	}
+	return details, nil
 }

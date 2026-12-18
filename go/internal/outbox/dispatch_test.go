@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/db"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/listmonk"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/teyca"
 )
@@ -101,6 +102,7 @@ type env struct {
 	pool *pgxpool.Pool
 	d    *Dispatcher
 	s    *stub
+	lm   *lmStub
 	clk  *fakeClock
 }
 
@@ -155,12 +157,17 @@ func newEnv(t *testing.T) *env {
 	s := &stub{card: `{"summ":0,"summ_all":0,"visits":0,"visits_all":0}`}
 	srv := httptest.NewServer(s)
 	t.Cleanup(srv.Close)
+	lm := &lmStub{subs: map[int64]string{}, next: 500}
+	lsrv := httptest.NewServer(lm)
+	t.Cleanup(lsrv.Close)
 	clk := &fakeClock{t: time.Now()}
-	e := &env{t: t, pool: pool, s: s, clk: clk, d: &Dispatcher{
-		Pool:   pool,
-		Teyca:  &teyca.Client{BaseURL: srv.URL, Token: "tok", APIKey: "key", HTTP: &http.Client{Timeout: 5 * time.Second}},
-		Budget: &teyca.Budget{Pool: pool, Limits: teyca.Limits{100, 100, 100, 100}, Clock: clk.Now},
-		OldDB:  oldb.New(""),
+	e := &env{t: t, pool: pool, s: s, lm: lm, clk: clk, d: &Dispatcher{
+		Pool:         pool,
+		Teyca:        &teyca.Client{BaseURL: srv.URL, Token: "tok", APIKey: "key", HTTP: &http.Client{Timeout: 5 * time.Second}},
+		Budget:       &teyca.Budget{Pool: pool, Limits: teyca.Limits{100, 100, 100, 100}, Clock: clk.Now},
+		OldDB:        oldb.New(""),
+		Listmonk:     &listmonk.Client{BaseURL: lsrv.URL, User: "u", Password: "p", HTTP: &http.Client{Timeout: 5 * time.Second}},
+		ConsentBonus: "100.0",
 	}}
 	e.exec(`INSERT INTO users (user_id, phone, created_at, updated_at, version) VALUES (1, '89001234567', now(), now(), 1)`)
 	return e

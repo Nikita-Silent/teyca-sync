@@ -157,12 +157,17 @@ func TestLogIDHidesArbitraryHeaders(t *testing.T) {
 // Н1: /health красный, пока в журнале бонусов есть записи на разборе; /ready от этого не зависит.
 func TestHealthSeparateFromReady(t *testing.T) {
 	h := Handler(Options{Webhook: "/webhook", Ping: func(context.Context) error { return nil },
-		Health: func(context.Context) error { return errors.New("needs_review: 1") }})
+		Health: func(context.Context) (map[string]any, error) {
+			return map[string]any{"bonus_needs_review": 1}, errors.New("needs_review: 1")
+		}})
 	for p, want := range map[string]int{"/ready": 200, "/health": 503, "/webhook/health": 503, "/live": 200} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, p, nil))
 		if w.Code != want {
 			t.Errorf("%s = %d, want %d", p, w.Code, want)
+		}
+		if strings.HasSuffix(p, "/health") && w.Body.String() != `{"bonus_needs_review":1,"status":"error"}`+"\n" {
+			t.Errorf("%s body = %s", p, w.Body.String())
 		}
 	}
 }
