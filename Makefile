@@ -1,4 +1,4 @@
-.PHONY: up down migrate test test-unit test-integration coverage lint complexity deadcode deps-audit security docs-coverage refurb-check quality quality-report typecheck typecheck-tests consent-sync-once reconcile-once listmonk-refresh-subscriber-ids listmonk-refresh-subscriber-ids-apply external-dispatcher-once external-dispatcher-listmonk-once external-dispatcher-merge-once external-dispatcher-invalid-email-once external-dispatcher-consent-block-once external-dispatcher-email-repair-sync-once consumers consent-bonus-backfill consent-bonus-backfill-apply consent-block-backfill consent-block-backfill-apply stale-pending-repair-cleanup stale-pending-repair-cleanup-apply replay-dead-webhook-inbox replay-dead-webhook-inbox-apply
+.PHONY: up down migrate test test-unit test-integration coverage lint complexity deadcode deps-audit security docs-coverage refurb-check quality quality-report typecheck typecheck-tests
 
 PYTHON ?= ./.venv/bin/python
 PYTEST ?= ./.venv/bin/pytest
@@ -96,59 +96,5 @@ typecheck:
 typecheck-tests:
 	$(BASEDPYRIGHT) --project pyrightconfig.tests.json
 
-consent-sync-once:
-	docker compose run --rm app python -m app.workers.run_consent_sync
-
-reconcile-once:
-	docker compose run --rm app python -m app.workers.run_listmonk_reconcile
-
-listmonk-refresh-subscriber-ids:
-	docker compose run --rm --build app python -m service_workers.run_listmonk_refresh_subscriber_ids --batch-size "$${BATCH_SIZE:-100}" --concurrency "$${CONCURRENCY:-10}"
-
-listmonk-refresh-subscriber-ids-apply:
-	docker compose run --rm --build app python -m service_workers.run_listmonk_refresh_subscriber_ids --apply --batch-size "$${BATCH_SIZE:-100}" --concurrency "$${CONCURRENCY:-10}"
-
-external-dispatcher-once:
-	docker compose run --rm app python -m app.workers.run_external_dispatcher
-
-external-dispatcher-listmonk-once:
-	docker compose run --rm app python -m app.workers.run_external_dispatcher_listmonk
-
-external-dispatcher-merge-once:
-	docker compose run --rm app python -m app.workers.run_external_dispatcher_merge
-
-external-dispatcher-invalid-email-once:
-	docker compose run --rm app python -m app.workers.run_external_dispatcher_invalid_email
-
-external-dispatcher-consent-block-once:
-	docker compose run --rm app python -m app.workers.run_external_dispatcher_consent_block
-
-external-dispatcher-email-repair-sync-once:
-	docker compose run --rm app python -m app.workers.run_external_dispatcher_email_repair_sync
-
-consumers:
-	docker compose run --rm app python -m app.workers.run_webhook_inbox_consumer
-
-consent-bonus-backfill:
-	docker compose run --rm --build app python -m service_workers.run_consent_bonus_backfill
-
-consent-bonus-backfill-apply:
-	docker compose run --rm --build app python -m service_workers.run_consent_bonus_backfill --apply
-
-consent-block-backfill:
-	docker compose run --rm --build app python -m service_workers.run_consent_block_backfill
-
-consent-block-backfill-apply:
-	docker compose run --rm --build app python -m service_workers.run_consent_block_backfill --apply
-
-stale-pending-repair-cleanup:
-	docker compose run --rm --build app python -m service_workers.run_stale_pending_repair_cleanup
-
-stale-pending-repair-cleanup-apply:
-	docker compose run --rm --build app python -m service_workers.run_stale_pending_repair_cleanup --apply
-
-replay-dead-webhook-inbox:
-	docker compose run --rm --build app python -m service_workers.run_replay_dead_webhook_inbox
-
-replay-dead-webhook-inbox-apply:
-	docker compose run --rm --build app python -m service_workers.run_replay_dead_webhook_inbox --apply
+# Разовые команды Python-версии (backfill, ремонт, одиночные прогоны воркеров) убраны: compose.yaml запускает
+# только Go. Повтор dead-событий inbox — `docker compose run --rm app replay-dead` (go/README.md).

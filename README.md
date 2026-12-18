@@ -8,15 +8,18 @@ See [AGENTS.md](AGENTS.md), [docs/roadmap.md](docs/roadmap.md), and [docs/db-flo
 
 Сервис — Go (`go/`). Python-код в корне остался для справки и в `compose.yaml` не запускается.
 
+Существующая установка на Python — сначала **остановить старый проект целиком** в его каталоге, потом всё остальное (порядок, проверки и смена токена — `docs/specs/switch/README.md`):
+
 ```bash
+docker compose down    # в каталоге старого (Python) проекта, до git pull
 git pull
 cp .env.example .env   # первый раз; дальше сверять .env с .env.example
-docker compose up -d --build
+docker compose up -d --build   # migrate (на базе Python — takeover), затем app
 curl -s localhost:8000/health
 ```
 
 - `migrate` (разовый) применяет миграции; на базе Python при первом запуске — takeover, разовый приём его фоновых задач. Затем `app`: `POST ${WEBHOOK:-/webhook}`, `/live`, `/ready`, `/health`, все фоновые задачи.
-- Первое переключение с Python — по `docs/specs/switch/README.md` (до `git pull` остановить Python worker, после запуска сменить `TEYCA_TOKEN`).
+- Первое переключение с Python — по `docs/specs/switch/README.md` (до `git pull` остановить старый проект целиком, после запуска сменить `TEYCA_TOKEN`). До остановки Go webhook не принимаются: доставка этого окна зависит от повторов Teyca.
 - Логи — stdout контейнера: `docker compose logs app`.
 - Другой env-файл: `COMPOSE_ENV_FILE=.env.safe docker compose up -d --build`.
 - Подробности Go-версии — `go/README.md`.
@@ -178,9 +181,9 @@ make test
 ## Duplicate Subscriber Remediation
 
 - `listmonk_users.subscriber_id` теперь защищён unique constraint на уровне БД.
-- До финального constraint rollout текущие дубли очищаются отдельным repair-worker:
+- До финального constraint rollout текущие дубли очищались отдельным repair-worker Python (историческая команда, в Go-контейнере не работает):
   ```bash
-  docker compose run --rm app python -m service_workers.run_listmonk_duplicate_subscriber
+  python -m service_workers.run_listmonk_duplicate_subscriber
   ```
 - Worker:
   - находит `subscriber_id` с несколькими строками в `listmonk_users`,

@@ -1,18 +1,12 @@
 # Go — единственная версия (отката на Python нет, docs/specs/switch/README.md). Запуск: заполнить .env
 # по .env.example и `docker compose up -d`. migrate применяет миграции, при первом запуске на базе Python —
-# разовый приём его фоновых задач (takeover); app стартует только после успешного migrate.
+# разовый приём его фоновых задач (takeover; старый проект перед этим остановлен целиком: docker compose down
+# в его каталоге); app стартует только после успешного migrate.
 services:
   migrate:
     build: ./go
     env_file:
       - ${COMPOSE_ENV_FILE:-.env}
-    environment:
-      HEARTBEAT_DIR: /var/run/teyca-sync
-    # Пульс Python worker: takeover ждёт его остановки и не стартует, пока Python работает. Каталог пульса
-    # Python создал с правами 0700 от root — читать его может только root (migrate ничего не слушает).
-    user: "0:0"
-    volumes:
-      - heartbeat-data:/var/run/teyca-sync:ro
     command: ["migrate"]
     restart: "no"
 
@@ -40,7 +34,3 @@ services:
       retries: 3
       start_period: 20s
 
-volumes:
-  # Volume пульса Python (на сервере, где Python работал, уже есть); Go его только читает.
-  heartbeat-data:
-    name: ${HEARTBEAT_VOLUME_NAME:-teyca-sync_heartbeat-data}

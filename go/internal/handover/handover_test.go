@@ -30,14 +30,14 @@ type env struct {
 	conn *sql.DB
 }
 
-// takeover — handover.Takeover в своей транзакции: apply фиксирует её, иначе откатывает (план).
+// takeover — handover.Takeover в своей транзакции: apply фиксирует её, план идёт в транзакции только для чтения.
 func (e *env) takeover(notSent map[string]bool, apply bool) (handover.Report, error) {
-	tx, err := e.conn.BeginTx(context.Background(), nil)
+	tx, err := e.conn.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: !apply}) // план — только чтение
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	r, err := handover.Takeover(context.Background(), tx, notSent)
+	r, err := handover.Takeover(context.Background(), tx, notSent, apply)
 	if err == nil && apply {
 		err = tx.Commit()
 	}
@@ -268,31 +268,60 @@ func TestDispatcherAfterTakeover(t *testing.T) {
 	}
 }
 
-// Apply (миграция 0002): при живом Python worker отказывает, ничего не записав; берёт блокировку журнала
-// и outbox и ждёт её не дольше lock_timeout; план (Takeover без Apply) блокировки не ждёт.
-// TAKEOVER_NOT_SENT читается из окружения.
+// Apply (миграция 0002): при свежих записях Python worker в базе отказывает, ничего не записав; дожидается
+// тишины; после Apply Python не может взять задачу, Go — может. Берёт блокировку журнала и outbox и ждёт
+// её не дольше lock_timeout; план (Takeover без Apply) блокировки не ждёт. TAKEOVER_NOT_SENT — из окружения.
 func TestApplyLockTimeoutAndEnv(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
-	beat := t.TempDir()
-	if err := os.WriteFile(beat+"/consumers.json", []byte(`{}`), 0o600); err != nil {
-		t.Fatal(err)
+	defer handover.SetPythonWait(time.Minute, 100*time.Millisecond, 10*time.Millisecond)()
+	apply := func() error {
+		tx, err := e.conn.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := handover.Apply(ctx, tx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		return tx.Commit()
 	}
-	t.Setenv("HEARTBEAT_DIR", beat)
-	defer handover.SetPythonWait(100*time.Millisecond, 10*time.Millisecond)()
 	e.user(9)
 	e.pyConsent(9, `{"bonus_done": false}`)
-	ltx, err := e.conn.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = handover.Apply(ctx, ltx)
-	_ = ltx.Rollback() // до проверки: открытая транзакция не дала бы закрыть пул
-	if err == nil || !strings.Contains(err.Error(), "python worker is still running") {
+	e.exec(`UPDATE bonus_accrual_log SET updated_at = now() - interval '1 hour'`)
+	// свежий захват Python в inbox (его формат locked_by), сам журнал давно не менялся
+	e.exec(`INSERT INTO webhook_inbox (source_event_id, event_type, payload, status, attempts, locked_at, locked_by,
+		created_at, updated_at) VALUES ('ev1', 'UPDATE', '{}', 'processing', 1, now(), 'webhook-inbox:abc', now(), now())`)
+	if err := apply(); err == nil || !strings.Contains(err.Error(), "python worker is still running") {
 		t.Fatalf("apply with live python = %v", err)
 	}
+	if got := e.journal(); got != "email_consent:9:processing:-:false" {
+		t.Fatalf("journal after refusal = %s", got)
+	}
+	// Python остановился, пока migrate ждал: захват устарел.
+	handover.SetPythonWait(time.Minute, 5*time.Second, 10*time.Millisecond)
+	time.AfterFunc(200*time.Millisecond, func() {
+		_, _ = e.pool.Exec(ctx, `UPDATE webhook_inbox SET locked_at = now() - interval '1 hour', updated_at = now() - interval '1 hour'`)
+	})
+	if err := apply(); err != nil {
+		t.Fatalf("apply after python stopped: %v", err)
+	}
+	if got := e.journal(); got != "email_consent:9:needs_review:needs_review:true" {
+		t.Fatalf("journal = %s", got)
+	}
+	// Барьер: захват в формате Python отклоняется в обеих очередях, Go-токен и снятие захвата — нет.
+	e.exec(`INSERT INTO external_call_outbox (operation, dedupe_key, user_id, payload, status, attempts, created_at, updated_at)
+		VALUES ('listmonk_upsert', 'k', 9, '{}', 'pending', 0, now(), now())`)
+	for _, table := range []string{"webhook_inbox", "external_call_outbox"} {
+		_, err := e.pool.Exec(ctx, `UPDATE `+table+` SET status = 'processing', locked_by = 'worker:def', locked_at = now()`)
+		if err == nil || !strings.Contains(err.Error(), "python worker retired") {
+			t.Fatalf("%s: python claim after takeover = %v", table, err)
+		}
+		e.exec(`UPDATE ` + table + ` SET status = 'pending', locked_by = NULL`)
+		e.exec(`UPDATE ` + table + ` SET status = 'processing', locked_by = 'GOTOKEN', locked_at = now()`)
+	}
+	handover.SetPythonWait(0, 100*time.Millisecond, 10*time.Millisecond)
 	e.exec(`DELETE FROM bonus_accrual_log`)
-	t.Setenv("HEARTBEAT_DIR", t.TempDir()+"/none")
 	tx, err := e.pool.Begin(ctx) // открытая транзакция Python с записью в журнал
 	if err != nil {
 		t.Fatal(err)
@@ -306,7 +335,7 @@ func TestApplyLockTimeoutAndEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := handover.Takeover(pctx, ptx, nil); err != nil {
+	if _, err := handover.Takeover(pctx, ptx, nil, false); err != nil {
 		t.Fatalf("plan waited for the lock: %v", err)
 	}
 	_ = ptx.Rollback()

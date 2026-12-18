@@ -6,9 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"os"
 	"strings"
@@ -60,7 +58,9 @@ func ParseNotSent(s string) map[string]bool {
 // становятся needs_review, кроме перечисленных в notSent («consent:12», «merge:15» — полное доказательство,
 // что HTTP-запроса не было): они становятся pending. Если у пользователя кандидаты обоих видов, «не ушло»
 // не принимается: Python мог отправить оба в одном POST, а по сумме их не различить — оба на разбор.
-func Takeover(ctx context.Context, tx *sql.Tx, notSent map[string]bool) (Report, error) {
+// apply=false — план: только SELECT и проверка notSent, счёт по решениям без записи (строку журнала, которую
+// Apply не тронет — уже done или с решением владельца, — план тоже считает).
+func Takeover(ctx context.Context, tx *sql.Tx, notSent map[string]bool, apply bool) (Report, error) {
 	var r Report
 	rows, err := tx.QueryContext(ctx, candidatesSQL)
 	if err != nil {
@@ -97,7 +97,10 @@ func Takeover(ctx context.Context, tx *sql.Tx, notSent map[string]bool) (Report,
 		if notSent[c.ID()] {
 			state = "pending"
 		}
-		changed, err := mark(ctx, tx, c, state)
+		changed, err := true, error(nil)
+		if apply {
+			changed, err = mark(ctx, tx, c, state)
+		}
 		switch {
 		case err != nil:
 			return r, err
@@ -111,59 +114,51 @@ func Takeover(ctx context.Context, tx *sql.Tx, notSent map[string]bool) (Report,
 	return r, nil
 }
 
-// Пульс Python worker: файлы задач в HEARTBEAT_DIR (volume heartbeat-data), которые Python переписывает
-// каждые несколько секунд. app.json — пульс Python app: он принимает webhook до замены на Go и фоновых задач
-// не ведёт. Каталог Python создаёт с правами 0700, поэтому migrate запускается от root. var — для теста.
+// Признаки живого Python worker — в базе: его захваты (locked_by «префикс:uuid», у Go токен без «:») и записи
+// в таблицах, которые он ведёт. Пока последняя такая запись моложе pythonQuiet, takeover ждёт, а через
+// pythonWait отказывает. var — для теста.
 var (
-	pythonFresh = 90 * time.Second // пульс моложе — Python worker жив
-	pythonWait  = 3 * time.Minute  // сколько ждать его остановки
+	pythonQuiet = 2 * time.Minute
+	pythonWait  = 3 * time.Minute
 	pythonPoll  = 5 * time.Second
 )
 
-// workerHeartbeatAge — возраст самого свежего файла задач Python worker; ok=false — файлов нет.
-func workerHeartbeatAge(dir string) (time.Duration, bool, error) {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, diag.Stage("takeover: read heartbeat dir", err)
-	}
-	var newest time.Time
-	for _, e := range entries {
-		if strings.Contains(e.Name(), "app.json") {
-			continue
-		}
-		info, err := e.Info()
-		if errors.Is(err, fs.ErrNotExist) { // временный файл уже переименован
-			continue
-		}
-		if err != nil {
-			return 0, false, diag.Stage("takeover: stat heartbeat", err)
-		}
-		if info.ModTime().After(newest) {
-			newest = info.ModTime()
-		}
-	}
-	if newest.IsZero() {
-		return 0, false, nil
-	}
-	return time.Since(newest), true, nil
-}
+// activitySQL — секунд с последней записи Python (clock_timestamp: время идёт и внутри транзакции миграции);
+// -1 — записей нет. Новые pending в webhook_inbox пишет приём, а не worker, — они не в счёт.
+const activitySQL = `SELECT coalesce(floor(extract(epoch FROM clock_timestamp() - greatest(
+	(SELECT max(updated_at) FROM webhook_inbox WHERE status <> 'pending'),
+	(SELECT max(locked_at) FROM webhook_inbox WHERE locked_by LIKE '%:%'),
+	(SELECT max(updated_at) FROM external_call_outbox),
+	(SELECT max(locked_at) FROM external_call_outbox WHERE locked_by LIKE '%:%'),
+	(SELECT max(updated_at) FROM bonus_accrual_log),
+	(SELECT max(updated_at) FROM sync_state))))::bigint, -1)`
 
-// waitPythonStopped ждёт, пока пульс Python worker не устареет. Нет каталога или файлов задач — Python здесь
-// не работал.
-func waitPythonStopped(ctx context.Context, dir string) error {
+// barrierSQL — после takeover Python не может взять задачу: захват с его форматом locked_by отклоняется.
+const barrierSQL = `CREATE OR REPLACE FUNCTION teyca_sync_python_retired() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF NEW.locked_by LIKE '%:%' AND NEW.locked_by IS DISTINCT FROM OLD.locked_by THEN
+		RAISE EXCEPTION 'python worker retired: takeover to go done, claim refused';
+	END IF;
+	RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER python_retired BEFORE UPDATE ON webhook_inbox FOR EACH ROW EXECUTE FUNCTION teyca_sync_python_retired();
+CREATE OR REPLACE TRIGGER python_retired BEFORE UPDATE ON external_call_outbox FOR EACH ROW EXECUTE FUNCTION teyca_sync_python_retired();`
+
+// waitPythonQuiet ждёт, пока в базе pythonQuiet не будет записей Python worker.
+func waitPythonQuiet(ctx context.Context, tx *sql.Tx) error {
 	deadline := time.Now().Add(pythonWait)
 	for {
-		age, found, err := workerHeartbeatAge(dir)
-		if err != nil || !found || age >= pythonFresh {
-			return err
+		var age int64
+		if err := tx.QueryRowContext(ctx, activitySQL).Scan(&age); err != nil {
+			return diag.Stage("takeover: python activity", err)
+		}
+		if age < 0 || time.Duration(age)*time.Second >= pythonQuiet {
+			return nil
 		}
 		if time.Now().After(deadline) {
-			return diag.Safef("takeover: python worker is still running (heartbeat %ds old): stop it — docker compose up -d --remove-orphans", int(age.Seconds()))
+			return diag.Safef("takeover: python worker is still running (last write %ds ago): stop the old project — docker compose down in its directory", age)
 		}
-		slog.Warn("takeover_waiting_python_stop", "heartbeat_age_seconds", int(age.Seconds()))
+		slog.Warn("takeover_waiting_python_stop", "last_write_seconds", age)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -173,25 +168,25 @@ func waitPythonStopped(ctx context.Context, dir string) error {
 }
 
 // Apply — миграция 0002: takeover один раз и под блокировкой. Python worker к этому моменту должен быть
-// остановлен (ждём устаревания пульса), а Go ещё не запущен: serve требует применённой 0002. Блокировка
-// журнала и outbox ждёт открытых транзакций не дольше 5 с (55P03 — кто-то ещё пишет). Список «не ушло» —
-// TAKEOVER_NOT_SENT; ошибка в нём (не кандидат) откатывает миграцию целиком.
+// остановлен (ждём тишины в базе), а Go ещё не запущен: serve требует применённой 0002. Блокировка
+// журнала и outbox ждёт открытых транзакций не дольше 5 с (55P03 — кто-то ещё пишет); барьер не даёт
+// Python, если он всё же запущен, взять задачу после takeover. Список «не ушло» — TAKEOVER_NOT_SENT;
+// ошибка в нём (не кандидат) откатывает миграцию целиком.
 func Apply(ctx context.Context, tx *sql.Tx) error {
-	dir := os.Getenv("HEARTBEAT_DIR")
-	if dir == "" {
-		dir = "/var/run/teyca-sync"
-	}
-	if err := waitPythonStopped(ctx, dir); err != nil {
+	if err := waitPythonQuiet(ctx, tx); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `LOCK TABLE bonus_accrual_log, external_call_outbox IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE bonus_accrual_log, external_call_outbox, webhook_inbox IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, barrierSQL); err != nil {
 		return err
 	}
 	notSent := ParseNotSent(os.Getenv("TAKEOVER_NOT_SENT"))
-	r, err := Takeover(ctx, tx, notSent)
+	r, err := Takeover(ctx, tx, notSent, true)
 	if err != nil {
 		return err
 	}

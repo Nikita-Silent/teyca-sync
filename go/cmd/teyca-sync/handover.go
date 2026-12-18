@@ -45,7 +45,7 @@ func parseTakeover(args []string) (*takeoverArgs, error) {
 	return &takeoverArgs{notSent: handover.ParseNotSent(*notSent)}, nil
 }
 
-// run — план в транзакции, которая откатывается; таблиц не блокирует (Python ещё может работать).
+// run — план: только SELECT в транзакции для чтения; ничего не блокирует (Python ещё может работать).
 // После миграции 0002 план бессмыслен: pending-строки Go выглядели бы кандидатами.
 func (t *takeoverArgs) run(ctx context.Context, conn *sql.DB) error {
 	var goose bool
@@ -62,12 +62,12 @@ func (t *takeoverArgs) run(ctx context.Context, conn *sql.DB) error {
 	if applied {
 		return diag.Safef("takeover: already applied by migrate (goose version 2)")
 	}
-	tx, err := conn.BeginTx(ctx, nil) // пишет и откатывает: так план считает только реально изменяемые строки
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	r, err := handover.Takeover(ctx, tx, t.notSent)
+	r, err := handover.Takeover(ctx, tx, t.notSent, false)
 	if err != nil {
 		return err
 	}

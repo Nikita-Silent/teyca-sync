@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -81,7 +80,6 @@ func TestTakeoverPlanBeforeMigrateOnly(t *testing.T) {
 	u, _ := url.Parse(admin)
 	u.Path = "/" + name
 	t.Setenv("DATABASE_URL", u.String())
-	t.Setenv("HEARTBEAT_DIR", filepath.Join(t.TempDir(), "none"))
 	p, err := pgxpool.New(ctx, u.String())
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +95,7 @@ func TestTakeoverPlanBeforeMigrateOnly(t *testing.T) {
 		INSERT INTO alembic_version VALUES ('`+db.AlembicHead+`');
 		INSERT INTO users (user_id, created_at, updated_at, version) VALUES (1, now(), now(), 1);
 		INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
-		VALUES (1, 'email_consent', 'email_consent:1', 'processing', '{"bonus_done": false}', now(), now())`); err != nil {
+		VALUES (1, 'email_consent', 'email_consent:1', 'processing', '{"bonus_done": false}', now(), now() - interval '1 hour')`); err != nil {
 		t.Fatal(err)
 	}
 	if err := run([]string{"takeover"}, ""); err != nil {
