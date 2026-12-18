@@ -22,7 +22,7 @@ down:
 	docker compose down
 
 migrate:
-	docker compose run --rm --build migrate
+	docker compose run --rm --build app migrate
 
 test:
 	HEARTBEAT_DIR=$(HEARTBEAT_DIR) $(PYTHON) -m pytest tests/ -v

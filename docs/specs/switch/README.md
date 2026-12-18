@@ -1,8 +1,8 @@
 # Переключение на Go
 
-Спека, раздел 5. Переключение одностороннее: **отката на Python нет** (решение владельца: чиним Go, Python не возвращаем). Python-сервисов в `compose.yaml` больше нет: обычный `docker compose up` поднимает только Go — `migrate`, затем `app` на том же порту 8000 и том же пути `WEBHOOK`. Хуки Teyca менять не нужно. Перед переключением — разовый прогон (`docs/specs/replay/README.md`).
+Спека, раздел 5. Переключение одностороннее: **отката на Python нет** (решение владельца: чиним Go, Python не возвращаем). Python-сервисов в `compose.yaml` больше нет: обычный `docker compose up` (или деплой в Arcane) поднимает один контейнер Go `app`: при старте миграции, затем порт 8000 и том же пути `WEBHOOK`. Хуки Teyca менять не нужно. Перед переключением — разовый прогон (`docs/specs/replay/README.md`).
 
-При первом запуске на базе Python `migrate` выполняет **takeover** — разовый приём фоновых задач у Python (миграция goose 0002, ровно один раз):
+При первом запуске на базе Python `app` до открытия порта выполняет **takeover** — разовый приём фоновых задач у Python (миграция goose 0002, ровно один раз):
 
 - ждёт тишины Python в базе: 2 мин без его записей (захваты inbox/outbox с его `locked_by` вида `префикс:uuid`, обновления outbox, журнала бонусов, `sync_state`, обработанных строк inbox), до 3 мин; иначе отказывает (`python worker is still running`), и `app` не стартует;
 - блокирует журнал бонусов, outbox и inbox и ждёт открытых транзакций не дольше 5 с (SQLSTATE 55P03 — кто-то ещё пишет);
@@ -31,19 +31,19 @@
    ```sh
    git pull
    ```
-   `.env` Python подходит как есть. Новое — только `TAKEOVER_NOT_SENT` (ниже, по умолчанию пусто); сверить с `.env.example`.
+   `.env` Python подходит как есть (в Arcane — те же переменные проекта). Новое — `TAKEOVER_NOT_SENT`, `TZ`, `TEYCA_SYNC_HTTP_BIND` (ниже, по умолчанию пусто); сверить с `.env.example`.
 3. План takeover — необязательно, только чтобы решить про `TAKEOVER_NOT_SENT`. Только читает (транзакция read only), ничего не блокирует:
    ```sh
-   docker compose run --rm --no-deps migrate takeover
+   docker compose run --rm --no-deps app takeover
    ```
    В логе `takeover_candidate` (тип, `user_id`, сумма merge) и `takeover_plan`. После применённой миграции команда отказывает (`already applied`).
 4. Запуск:
    ```sh
    docker compose up -d --build
-   docker compose logs migrate | grep -E 'takeover|migration_applied'
+   docker compose logs app | grep -E 'takeover|migration_applied'
    curl -s localhost:8000/ready; curl -s localhost:8000/health
    ```
-   `app` создаётся только после успешного `migrate`. `migrate` может ждать до 2 мин тишины Python в базе (`takeover_waiting_python_stop` в логе). Отказ `python worker is still running` значит, что с этой базой работает другой Python worker (другой каталог, другой сервер): найти и остановить его, затем снова `docker compose up -d`. При любом отказе миграция откатывается целиком.
+   В Arcane вместо `up` — Build & Deploy проекта. Порт открывается только после успешных миграций. `app` может ждать до 2 мин тишины Python в базе (`takeover_waiting_python_stop` в логе). Отказ `python worker is still running` значит, что с этой базой работает другой Python worker (другой каталог, другой сервер): найти и остановить его, затем снова `docker compose up -d`. При любом отказе миграция откатывается целиком, контейнер выходит и перезапускается с новой попыткой.
 5. `/health` красный, пока есть записи на разборе (кандидаты takeover). Это ожидаемо: пункт для Uptime Kuma — см. «Ручной разбор».
 6. В логе есть `webhook_received` по каждому типу: `docker compose logs app | grep webhook_received`.
 7. **Сменить токен Teyca.** Python писал полный URL запроса с `TEYCA_TOKEN` в лог (Loki). После запуска Go — новый токен в кабинете Teyca, его же в `.env`, затем `docker compose up -d` (пересоздаёт `app`). Проверить: задачи outbox к Teyca проходят (`/health`, нет новых `dead`), ошибок 401/403 в логе нет.

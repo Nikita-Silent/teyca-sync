@@ -47,6 +47,7 @@ func TestPythonDSNConnects(t *testing.T) {
 	py := "postgresql+asyncpg://" + strings.SplitN(base, "://", 2)[1]
 	t.Setenv("DATABASE_URL", py)
 	t.Setenv("EXPORT_DB_URL", " "+py+" ")
+	required(t)
 	c, err := Load()
 	if err != nil {
 		t.Fatal(err)
@@ -82,6 +83,7 @@ func TestTeycaLimitAtLeastTwo(t *testing.T) {
 
 func TestListmonkAndHealthSettings(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	required(t)
 	c, err := Load()
 	if err != nil || c.ConsentBonus != "100.0" || c.ListmonkTimeout != 15*time.Second || c.PendingMaxAge != time.Hour {
 		t.Fatalf("defaults = %+v, %v", c, err)
@@ -99,6 +101,31 @@ func TestListmonkAndHealthSettings(t *testing.T) {
 	}
 	t.Setenv("OUTBOX_PENDING_MAX_AGE_SECONDS", "90")
 	if c, err := Load(); err != nil || c.ConsentBonus != "50.5" || c.PendingMaxAge != 90*time.Second {
+		t.Fatalf("c = %+v, %v", c, err)
+	}
+}
+
+// required задаёт обязательные переменные serve.
+func required(t *testing.T) {
+	t.Setenv("TEYCA_TOKEN", "tok")
+	t.Setenv("TEYCA_API_KEY", "key")
+	t.Setenv("WEBHOOK_AUTH_TOKEN", "auth")
+}
+
+// Обязательные — одним списком без значений; пустая строка (compose ${VAR:-}) — как не задано: умолчание.
+func TestRequiredAndEmptyMeansDefault(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	t.Setenv("TEYCA_TOKEN", "")
+	t.Setenv("WEBHOOK_AUTH_ENABLED", "")
+	if _, err := Load(); err == nil || err.Error() != "required: TEYCA_TOKEN, TEYCA_API_KEY, WEBHOOK_AUTH_TOKEN (or WEBHOOK_AUTH_ENABLED=false)" {
+		t.Fatalf("err = %v", err)
+	}
+	t.Setenv("WEBHOOK_AUTH_ENABLED", "false")
+	t.Setenv("TEYCA_TOKEN", "tok")
+	t.Setenv("TEYCA_API_KEY", "key")
+	t.Setenv("CONSENT_BONUS_AMOUNT", "")
+	t.Setenv("TEYCA_RATE_LIMIT_PER_SECOND", "")
+	if c, err := Load(); err != nil || c.AuthEnabled || c.ConsentBonus != "100.0" || c.TeycaLimits[0] != 5 {
 		t.Fatalf("c = %+v, %v", c, err)
 	}
 }

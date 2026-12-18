@@ -25,11 +25,11 @@ TEST_DATABASE_URL=postgres://postgres:...@localhost:5432/postgres?sslmode=disabl
 
 ## Образ
 
-`go/Dockerfile`: сборка на `golang:1.27.5-bookworm`, запуск на `gcr.io/distroless/static-debian12:nonroot` (Б4). В `compose.yaml` — сервисы `migrate` (разовый) и `app` (порт 8000, стартует после успешного `migrate`).
+`go/Dockerfile`: сборка на `golang:1.27.5-bookworm`, запуск на `gcr.io/distroless/static-debian12:nonroot` (Б4). В `compose.yaml` — один сервис `app` для Arcane (`serve`: миграции при старте, затем порт 8000); `compose.dev.yaml` — с локальным Postgres.
 
 ## Схема
 
-- `migrate` и `serve` сначала проверяют Python-схему: если есть `public.alembic_version`, в ней ровно одна строка `c1a2f7e9b4d6` и есть `webhook_inbox`, `external_call_outbox`. Иначе — отказ без записей в БД.
+- `serve` сначала применяет миграции (как `migrate`), затем открывает порт. `migrate` и `serve` сначала проверяют Python-схему: если есть `public.alembic_version`, в ней ровно одна строка `c1a2f7e9b4d6` и есть `webhook_inbox`, `external_call_outbox`. Иначе — отказ без записей в БД.
 - `migrate` на пустой БД создаёт схему из `internal/db/schema.sql`; на БД прода таблицы прода не трогает, но создаёт служебную `goose_db_version` (журнал миграций goose) — нужно право `CREATE` в схеме `public`. Параллельные `migrate` сериализуются advisory-блокировкой goose.
 - `serve` только читает: при отсутствии `goose_db_version` или другой версии — отказ с подсказкой «run migrate».
 - Миграция 0002 — разовый takeover (`internal/handover`, `docs/specs/switch/README.md`): ждёт 2 мин тишины Python worker в базе (его захваты и записи, до 3 мин, иначе отказ), под блокировкой ставит барьер (триггер отклоняет захват задачи в формате Python) и отправляет незавершённые начисления Python на разбор, кроме `TAKEOVER_NOT_SENT`.

@@ -1,4 +1,4 @@
-// Command teyca-sync: migrate — миграции схемы; serve — HTTP и воркеры; replay-dead — вернуть dead-строки
+// Command teyca-sync: migrate — миграции схемы; serve — миграции, затем HTTP и воркеры; replay-dead — вернуть dead-строки
 // webhook_inbox в очередь; takeover — план разового приёма задач у Python (записывает migrate, спека, раздел 5);
 // healthcheck — проверка /live для Docker (в образе distroless нет curl).
 package main
@@ -91,8 +91,12 @@ func run(args []string, addr string) error {
 	defer pool.Close()
 	conn := stdlib.OpenDBFromPool(pool)
 	defer func() { _ = conn.Close() }()
-	if args[0] == "migrate" {
-		return db.Migrate(ctx, conn)
+	// serve применяет миграции сам (в Arcane нет отдельного контейнера migrate): порт открывается только после
+	// них, а takeover при первом запуске на базе Python выполняется до приёма событий.
+	if args[0] == "migrate" || args[0] == "serve" {
+		if err := db.Migrate(ctx, conn); err != nil || args[0] == "migrate" {
+			return err
+		}
 	}
 	if plan != nil {
 		return plan.run(ctx, conn)

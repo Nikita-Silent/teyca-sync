@@ -16,10 +16,12 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Nikita-Silent/teyca-sync/go/internal/db"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/httpapi"
 )
 
-// Занятый порт: serve падает до запуска воркеров, событие в inbox не трогается.
+// serve с неверными настройками падает до миграций; с верными сам применяет миграции (контейнер в Arcane
+// один) и только потом открывает порт. Занятый порт: serve падает до запуска воркеров, событие в inbox не трогается.
 func TestServeBusyPortStartsNoWorkers(t *testing.T) {
 	admin := os.Getenv("TEST_DATABASE_URL")
 	if admin == "" {
@@ -39,15 +41,15 @@ func TestServeBusyPortStartsNoWorkers(t *testing.T) {
 	u, _ := url.Parse(admin)
 	u.Path = "/" + name
 	t.Setenv("DATABASE_URL", u.String())
-	// migrate не зависит от настроек serve.
+	t.Setenv("TEYCA_TOKEN", "tok")
+	t.Setenv("TEYCA_API_KEY", "key")
+	t.Setenv("WEBHOOK_AUTH_TOKEN", "auth")
 	t.Setenv("WEBHOOK", "/a//b")
 	t.Setenv("EXPORT_DB_URL", "postgresql://u:p@h:notaport/db")
-	if err := run([]string{"migrate"}, ""); err != nil {
-		t.Fatal(err)
-	}
 	if err := run([]string{"serve"}, "127.0.0.1:0"); err == nil || !strings.Contains(err.Error(), "EXPORT_DB_URL") {
 		t.Fatalf("serve with bad config: %v", err)
 	}
+	var migrated bool
 	t.Setenv("EXPORT_DB_URL", "")
 	if err := run([]string{"serve"}, "127.0.0.1:0"); err == nil || !strings.Contains(err.Error(), "WEBHOOK") {
 		t.Fatalf("serve with bad WEBHOOK: %v", err)
@@ -58,6 +60,15 @@ func TestServeBusyPortStartsNoWorkers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
+	// База Python-прода: схема на замороженной ревизии Alembic, без goose_db_version.
+	schema, err := os.ReadFile("../../internal/db/schema.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Exec(ctx, string(schema)+`; CREATE TABLE alembic_version (version_num varchar(32) PRIMARY KEY);
+		INSERT INTO alembic_version VALUES ('`+db.AlembicHead+`')`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := p.Exec(ctx, `INSERT INTO webhook_inbox (source_event_id, event_type, payload, status, attempts, created_at, updated_at)
 		VALUES ('e1', 'CREATE', '{"type":"CREATE","pass":{"user_id":1}}', 'pending', 0, now(), now())`); err != nil {
 		t.Fatal(err)
@@ -70,6 +81,9 @@ func TestServeBusyPortStartsNoWorkers(t *testing.T) {
 	err = run([]string{"serve"}, busy.Addr().String())
 	if err == nil || !strings.Contains(err.Error(), "listen") {
 		t.Fatalf("err = %v", err)
+	}
+	if err := p.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM goose_db_version WHERE version_id = 2 AND is_applied)`).Scan(&migrated); err != nil || !migrated {
+		t.Fatalf("serve did not migrate: %v, %v", migrated, err)
 	}
 	var status string
 	if err := p.QueryRow(ctx, `SELECT status FROM webhook_inbox`).Scan(&status); err != nil || status != "pending" {

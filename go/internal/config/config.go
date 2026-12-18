@@ -104,6 +104,19 @@ func Load() (Config, error) {
 		return Config{}, errors.New("CONSENT_SYNC_BATCH_SIZE: not an integer")
 	}
 	c.SyncBatchSize = max(1, c.SyncBatchSize) // как max(1, consent_sync_batch_size)
+	// Без них serve бесполезен: проверка при старте, все пропуски одним списком (значения не выводятся).
+	var missing []string
+	for _, kv := range [][2]string{{"TEYCA_TOKEN", c.TeycaToken}, {"TEYCA_API_KEY", c.TeycaAPIKey}} {
+		if strings.TrimSpace(kv[1]) == "" {
+			missing = append(missing, kv[0])
+		}
+	}
+	if c.AuthEnabled && strings.TrimSpace(c.AuthToken) == "" {
+		missing = append(missing, "WEBHOOK_AUTH_TOKEN (or WEBHOOK_AUTH_ENABLED=false)")
+	}
+	if len(missing) > 0 {
+		return Config{}, fmt.Errorf("required: %s", strings.Join(missing, ", "))
+	}
 	// Как parse_list_ids: нечисловые куски молча пропускаются.
 	for _, part := range strings.Split(os.Getenv("LISTMONK_LIST_IDS"), ",") {
 		if id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil {
@@ -157,8 +170,9 @@ func webhookPath(v string) (string, error) {
 	return v, nil
 }
 
+// env — значение или def; пустая строка — как не задано: compose передаёт незаданные переменные как ${VAR:-}.
 func env(key, def string) string {
-	if v, ok := os.LookupEnv(key); ok {
+	if v := os.Getenv(key); v != "" {
 		return v
 	}
 	return def
