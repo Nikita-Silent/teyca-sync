@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -146,6 +147,7 @@ func run(args []string, addr string) error {
 	}
 	syncer := &lmsync.Runner{Pool: pool, Listmonk: dispatcher.Listmonk, ListIDs: cfg.ListmonkListIDs, BatchSize: cfg.SyncBatchSize}
 	wctx, stopWorkers := context.WithCancel(ctx)
+	var watchdogFired atomic.Bool
 	var wg sync.WaitGroup
 	consentBeat := beats.Add("consent_sync", cfg.ConsentInterval+30*time.Minute)
 	reconcileBeat := beats.Add("listmonk_reconcile", cfg.ReconcileInterval+30*time.Minute)
@@ -160,7 +162,13 @@ func run(args []string, addr string) error {
 	}()
 	go func() {
 		defer wg.Done()
-		beats.Watchdog(wctx, 30*time.Second, os.Exit)
+		beats.Watchdog(wctx, 30*time.Second, func() {
+			// Сначала штатная остановка: HTTP закрывается, outbox дорабатывает захваченную задачу (≤ opTimeout),
+			// иначе посреди POST бонуса запись журнала ушла бы в needs_review. Если цикл завис намертво — жёсткий выход.
+			watchdogFired.Store(true)
+			time.AfterFunc(watchdogHardExit, func() { os.Exit(1) })
+			stop()
+		})
 	}()
 	go func() {
 		defer wg.Done()
@@ -176,8 +184,16 @@ func run(args []string, addr string) error {
 	defer wg.Wait()     // начатые события дорабатываются в пределах срока события
 	defer stopWorkers() // любой выход из HTTP останавливает воркеры (defer — в обратном порядке)
 
-	return serve(ctx, ln, handler)
+	err = serve(ctx, ln, handler)
+	if watchdogFired.Load() {
+		return diag.Safef("watchdog: silent task, restart") // код 1 — Docker перезапустит
+	}
+	return err
 }
+
+// watchdogHardExit — сколько ждать штатной остановки после срабатывания watchdog: срок задачи outbox
+// (2 мин) и закрытие HTTP (30 с) с запасом.
+const watchdogHardExit = 3 * time.Minute
 
 func serve(ctx context.Context, ln net.Listener, h http.Handler) error {
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
@@ -222,13 +238,16 @@ func parseReplay(args []string) (*replayArgs, error) {
 		return nil, diag.Safef("replay-dead: --event-type must be CREATE, UPDATE or DELETE")
 	}
 	if *since != "" {
-		t, err := time.Parse(time.RFC3339, *since)
-		if err != nil {
-			if t, err = time.ParseInLocation("2006-01-02T15:04:05", *since, time.UTC); err != nil {
-				return nil, diag.Safef("replay-dead: --since must be ISO 8601")
+		// Раскладки datetime.fromisoformat из Python: с зоной, без неё (UTC), с дробью секунд, только дата.
+		for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05.999999999", "2006-01-02 15:04:05.999999999", "2006-01-02"} {
+			if t, err := time.ParseInLocation(layout, *since, time.UTC); err == nil {
+				r.since = &t
+				break
 			}
 		}
-		r.since = &t
+		if r.since == nil {
+			return nil, diag.Safef("replay-dead: --since must be ISO 8601")
+		}
 	}
 	return r, nil
 }
@@ -238,15 +257,27 @@ func (r *replayArgs) run(ctx context.Context, pool *pgxpool.Pool) error {
 	if err != nil {
 		return err
 	}
-	slog.Info("replay_dead_webhook_inbox_plan", "candidates", len(rows))
+	skipped := 0
 	for _, row := range rows {
+		if row.DeletedLater {
+			skipped++
+		}
+	}
+	candidates := len(rows) - skipped
+	slog.Info("replay_dead_webhook_inbox_plan", "candidates", candidates, "skipped_deleted_user", skipped)
+	for _, row := range rows {
+		if row.DeletedLater {
+			slog.Warn("replay_dead_webhook_inbox_skipped_deleted_user", "inbox_id", row.ID, "event_type", row.EventType,
+				"attempts", row.Attempts, "created_at", row.CreatedAt)
+			continue
+		}
 		slog.Info("replay_dead_webhook_inbox_candidate", "inbox_id", row.ID, "event_type", row.EventType,
 			"attempts", row.Attempts, "created_at", row.CreatedAt)
 	}
 	if !r.apply {
-		slog.Info("replay_dead_webhook_inbox_dry_run_complete", "candidates", len(rows))
+		slog.Info("replay_dead_webhook_inbox_dry_run_complete", "candidates", candidates)
 		return nil
 	}
-	slog.Info("replay_dead_webhook_inbox_apply_complete", "candidates", len(rows), "replayed", replayed)
+	slog.Info("replay_dead_webhook_inbox_apply_complete", "candidates", candidates, "replayed", replayed)
 	return nil
 }

@@ -71,6 +71,17 @@ func TestServeBusyPortStartsNoWorkers(t *testing.T) {
 	}
 }
 
+func TestParseReplaySince(t *testing.T) {
+	// --since — как datetime.fromisoformat: без зоны — UTC.
+	for in, want := range map[string]string{"2026-08-28": "2026-08-28T00:00:00Z", "2026-08-28 10:00:00": "2026-08-28T10:00:00Z",
+		"2026-08-28T10:00:00.5": "2026-08-28T10:00:00.5Z", "2026-08-28T10:00:00+03:00": "2026-08-28T07:00:00Z"} {
+		r, err := parseReplay([]string{"--since", in})
+		if err != nil || r.since.UTC().Format(time.RFC3339Nano) != want {
+			t.Fatalf("--since %s: %v %v", in, r, err)
+		}
+	}
+}
+
 // replay-dead: план без --apply ничего не меняет; с --apply в pending уходят только dead-строки
 // под фильтрами --since и --event-type, с чистым счётчиком попыток.
 func TestReplayDead(t *testing.T) {

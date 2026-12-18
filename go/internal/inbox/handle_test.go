@@ -488,7 +488,7 @@ func TestMergeWithOwnerOldSchema(t *testing.T) {
 		t.Fatalf("inbox = %v", got)
 	}
 	if got := e.val(`SELECT (payload->'old_sums')::text || '|' || (payload->>'old_bonus_value') FROM external_call_outbox
-		WHERE dedupe_key = 'merge-finalize:1'`); got != `{"summ": 3150, "visits": 7, "summ_all": 3150, "visits_all": null}|150` {
+		WHERE dedupe_key = 'merge-finalize:1'`); got != `{"summ": 3150, "visits": 7, "summ_all": 3150, "visits_all": 7}|150` {
 		t.Fatalf("merge payload = %v", got)
 	}
 }
