@@ -50,9 +50,10 @@ psql "$PY_URL" -X --csv -t -c "SELECT user_id, coalesce(summ, 0), coalesce(summ_
 Общие переменные обеих версий: `TEYCA_TOKEN=t TEYCA_API_KEY=k LISTMONK_USER=u LISTMONK_PASSWORD=p`, `LISTMONK_LIST_IDS` и `CONSENT_BONUS_AMOUNT` как в проде, `EXPORT_DB_URL` — копия старой БД. Лимиты Teyca поднять, чтобы прогон не растянулся на сутки: `TEYCA_RATE_LIMIT_PER_SECOND=100 …_PER_MINUTE=6000 …_PER_HOUR=360000 …_PER_DAY=8640000`.
 
 ```sh
-# Python: только worker, приём не нужен — события уже в webhook_inbox
+# Python: только worker, приём не нужен — события уже в webhook_inbox. Python пишет логи только в Loki и без
+# LOKI_URL не стартует: URL — заглушка (принимает и выбрасывает), рабочий LOKI_URL из .env не наследовать
 DATABASE_URL="postgresql+asyncpg://…/replay_py" TEYCA_BASE_URL=http://127.0.0.1:18081 LISTMONK_URL=http://127.0.0.1:18082 \
-  uv run python -m app.workers.run_worker
+  LOKI_URL=http://127.0.0.1:18081 LOKI_USERNAME= LOKI_PASSWORD= uv run python -m app.workers.run_worker
 # Go
 DATABASE_URL="$GO_URL" TEYCA_BASE_URL=http://127.0.0.1:18091 LISTMONK_URL=http://127.0.0.1:18092 \
   ./teyca-sync serve
