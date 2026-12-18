@@ -1,10 +1,12 @@
 package inbox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
@@ -239,8 +241,8 @@ func TestEmailConflict(t *testing.T) {
 
 func TestMergeEnqueuedWithoutSummingUsers(t *testing.T) {
 	oldPool, oldURL := freshPool(t, false)
-	if _, err := oldPool.Exec(context.Background(), `CREATE TABLE users (phone text, balance bigint, summ numeric, check_count int);
-		INSERT INTO users VALUES ('+7 (900) 123-45-67', 12345, 1000.50, 4)`); err != nil {
+	if _, err := oldPool.Exec(context.Background(), `CREATE TABLE users (phone text, balance bigint, summ numeric, summ_all text, check_count int);
+		INSERT INTO users VALUES ('+7 (900) 123-45-67', 12345, 1000.50, '+0012.50', 4)`); err != nil {
 		t.Fatal(err)
 	}
 	e := newEnv(t, oldURL)
@@ -250,7 +252,7 @@ func TestMergeEnqueuedWithoutSummingUsers(t *testing.T) {
 		t.Fatalf("users.summ = %v, want Teyca value only (В2)", got)
 	}
 	p := e.val(`SELECT payload::text FROM external_call_outbox WHERE dedupe_key = 'merge-finalize:1'`).(string)
-	for _, want := range []string{`"old_bonus_value": 123`, `"summ": 1000.50`, `"visits": 4`, `"bonus_done": false`, `"merge_key2_value": "merge `} {
+	for _, want := range []string{`"old_bonus_value": 123`, `"summ": 1000.50`, `"summ_all": 12.5`, `"visits": 4`, `"bonus_done": false`, `"merge_key2_value": "merge `} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("merge payload %s lacks %s", p, want)
 		}
@@ -415,5 +417,42 @@ func TestEmailConflictTrimmedAndConditional(t *testing.T) {
 	e.run()
 	if got := e.val(`SELECT (SELECT email IS NULL FROM users WHERE user_id = 3) AND (SELECT email IS NULL FROM listmonk_users WHERE user_id = 3)`); got != true {
 		t.Fatalf("incoming loser email not cleared in both tables")
+	}
+}
+
+// Токен сменился, пока событие ждало: отметка повтора ничего не пишет и логируется как потеря захвата.
+func TestRetryMarkWithLostClaimIsLogged(t *testing.T) {
+	e := newEnv(t, "")
+	ctx := context.Background()
+	conn, err := e.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	tx, _ := conn.Begin(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(1)`); err != nil {
+		t.Fatal(err)
+	}
+	id := e.push("UPDATE", map[string]any{"user_id": 1}, t0, t0)
+	e.exec(`UPDATE webhook_inbox SET attempts = 1 WHERE id = $1`, id)
+	old := eventTimeout
+	eventTimeout = 500 * time.Millisecond
+	defer func() { eventTimeout = old }()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(prev)
+	time.AfterFunc(200*time.Millisecond, func() {
+		_, _ = e.pool.Exec(ctx, `UPDATE webhook_inbox SET locked_by = 'other' WHERE id = $1`, id)
+	})
+	if _, err := e.w.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "webhook_inbox_claim_lost") || strings.Contains(buf.String(), "retry_scheduled") {
+		t.Fatalf("log = %s", buf.String())
+	}
+	if got := e.val(`SELECT status || '/' || attempts || '/' || locked_by FROM webhook_inbox WHERE id = $1`, id); got != "processing/1/other" {
+		t.Fatalf("row = %v", got)
 	}
 }

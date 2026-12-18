@@ -7,17 +7,24 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Nikita-Silent/teyca-sync/go/internal/httpapi"
 )
 
 func TestWebhookPathLikePython(t *testing.T) {
-	for in, want := range map[string]string{"": "/webhook", "  ": "/webhook", "hook": "/hook", " /a/b ": "/a/b"} {
-		if got, err := webhookPath(in); err != nil || got != want {
+	for in, want := range map[string]string{"": "/webhook", "  ": "/webhook", "hook": "/hook", " /a/b ": "/a/b",
+		"/a.b": "/a.b", "/~x/y-z_1": "/~x/y-z_1", "/вебхук": "/вебхук"} {
+		got, err := webhookPath(in)
+		if err != nil || got != want {
 			t.Errorf("%q → %q, %v; want %q", in, got, err, want)
+			continue
 		}
+		httpapi.Handler(httpapi.Options{Webhook: got}) // принятый путь регистрируется без паники
 	}
-	for _, bad := range []string{"/", "/x/", "/{id}", "/a b"} {
-		if _, err := webhookPath(bad); err == nil {
-			t.Errorf("%q must be rejected", bad)
+	for _, bad := range []string{"/", "/x/", "/{id}", "/a b", "/a//b", "//a", "/a/./b", "/a/../b", "/.", "/..", "/a/.."} {
+		_, err := webhookPath(bad)
+		if err == nil || strings.Contains(err.Error(), bad) {
+			t.Errorf("%q: want error without the value, got %v", bad, err)
 		}
 	}
 }
@@ -53,5 +60,13 @@ func TestPythonDSNConnects(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ping: %v", err)
 		}
+	}
+}
+
+func TestConfigErrorsHideValues(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	t.Setenv("WEBHOOK_MAX_BODY_BYTES", "s3cr3t")
+	if _, err := Load(); err == nil || strings.Contains(err.Error(), "s3cr3t") {
+		t.Fatalf("err = %v", err)
 	}
 }

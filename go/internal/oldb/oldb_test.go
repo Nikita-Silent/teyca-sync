@@ -75,24 +75,29 @@ func TestUnsupportedTypeIsError(t *testing.T) {
 		{"summ date", "'2024-01-01'"},
 		{"summ numeric", "'NaN'"},
 		{"summ double precision", "'Infinity'"},
+		{"bonus numeric", "1e30"}, // рубли за пределами точного float64
 	} {
 		r := oldDB(t, "phone text, "+c.ddl, "INSERT INTO users VALUES ('9001112233', "+c.val+")")
-		if _, err := r.Get(context.Background(), ptr("9001112233")); err == nil || !strings.Contains(err.Error(), "summ") {
+		if _, err := r.Get(context.Background(), ptr("9001112233")); err == nil || !strings.Contains(err.Error(), strings.Fields(c.ddl)[0]) {
 			t.Fatalf("%s: want error naming the column, got %v", c.ddl, err)
 		}
 	}
 }
 
 func TestStringNumbersLikePython(t *testing.T) {
-	r := oldDB(t, "phone text, summ text, bonus text, visits text",
-		`INSERT INTO users VALUES ('9001112233', '1/3', '150.5', ' 7 ')`)
+	r := oldDB(t, "phone text, summ text, summ_all text, check_summ text, bonus text, visits text, visits_all text",
+		`INSERT INTO users VALUES ('9001112233', '1/3', ' +0012.50 ', '1_000', '150.5', ' 7 ', '4.0')`)
 	d, err := r.Get(context.Background(), ptr("9001112233"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// float('1/3') в Python — None; int(float('150.5')) // 100 = 1; int(' 7 ') = 7.
-	if d.Summ != nil || d.Bonus == nil || *d.Bonus != 1 || d.Visits == nil || *d.Visits != 7 {
-		t.Fatalf("got summ=%v bonus=%v visits=%v", d.Summ, d.Bonus, d.Visits)
+	// float('1/3') в Python — None; int(float('150.5')) // 100 = 1; int(' 7 ') = 7; int('4.0') — None.
+	if d.Summ != nil || d.Bonus == nil || *d.Bonus != 1 || d.Visits == nil || *d.Visits != 7 || d.VisitsAll != nil {
+		t.Fatalf("got summ=%v bonus=%v visits=%v visits_all=%v", d.Summ, d.Bonus, d.Visits, d.VisitsAll)
+	}
+	// Текст — в каноничное JSON-число.
+	if d.SummAll.String() != "12.5" || d.CheckSumm.String() != "1000" {
+		t.Fatalf("canonical: %v %v", d.SummAll, d.CheckSumm)
 	}
 }
 

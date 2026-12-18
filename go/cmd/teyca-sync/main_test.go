@@ -33,9 +33,20 @@ func TestServeBusyPortStartsNoWorkers(t *testing.T) {
 	u, _ := url.Parse(admin)
 	u.Path = "/" + name
 	t.Setenv("DATABASE_URL", u.String())
+	// migrate не зависит от настроек serve.
+	t.Setenv("WEBHOOK", "/a//b")
+	t.Setenv("EXPORT_DB_URL", "postgresql://u:p@h:notaport/db")
 	if err := run([]string{"migrate"}, ""); err != nil {
 		t.Fatal(err)
 	}
+	if err := run([]string{"serve"}, "127.0.0.1:0"); err == nil || !strings.Contains(err.Error(), "EXPORT_DB_URL") {
+		t.Fatalf("serve with bad config: %v", err)
+	}
+	t.Setenv("EXPORT_DB_URL", "")
+	if err := run([]string{"serve"}, "127.0.0.1:0"); err == nil || !strings.Contains(err.Error(), "WEBHOOK") {
+		t.Fatalf("serve with bad WEBHOOK: %v", err)
+	}
+	t.Setenv("WEBHOOK", "")
 	p, err := pgxpool.New(ctx, u.String())
 	if err != nil {
 		t.Fatal(err)

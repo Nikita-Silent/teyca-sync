@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/pynum"
 )
 
 // Data — история для merge (OldUserData). nil — значения нет (SQL NULL или нечисловая строка).
@@ -146,16 +147,24 @@ func (r *Repo) Get(ctx context.Context, phone *string) (*Data, error) {
 		dst   **int64
 		field string
 	}{{&d.Visits, "visits"}, {&d.VisitsAll, "visits_all"}} {
-		v, err := toRat(pick(f.field))
+		raw := pick(f.field)
+		if str, ok := raw.(string); ok { // int(str) в Python: «4.0» и «4.5» — None
+			if n, ok := pynum.Int(str); ok {
+				*f.dst = &n
+			}
+			continue
+		}
+		v, err := toRat(raw)
 		if err != nil {
 			return nil, diag.Safef("old db %s: %w", f.field, err)
 		}
-		if v != nil && (!v.fromStr || v.rat.IsInt()) { // int("4.5") в Python — None
-			q := new(big.Int).Quo(v.rat.Num(), v.rat.Denom()) // усечение к нулю, как int()
-			if q.IsInt64() {
-				v := q.Int64()
-				*f.dst = &v
+		if v != nil { // числовой тип: усечение к нулю, как int()
+			q := new(big.Int).Quo(v.rat.Num(), v.rat.Denom())
+			if !q.IsInt64() {
+				return nil, diag.Safef("old db %s: out of range", f.field)
 			}
+			n := q.Int64()
+			*f.dst = &n
 		}
 	}
 	bv, err := toRat(pick("bonus"))
@@ -165,7 +174,11 @@ func (r *Repo) Get(ctx context.Context, phone *string) (*Data, error) {
 	if bv != nil { // float("150.5") в Python работает, затем int()
 		// Копейки → рубли: int(value) // 100. Div — евклидово: при делителе 100 это floor, как // в Python.
 		n := new(big.Int).Quo(bv.rat.Num(), bv.rat.Denom())
-		f, _ := new(big.Float).SetInt(new(big.Int).Div(n, big.NewInt(100))).Float64()
+		q := new(big.Int).Div(n, big.NewInt(100))
+		if q.CmpAbs(big.NewInt(1<<53)) > 0 { // дальше float64 неточен, а Inf сорвал бы JSON
+			return nil, diag.Safef("old db bonus: out of range")
+		}
+		f := float64(q.Int64())
 		d.Bonus = &f
 	}
 	return d, nil
@@ -222,15 +235,13 @@ func phoneLast10(phone *string) string {
 
 type ratValue struct {
 	rat     *big.Rat
-	decimal string // точная десятичная запись для payload
-	fromStr bool
+	decimal string // точная каноничная десятичная запись для payload (JSON number)
 }
 
 // toRat переводит значение колонки в точное число. nil — SQL NULL или строка не-число
 // (как None в Python); неизвестный тип и NaN/Infinity — ошибка, а не тихий nil.
 func toRat(v any) (*ratValue, error) {
 	var s string
-	fromStr := false
 	switch x := v.(type) {
 	case nil:
 		return nil, nil
@@ -259,17 +270,18 @@ func toRat(v any) (*ratValue, error) {
 			return nil, err
 		}
 		s = dv.(string)
-	case string:
-		s, fromStr = strings.TrimSpace(x), true
+	case string: // float(str) в Python; не число — None. В payload — каноничная запись («+012.50» → 12.5).
+		r, ok := pynum.Decimal(x)
+		if !ok {
+			return nil, nil
+		}
+		return &ratValue{rat: r, decimal: pynum.Canonical(r)}, nil
 	default:
 		return nil, fmt.Errorf("unsupported column type %T", v)
 	}
 	r, ok := new(big.Rat).SetString(s)
-	if !ok || strings.Contains(s, "/") { // "1/3" Rat понимает, float() в Python — нет
-		if fromStr {
-			return nil, nil
-		}
+	if !ok {
 		return nil, fmt.Errorf("unparsable number")
 	}
-	return &ratValue{rat: r, decimal: s, fromStr: fromStr}, nil
+	return &ratValue{rat: r, decimal: s}, nil
 }

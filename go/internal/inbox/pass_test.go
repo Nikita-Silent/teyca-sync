@@ -52,6 +52,13 @@ func TestParsePass(t *testing.T) {
 		{"user_id exp", `{"user_id":1e3}`, false, func(p Pass) bool { return p.UserID == 1000 }},
 		{"user_id spaced str", `{"user_id":" 12 "}`, false, func(p Pass) bool { return p.UserID == 12 }},
 		{"user_id str float", `{"user_id":"1.0"}`, false, func(p Pass) bool { return p.UserID == 1 }},
+		{"user_id str underscores", `{"user_id":"  +1_2.0 "}`, false, func(p Pass) bool { return p.UserID == 12 }},
+		{"user_id str fraction", `{"user_id":"1.5"}`, true, nil},
+		{"user_id str exp", `{"user_id":"1e3"}`, true, nil},
+		{"user_id str hex", `{"user_id":"0x10"}`, true, nil},
+		{"user_id str ratio", `{"user_id":"2/1"}`, true, nil},
+		{"user_id huge exp", `{"user_id":1e99999}`, true, nil},
+		{"visits str underscores", `{"user_id":1,"visits":"1_000"}`, false, func(p Pass) bool { return *p.Int("visits") == 1000 }},
 		// Python округлил бы до 9007199254740992 (через float) — Go точен (§1.1).
 		{"user_id big float", `{"user_id":9007199254740993.0}`, false, func(p Pass) bool { return p.UserID == 9007199254740993 }},
 		{"visits float int", `{"user_id":1,"visits":12.0}`, false, func(p Pass) bool { return *p.Int("visits") == 12 && p.Attributes()["visits"] == int64(12) }},

@@ -131,11 +131,18 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 	lastError := diag.String(err)
 	mctx, mcancel := context.WithTimeout(context.WithoutCancel(ctx), markTimeout) // срок события мог истечь
 	defer mcancel()
-	_, mErr := pool.Exec(mctx, `UPDATE webhook_inbox SET status = $3, attempts = $4, next_retry_at = $5, last_error = $6,
+	tag, mErr := pool.Exec(mctx, `UPDATE webhook_inbox SET status = $3, attempts = $4, next_retry_at = $5, last_error = $6,
 		locked_at = NULL, locked_by = NULL, updated_at = now()
 		WHERE id = $1 AND status = 'processing' AND locked_by = $2`, c.ID, c.Token, status, attempts, next, lastError)
-	slog.Error("webhook_inbox_retry_scheduled", "inbox_id", c.ID, "attempts", attempts, "status", status, "error", lastError)
-	return true, diag.Stage("mark_retry", mErr)
+	switch {
+	case mErr != nil:
+		return true, diag.Stage("mark_retry", mErr)
+	case tag.RowsAffected() != 1:
+		slog.Warn("webhook_inbox_claim_lost", "inbox_id", c.ID, "error", lastError)
+	default:
+		slog.Error("webhook_inbox_retry_scheduled", "inbox_id", c.ID, "attempts", attempts, "status", status, "error", lastError)
+	}
+	return true, nil
 }
 
 // Insert пишет принятое событие в webhook_inbox; false — source_event_id уже был (повтор доставки).

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/pynum"
 )
 
 // Разбор повторяет нестрогую Python-модель PassData (app/schemas/webhook.py, спека §1.1):
@@ -58,24 +59,14 @@ func ParseEnvelope(body map[string]json.RawMessage) (Envelope, error) {
 	case bool: // pydantic int в нестрогом режиме: true → 1
 		uid, ok2 = boolInt(x), true
 	case json.Number:
-		uid, ok2 = exactInt(x.String())
+		uid, ok2 = pynum.JSONInt(x.String()) // 12.0, 1e3; точно, без float (§1.1)
 	case string:
-		uid, ok2 = exactInt(strings.TrimSpace(x)) // "12", " 12 ", "1.0"
+		uid, ok2 = pynum.PydanticInt(x) // "12", " 12 ", "+1_2.0"; "1.5", "1e3" — нет
 	}
 	if !ok2 {
 		return Envelope{}, invalid("user_id")
 	}
 	return Envelope{Type: typ, UserID: uid, Pass: pass}, nil
-}
-
-// exactInt — целое число в десятичной записи (в том числе 123.0 и 1e3) без потери точности.
-// Python здесь идёт через float и округляет ID больше 2^53; Go так не делает (§1.1).
-func exactInt(s string) (int64, bool) {
-	r, ok := new(big.Rat).SetString(s)
-	if !ok || !r.IsInt() || !r.Num().IsInt64() {
-		return 0, false
-	}
-	return r.Num().Int64(), true
 }
 
 func boolInt(b bool) int64 {
@@ -188,7 +179,7 @@ func ParsePass(env Envelope) (Pass, error) {
 		case bool:
 			v = boolInt(x)
 		case json.Number:
-			if n, ok := exactInt(x.String()); ok {
+			if n, ok := pynum.JSONInt(x.String()); ok {
 				v = n // 12.0 → 12
 			} else {
 				v = pyNumberString(x) // 12.5 → "12.5" (вариант str)
@@ -250,13 +241,13 @@ func (p Pass) Float(k string) *float64 {
 	return nil
 }
 
-// Int — как _to_optional_int: целое или строка с целым («12», « +5 »); «12.0» в строке — nil.
+// Int — как _to_optional_int: целое или строка с целым («12», « +5 », «1_000»); «12.0» в строке — nil.
 func (p Pass) Int(k string) *int64 {
 	switch x := p.scalars[k].(type) {
 	case int64:
 		return &x
 	case string:
-		if n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil {
+		if n, ok := pynum.Int(x); ok {
 			return &n
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -96,7 +97,7 @@ func (o Options) webhook(w http.ResponseWriter, r *http.Request) {
 	}
 	traceID := headerOrRandom(r, "X-Trace-Id")
 	sourceEventID := headerOrRandom(r, "X-Event-Id")
-	log := slog.With("trace_id", traceID, "source_event_id", sourceEventID)
+	log := slog.With("trace_id", logID(traceID), "source_event_id", logID(sourceEventID))
 	if cl, err := strconv.ParseInt(r.Header.Get("Content-Length"), 10, 64); err == nil && cl > o.MaxBodyBytes {
 		log.Warn("webhook_body_too_large", "content_length", cl)
 		fail(w, http.StatusRequestEntityTooLarge, "Payload too large")
@@ -152,6 +153,16 @@ func (o Options) webhook(w http.ResponseWriter, r *http.Request) {
 		log.Info("webhook_duplicate_event")
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+var safeIDRE = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
+// logID — внешний ID для логов: заголовок задаёт клиент, в лог он идёт, только если похож на ID.
+func logID(s string) string {
+	if safeIDRE.MatchString(s) {
+		return s
+	}
+	return "invalid"
 }
 
 func headerOrRandom(r *http.Request, name string) string {

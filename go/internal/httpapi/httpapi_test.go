@@ -140,3 +140,12 @@ func TestInsertSurvivesClientDisconnect(t *testing.T) {
 		t.Fatalf("insert ctx err = %v", insertCtxErr)
 	}
 }
+
+func TestLogIDHidesArbitraryHeaders(t *testing.T) {
+	for in, want := range map[string]string{"ev-1:2.3_A": "ev-1:2.3_A", "a@b.c": "invalid", "x y": "invalid",
+		strings.Repeat("a", 129): "invalid"} {
+		if got := logID(in); got != want {
+			t.Errorf("%q → %q", in, got)
+		}
+	}
+}

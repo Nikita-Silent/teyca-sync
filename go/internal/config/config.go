@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 
@@ -23,15 +24,12 @@ type Config struct {
 	ListmonkListIDs  []int64
 }
 
-// Load читает окружение и проверяет только обязательные переменные (Н8).
+// Load читает настройки serve и проверяет только обязательные переменные (Н8).
 func Load() (Config, error) {
 	c := Config{AuthToken: os.Getenv("WEBHOOK_AUTH_TOKEN")}
 	var err error
-	if c.DatabaseURL, err = dsn("DATABASE_URL"); err != nil {
+	if c.DatabaseURL, err = DatabaseURL(); err != nil {
 		return Config{}, err
-	}
-	if c.DatabaseURL == "" {
-		return Config{}, errors.New("DATABASE_URL is required")
 	}
 	if c.ExportDBURL, err = dsn("EXPORT_DB_URL"); err != nil {
 		return Config{}, err
@@ -39,14 +37,15 @@ func Load() (Config, error) {
 	if c.Webhook, err = webhookPath(os.Getenv("WEBHOOK")); err != nil {
 		return Config{}, err
 	}
+	// Тексты ошибок — имя параметра и причина, без значения (в нём может оказаться секрет).
 	if c.AuthEnabled, err = parseBool(env("WEBHOOK_AUTH_ENABLED", "true")); err != nil {
-		return Config{}, fmt.Errorf("WEBHOOK_AUTH_ENABLED: %w", err)
+		return Config{}, errors.New("WEBHOOK_AUTH_ENABLED: not a boolean")
 	}
 	if c.MaxBodyBytes, err = strconv.ParseInt(env("WEBHOOK_MAX_BODY_BYTES", "1000000"), 10, 64); err != nil {
-		return Config{}, fmt.Errorf("WEBHOOK_MAX_BODY_BYTES: %w", err)
+		return Config{}, errors.New("WEBHOOK_MAX_BODY_BYTES: not an integer")
 	}
 	if c.InboxConcurrency, err = strconv.Atoi(env("WEBHOOK_INBOX_MAX_CONCURRENCY", "4")); err != nil {
-		return Config{}, fmt.Errorf("WEBHOOK_INBOX_MAX_CONCURRENCY: %w", err)
+		return Config{}, errors.New("WEBHOOK_INBOX_MAX_CONCURRENCY: not an integer")
 	}
 	// Как parse_list_ids: нечисловые куски молча пропускаются.
 	for _, part := range strings.Split(os.Getenv("LISTMONK_LIST_IDS"), ",") {
@@ -55,6 +54,15 @@ func Load() (Config, error) {
 		}
 	}
 	return c, nil
+}
+
+// DatabaseURL — единственная настройка migrate: HTTP и старая БД ему не нужны.
+func DatabaseURL() (string, error) {
+	u, err := dsn("DATABASE_URL")
+	if err == nil && u == "" {
+		err = errors.New("DATABASE_URL is required")
+	}
+	return u, err
 }
 
 // dsn читает строку подключения: Python-прод пишет DSN SQLAlchemy (postgresql+asyncpg://),
@@ -85,8 +93,9 @@ func webhookPath(v string) (string, error) {
 	if !strings.HasPrefix(v, "/") {
 		v = "/" + v
 	}
-	if v == "/" || strings.HasSuffix(v, "/") || strings.ContainsAny(v, "{} \t?#%") {
-		return "", fmt.Errorf("WEBHOOK: unsupported path %q", v)
+	// Только каноничный путь: ServeMux отвергает «//», «.» и «..» паникой при регистрации.
+	if v == "/" || path.Clean(v) != v || strings.ContainsAny(v, "{} \t?#%") {
+		return "", errors.New("WEBHOOK: path must be canonical, without {}, spaces, ?, #, %")
 	}
 	return v, nil
 }
@@ -106,5 +115,5 @@ func parseBool(s string) (bool, error) {
 	case "0", "false", "no", "off", "f", "n":
 		return false, nil
 	}
-	return false, fmt.Errorf("invalid bool %q", s)
+	return false, errors.New("invalid bool")
 }

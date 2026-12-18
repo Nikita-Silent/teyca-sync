@@ -36,14 +36,21 @@ func run(args []string, addr string) error {
 	if len(args) != 1 || (args[0] != "migrate" && args[0] != "serve") {
 		return diag.Safef("usage: teyca-sync migrate|serve")
 	}
-	cfg, err := config.Load()
+	// migrate зависит только от DATABASE_URL; настройки HTTP и старой БД проверяет serve.
+	dbURL, err := config.DatabaseURL()
 	if err != nil {
-		return diag.Safe(err) // тексты config не содержат значений DSN и токенов
+		return diag.Safe(err) // тексты config — имя параметра и причина, без значения
+	}
+	var cfg config.Config
+	if args[0] == "serve" {
+		if cfg, err = config.Load(); err != nil {
+			return diag.Safe(err)
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
 		return err
 	}
@@ -57,7 +64,14 @@ func run(args []string, addr string) error {
 		return err
 	}
 
-	// Порт занимается до запуска воркеров: при ошибке bind события не обрабатываются без HTTP.
+	// Маршруты и порт — до запуска воркеров: при ошибке события не обрабатываются без HTTP.
+	handler := httpapi.Handler(httpapi.Options{
+		Webhook: cfg.Webhook, AuthEnabled: cfg.AuthEnabled, AuthToken: cfg.AuthToken, MaxBodyBytes: cfg.MaxBodyBytes,
+		Ping: pool.Ping,
+		Insert: func(ctx context.Context, sourceEventID, eventType string, payload []byte, traceID string) (bool, error) {
+			return inbox.Insert(ctx, pool, sourceEventID, eventType, payload, traceID)
+		},
+	})
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return diag.Safef("listen %s: %w", addr, err)
@@ -78,13 +92,7 @@ func run(args []string, addr string) error {
 	defer wg.Wait()     // начатые события дорабатываются в пределах срока события
 	defer stopWorkers() // любой выход из HTTP останавливает воркеры (defer — в обратном порядке)
 
-	return serve(ctx, ln, httpapi.Handler(httpapi.Options{
-		Webhook: cfg.Webhook, AuthEnabled: cfg.AuthEnabled, AuthToken: cfg.AuthToken, MaxBodyBytes: cfg.MaxBodyBytes,
-		Ping: pool.Ping,
-		Insert: func(ctx context.Context, sourceEventID, eventType string, payload []byte, traceID string) (bool, error) {
-			return inbox.Insert(ctx, pool, sourceEventID, eventType, payload, traceID)
-		},
-	}))
+	return serve(ctx, ln, handler)
 }
 
 func serve(ctx context.Context, ln net.Listener, h http.Handler) error {
