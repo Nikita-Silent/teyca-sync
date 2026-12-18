@@ -12,9 +12,9 @@ See [AGENTS.md](AGENTS.md), [docs/roadmap.md](docs/roadmap.md), and [docs/db-flo
 
 ### Развёртывание в Arcane
 
-1. Projects → Create Project → From Git Repo: этот репозиторий (доступ по SSH-ключу или токену), ветка, compose-файл `compose.yaml`.
-2. Переменные проекта — по `.env.example`. Обязательные: `DATABASE_URL`, `TEYCA_TOKEN`, `TEYCA_API_KEY`, `WEBHOOK_AUTH_TOKEN` (или `WEBHOOK_AUTH_ENABLED=false`); без них контейнер выходит с перечнем недостающих и перезапускается. Для слияний нужен `EXPORT_DB_URL`, для Listmonk — `LISTMONK_*`. `TZ` по умолчанию `Europe/Moscow`. Порт: `TEYCA_SYNC_HTTP_BIND` (по умолчанию `0.0.0.0:8000` — Teyca шлёт webhook прямо на порт; за reverse proxy на этом хосте — `127.0.0.1:8000`).
-3. Build & Deploy. Проверка: лог контейнера (`migration_applied`, затем `serve_started`), `curl -s <хост>:8000/health`.
+1. Projects → Create Project → From Git Repo (Git Sync): этот репозиторий (доступ по SSH-ключу или токену), ветка, compose-файл `compose.yaml`. **Включить Sync Files — синхронизировать весь репозиторий**, а не только compose-файл: по умолчанию Git Sync копирует один `compose.yaml`, а образ собирается из исходников (`build: context: ./go`), без них сборка падает.
+2. Переменные проекта — по `.env.example`. `DATABASE_URL` указывает на целевую базу сервиса; служебная база `postgres` не нужна — миграции и takeover работают только в целевой базе (нужны право подключения к ней и `CREATE` в схеме `public`). Обязательные: `DATABASE_URL`, `TEYCA_TOKEN`, `TEYCA_API_KEY`, `WEBHOOK_AUTH_TOKEN` (или `WEBHOOK_AUTH_ENABLED=false`); без них контейнер выходит с перечнем недостающих и перезапускается. Для слияний нужен `EXPORT_DB_URL`, для Listmonk — `LISTMONK_*`. `TZ` по умолчанию `Europe/Moscow`. Порт: `TEYCA_SYNC_HTTP_BIND` (по умолчанию `0.0.0.0:8000` — Teyca шлёт webhook прямо на порт; за reverse proxy на этом хосте — `127.0.0.1:8000`).
+3. Build & Deploy (сначала сборка образа из синхронизированных файлов, затем запуск). После `git push` — снова Sync, затем Build & Deploy. Проверка: лог контейнера (`migration_applied`, затем `serve_started`), `curl -s <хост>:8000/health`.
 
 Без Arcane, из корня клона: `cp .env.example .env`, заполнить, `docker compose up -d --build`.
 
