@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -39,12 +38,13 @@ type moneyStep struct {
 	// amount — известная заранее сумма (бонус): пишется в строку уже при создании (Н1). nil — станет известна в prepare.
 	amount any
 	// prepare делает всё, что нужно до смены состояния (чтение карты) и возвращает amount.
-	// Слот бюджета на сам денежный вызов резервирует runMoneyStep.
+	// Слоты бюджета на prepare и денежный вызов резервирует runMoneyStep (slots).
 	prepare func(ctx context.Context) (any, error)
 	send    func(ctx context.Context, amount any) error
-	// waitSlot: prepare уже потратил вызов Teyca (GET карты). Слот на денежный вызов ждём в пределах срока
-	// задачи: иначе при одном вызове на окно каждая попытка снова начиналась бы с GET и не доходила до PUT.
-	waitSlot bool
+	// slots — сколько вызовов Teyca резервируется одним разом перед prepare: денежный вызов и вызовы
+	// prepare (суммы: GET карты и PUT — 2). Вместе — значит в одном окне: GET не отбирает слот у PUT,
+	// и при лимите окна не меньше 2 (config) свежее окно всегда даёт прогресс. 0 — один вызов.
+	slots int
 }
 
 // runMoneyStep проводит шаг по протоколу Н1. nil — шаг в done или needs_review (дальше идут
@@ -59,30 +59,20 @@ func (d *Dispatcher) runMoneyStep(ctx context.Context, c claim, s moneyStep) err
 	return diag.Safef("journal %s keeps changing", s.reason)
 }
 
-// slotFits — ожидание слота оставляет на сам вызов не меньше половины оставшегося срока задачи.
-func slotFits(ctx context.Context, wait time.Duration) bool {
-	dl, ok := ctx.Deadline()
-	return ok && 2*wait < time.Until(dl)
-}
-
 func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) error {
 	state, err := d.loadState(ctx, c, s)
 	if err != nil || state != statePending {
 		return err
 	}
-	amount, err := s.prepare(ctx)
-	if err != nil {
-		return err // состояние не менялось, вызова не было
-	}
-	// Слот — как можно ближе к отправке. Окно сменилось, пока ждали блокировок, — запрос не уходит.
-	until, err := d.Budget.Reserve(ctx, 1)
-	var busy *teyca.BusyError
-	for s.waitSlot && errors.As(err, &busy) && slotFits(ctx, busy.RetryAfter) {
-		time.Sleep(busy.RetryAfter)
-		until, err = d.Budget.Reserve(ctx, 1)
-	}
+	// Слоты — перед prepare и денежным вызовом, одним резервом. Окно сменилось, пока шли блокировки и
+	// prepare, — запрос не уходит (until ниже).
+	until, err := d.Budget.Reserve(ctx, max(1, s.slots))
 	if err != nil {
 		return err
+	}
+	amount, err := s.prepare(ctx)
+	if err != nil {
+		return err // состояние не менялось, денежного вызова не было
 	}
 	amountJSON, err := json.Marshal(amount)
 	if err != nil {
@@ -115,7 +105,7 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 	switch {
 	case sendErr != nil: // проверка не удалась — запрос не отправлялся
 		sendErr = errors.Join(errNotSent, sendErr)
-	case !live, !time.Now().Before(until):
+	case !live, !d.Budget.Now().Before(until):
 		sendErr = errNotSent
 	default:
 		sendErr = s.send(ctx, amount)

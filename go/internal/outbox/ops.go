@@ -138,7 +138,7 @@ func (d *Dispatcher) mergeFinalize(ctx context.Context, c claim) error {
 	}
 	if len(old) > 0 {
 		if err := d.runMoneyStep(ctx, c, moneyStep{
-			key: fmt.Sprintf("merge_sums:%d", c.UserID), reason: "merge_sums", waitSlot: true,
+			key: fmt.Sprintf("merge_sums:%d", c.UserID), reason: "merge_sums", slots: 2,
 			prepare: func(ctx context.Context) (any, error) { return d.sumsTarget(ctx, c, old) },
 			send: func(ctx context.Context, target any) error {
 				return d.Teyca.UpdatePass(ctx, c.UserID, target.(map[string]any))
@@ -211,10 +211,7 @@ func (d *Dispatcher) oldSums(ctx context.Context, c claim, phone *string) (map[s
 // sumsTarget читает карту и считает абсолютные значения «Teyca + старая база» точно, без float.
 // Поля нет в ответе — ошибка: без текущего значения PUT затёр бы данные Teyca.
 func (d *Dispatcher) sumsTarget(ctx context.Context, c claim, old map[string]*big.Rat) (any, error) {
-	// GET резервируется здесь, слот PUT — в runMoneyStep перед CAS.
-	if _, err := d.Budget.Reserve(ctx, 1); err != nil {
-		return nil, err
-	}
+	// Слот GET зарезервирован в runMoneyStep вместе со слотом PUT.
 	if err := d.guard(ctx, c); err != nil {
 		return nil, err
 	}
