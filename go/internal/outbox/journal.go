@@ -42,6 +42,9 @@ type moneyStep struct {
 	// Слот бюджета на сам денежный вызов резервирует runMoneyStep.
 	prepare func(ctx context.Context) (any, error)
 	send    func(ctx context.Context, amount any) error
+	// waitSlot: prepare уже потратил вызов Teyca (GET карты). Слот на денежный вызов ждём в пределах срока
+	// задачи: иначе при одном вызове на окно каждая попытка снова начиналась бы с GET и не доходила до PUT.
+	waitSlot bool
 }
 
 // runMoneyStep проводит шаг по протоколу Н1. nil — шаг в done или needs_review (дальше идут
@@ -56,6 +59,12 @@ func (d *Dispatcher) runMoneyStep(ctx context.Context, c claim, s moneyStep) err
 	return diag.Safef("journal %s keeps changing", s.reason)
 }
 
+// slotFits — ожидание слота оставляет на сам вызов не меньше половины оставшегося срока задачи.
+func slotFits(ctx context.Context, wait time.Duration) bool {
+	dl, ok := ctx.Deadline()
+	return ok && 2*wait < time.Until(dl)
+}
+
 func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) error {
 	state, err := d.loadState(ctx, c, s)
 	if err != nil || state != statePending {
@@ -67,6 +76,11 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 	}
 	// Слот — как можно ближе к отправке. Окно сменилось, пока ждали блокировок, — запрос не уходит.
 	until, err := d.Budget.Reserve(ctx, 1)
+	var busy *teyca.BusyError
+	for s.waitSlot && errors.As(err, &busy) && slotFits(ctx, busy.RetryAfter) {
+		time.Sleep(busy.RetryAfter)
+		until, err = d.Budget.Reserve(ctx, 1)
+	}
 	if err != nil {
 		return err
 	}

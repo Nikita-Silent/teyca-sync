@@ -138,7 +138,7 @@ func (d *Dispatcher) mergeFinalize(ctx context.Context, c claim) error {
 	}
 	if len(old) > 0 {
 		if err := d.runMoneyStep(ctx, c, moneyStep{
-			key: fmt.Sprintf("merge_sums:%d", c.UserID), reason: "merge_sums",
+			key: fmt.Sprintf("merge_sums:%d", c.UserID), reason: "merge_sums", waitSlot: true,
 			prepare: func(ctx context.Context) (any, error) { return d.sumsTarget(ctx, c, old) },
 			send: func(ctx context.Context, target any) error {
 				return d.Teyca.UpdatePass(ctx, c.UserID, target.(map[string]any))
