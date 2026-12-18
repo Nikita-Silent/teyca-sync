@@ -779,7 +779,7 @@ func TestBudgetWindowPassedWhileWaitingForLock(t *testing.T) {
 }
 
 // Задача Python без old_sums: суммы берутся из старой БД со схемой владельца — check_sum прибавляется
-// к summ и summ_all, check_count к visits, average_check не переносится (решение владельца).
+// к summ и summ_all, check_count к visits и visits_all, average_check не переносится (решение владельца).
 func TestPythonTaskSumsFromOwnerOldDB(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
@@ -803,7 +803,7 @@ func TestPythonTaskSumsFromOwnerOldDB(t *testing.T) {
 	e.enqueue(OpMergeFinalize, KeyMergeFinalize(1), map[string]any{"bonus_done": false, "key2_done": false,
 		"merge_logged": false, "old_bonus_value": 0, "merge_key2_value": "merge 01.12.2026 10:00"})
 	e.runOnce()
-	if put := e.s.find("PUT", "summ"); put.body != `{"summ":3250,"summ_all":3350,"visits":9}` {
+	if put := e.s.find("PUT", "summ"); put.body != `{"summ":3250,"summ_all":3350,"visits":9,"visits_all":12}` {
 		t.Fatalf("PUT = %+v", put)
 	}
 }
