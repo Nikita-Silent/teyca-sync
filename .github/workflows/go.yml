@@ -14,6 +14,7 @@ permissions:
 jobs:
   check:
     # Только self-hosted раннер (решение владельца). Docker на раннере нужен для service-контейнера.
+    # Репозиторий публичный: граница доверия для PR из форков — настройка репозитория, см. go/README.md.
     runs-on: [self-hosted, linux, x64]
     defaults:
       run:
@@ -42,7 +43,7 @@ jobs:
           version: v2.15.0
           working-directory: go
       - name: deadcode
-        run: go run golang.org/x/tools/cmd/deadcode@v0.54.0 -test ./...
+        run: go run golang.org/x/tools/cmd/deadcode@v0.54.0 ./...
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: test
