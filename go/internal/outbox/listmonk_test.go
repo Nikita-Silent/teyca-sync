@@ -17,12 +17,13 @@ import (
 
 // lmStub — Listmonk: подписчики id → email, журнал запросов «METHOD path».
 type lmStub struct {
-	mu    sync.Mutex
-	subs  map[int64]string
-	next  int64
-	calls []string
-	onGet func() // вызывается на GET (вне блокировки заглушки)
-	onPut func() // вызывается на PUT (вне блокировки заглушки)
+	mu     sync.Mutex
+	subs   map[int64]string
+	next   int64
+	calls  []string
+	onGet  func()           // вызывается на GET (вне блокировки заглушки)
+	onPut  func()           // вызывается на PUT (вне блокировки заглушки)
+	status map[int64]string // статус подписчика, по умолчанию enabled
 }
 
 func (l *lmStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -41,7 +42,11 @@ func (l *lmStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.Unmarshal(body, &in)
 	out := func(id int64) map[string]any {
-		return map[string]any{"id": id, "email": l.subs[id], "status": "enabled", "lists": []map[string]any{{"id": 1}}}
+		st := l.status[id]
+		if st == "" {
+			st = "enabled"
+		}
+		return map[string]any{"id": id, "email": l.subs[id], "status": st, "lists": []map[string]any{{"id": 1}}}
 	}
 	write := func(v any) { _ = json.NewEncoder(w).Encode(map[string]any{"data": v}) }
 	var id int64
@@ -223,6 +228,37 @@ func TestUpsertClaimLostDuringGetNoPut(t *testing.T) {
 	_, _ = e.d.RunOnce(context.Background())
 	if e.lm.count("PUT ") != 0 || e.lm.count("POST ") != 0 {
 		t.Fatalf("listmonk = %v", e.lm.calls)
+	}
+}
+
+// Сверка привязала заблокированного подписчика и поставила blocked; следующий CRM UPDATE (upsert) решение
+// не отменяет: ни бонуса, ни key1=confirmed, маппинг остаётся blocked и проверенным.
+func TestUpsertBlockedSubscriberKeepsBlock(t *testing.T) {
+	e := newEnv(t)
+	e.lm.subs[9] = "a@ok.test"
+	e.lm.status = map[int64]string{9: "blocklisted"}
+	e.exec(`INSERT INTO listmonk_users (user_id, subscriber_id, email, status, consent_pending, consent_checked_at)
+		VALUES (1, 9, 'a@ok.test', 'blocked', false, now())`)
+	e.enqueue(OpTeycaBlockConsent, "consent-block:1", map[string]any{"status": "blocked"})
+	e.runOnce() // key1=blocked
+	e.upsert(map[string]any{"subscriber_id": 9})
+	e.runOnce()
+	if e.s.count("POST", "") != 0 || e.s.find("PUT", "key1").body != `{"key1":"blocked"}` || e.s.count("PUT", "") != 1 {
+		t.Fatalf("teyca = %+v", e.s.calls)
+	}
+	if got := e.val(`SELECT status || ':' || consent_pending FROM listmonk_users WHERE user_id = 1`); got != "blocked:false" {
+		t.Fatalf("mapping = %v", got)
+	}
+	if got := e.val(`SELECT string_agg(status, ',') FROM external_call_outbox`); got != "done,done" {
+		t.Fatalf("tasks = %v", got)
+	}
+	// Первая привязка заблокированного подписчика через upsert: блокировка ставится, бонуса нет.
+	e2 := newEnv(t)
+	e2.lm.status = map[int64]string{501: "blocklisted"}
+	e2.upsert(nil)
+	e2.runOnce()
+	if got := e2.val(`SELECT count(*) FROM external_call_outbox WHERE dedupe_key = 'consent-block:1'`); got != int64(1) || e2.s.count("POST", "") != 0 {
+		t.Fatalf("block task = %v, teyca = %+v", got, e2.s.calls)
 	}
 }
 

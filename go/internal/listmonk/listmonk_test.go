@@ -306,3 +306,17 @@ func TestDelete(t *testing.T) {
 		t.Fatal("404 accepted")
 	}
 }
+
+// Тело больше предела — явная ошибка, а не «invalid JSON» на обрезке.
+func TestResponseTooLarge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"total":1,"results":[],"x":"`))
+		_, _ = w.Write([]byte(strings.Repeat("a", maxBody)))
+		_, _ = w.Write([]byte(`"}}`))
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, User: "api", Password: "pw", HTTP: &http.Client{Timeout: 5 * time.Second}}
+	if _, err := c.Existing(context.Background(), []int64{1}); err == nil || !strings.Contains(err.Error(), "response too large") {
+		t.Fatalf("err = %v", err)
+	}
+}

@@ -126,14 +126,24 @@ func (d *Dispatcher) listmonkUpsert(ctx context.Context, c claim) error {
 			dup = diag.Safef("listmonk_users: subscriber_id is mapped to another user")
 			return nil
 		}
+		// Заблокированный подписчик (статус или подписка в целевом списке): решение «blocked» не сбрасывается,
+		// бонуса и key1=confirmed нет, блокировка в Teyca — той же транзакцией (как consent-sync и сверка).
+		status := st.Status
+		if st.Blocked {
+			status = "blocked"
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO listmonk_users (user_id, subscriber_id, email, status, list_ids, attributes,
-				consent_pending, created_at, updated_at)
-			VALUES ($1, $2, NULLIF($3, ''), $4, $5, $6, true, now(), now())
+				consent_pending, consent_checked_at, created_at, updated_at)
+			VALUES ($1, $2, NULLIF($3, ''), $4, $5, $6, NOT $7, CASE WHEN $7 THEN now() END, now(), now())
 			ON CONFLICT (user_id) DO UPDATE SET subscriber_id = EXCLUDED.subscriber_id, email = EXCLUDED.email,
 				status = EXCLUDED.status, list_ids = EXCLUDED.list_ids, attributes = EXCLUDED.attributes,
-				consent_pending = true, updated_at = now()`,
-			c.UserID, st.ID, email, st.Status, strings.Join(lists, ","), string(attrJSON)); err != nil {
+				consent_pending = EXCLUDED.consent_pending,
+				consent_checked_at = coalesce(EXCLUDED.consent_checked_at, listmonk_users.consent_checked_at), updated_at = now()`,
+			c.UserID, st.ID, email, status, strings.Join(lists, ","), string(attrJSON), st.Blocked); err != nil {
 			return err
+		}
+		if st.Blocked {
+			return EnqueueConsentBlock(ctx, tx, "listmonk-upsert", c.UserID, st.ID)
 		}
 		mapped = true
 		return nil
