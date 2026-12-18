@@ -30,32 +30,46 @@ func (d *Dispatcher) block(ctx context.Context, c claim) error {
 	if err := d.sendKeyIfChanged(ctx, c, "key1", status); err != nil {
 		return err
 	}
-	if _, err := d.Pool.Exec(ctx, `UPDATE listmonk_users SET consent_pending = false, consent_checked_at = now(),
-		status = $2, updated_at = now() WHERE user_id = $1`, c.UserID, status); err != nil {
+	return d.complete(ctx, c, nil, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE listmonk_users SET consent_pending = false, consent_checked_at = now(),
+			status = $2, updated_at = now() WHERE user_id = $1`, c.UserID, status)
 		return err
-	}
-	return d.finish(ctx, c, nil)
+	})
 }
 
 // emailRepair — teyca_email_repair_sync: победителю key6=bugs, проигравшему (c.UserID) email=null,
 // key6=bugs и, если нужно, key1="bad email".
 func (d *Dispatcher) emailRepair(ctx context.Context, c claim) error {
-	repairID, ok1 := payloadInt(c.Payload, "repair_id")
-	winner, ok2 := payloadInt(c.Payload, "winner_user_id")
+	repairID, ok1, err1 := payloadInt(c.Payload, "repair_id")
+	winner, ok2, err2 := payloadInt(c.Payload, "winner_user_id")
+	if err := errors.Join(err1, err2); err != nil {
+		return err
+	}
 	if !ok1 || !ok2 {
 		return diag.Safef("email_repair_sync payload missing repair_id/winner_user_id")
 	}
+	sub, hasSub, err := payloadInt(c.Payload, "winner_subscriber_id")
+	if err != nil {
+		return err
+	}
 	var loserEmail, repairEmail *string
-	err := d.Pool.QueryRow(ctx, `SELECT u.email, r.normalized_email FROM users u
+	err = d.Pool.QueryRow(ctx, `SELECT u.email, r.normalized_email FROM users u
 		LEFT JOIN email_repair_log r ON r.id = $2 WHERE u.user_id = $1`, c.UserID, repairID).Scan(&loserEmail, &repairEmail)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
 	if err == nil {
-		if err := d.callTeyca(ctx, c, func() error {
-			return d.Teyca.UpdatePass(ctx, winner, map[string]any{"key6": "bugs"})
-		}); err != nil {
-			return err
+		// Шаг победителя сохраняется в задаче: при бюджете в один вызов на окно повтор не начнёт заново.
+		if !payloadBool(c.Payload, "winner_done") {
+			if err := d.callTeyca(ctx, c, func() error {
+				return d.Teyca.UpdatePass(ctx, winner, map[string]any{"key6": "bugs"})
+			}); err != nil {
+				return err
+			}
+			c.Payload["winner_done"] = true
+			if err := d.saveProgress(ctx, c); err != nil {
+				return err
+			}
 		}
 		fields := map[string]any{"key6": "bugs"}
 		// Исправление (§1.4): у проигравшего уже другой email — не стираем его и не ставим bad email.
@@ -71,15 +85,15 @@ func (d *Dispatcher) emailRepair(ctx context.Context, c claim) error {
 		}
 	}
 	var subArg *int64
-	if sub, ok := payloadInt(c.Payload, "winner_subscriber_id"); ok {
+	if hasSub {
 		subArg = &sub
 	}
-	if _, err := d.Pool.Exec(ctx, `UPDATE email_repair_log SET status = 'teyca_synced', winner_user_id = $2,
-		winner_subscriber_id = $3, processed_at = now(), next_retry_at = NULL, error_text = NULL, updated_at = now()
-		WHERE id = $1`, repairID, winner, subArg); err != nil {
+	return d.complete(ctx, c, nil, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE email_repair_log SET status = 'teyca_synced', winner_user_id = $2,
+			winner_subscriber_id = $3, processed_at = now(), next_retry_at = NULL, error_text = NULL, updated_at = now()
+			WHERE id = $1`, repairID, winner, subArg)
 		return err
-	}
-	return d.finish(ctx, c, nil)
+	})
 }
 
 // mergeFinalize — бонус → суммы (Н5) → key2 → merge_log. Флаги шагов в payload — как у Python.
@@ -101,10 +115,15 @@ func (d *Dispatcher) mergeFinalize(ctx context.Context, c claim) error {
 		return err
 	}
 
-	if bonus, ok := payloadNumber(c.Payload, "old_bonus_value"); ok && bonus.Sign() > 0 {
+	bonus, hasBonus, err := payloadNumber(c.Payload, "old_bonus_value")
+	if err != nil {
+		return err // повреждённая задача не закрывается как выполненная
+	}
+	if hasBonus && bonus.Sign() > 0 {
+		amount := json.Number(pynum.Canonical(bonus))
 		if err := d.runMoneyStep(ctx, c, moneyStep{
-			key: fmt.Sprintf("merge:%d", c.UserID), reason: "merge_old_db", pythonFlag: true,
-			prepare: func(ctx context.Context) (any, error) { return c.Payload["old_bonus_value"], d.Budget.Reserve(ctx) },
+			key: fmt.Sprintf("merge:%d", c.UserID), reason: "merge_old_db", pythonFlag: true, amount: amount,
+			prepare: func(ctx context.Context) (any, error) { return amount, d.Budget.Reserve(ctx, 1) },
 			send: func(ctx context.Context, _ any) error {
 				return d.Teyca.AccrueBonus(ctx, c.UserID, pyFloat(bonus))
 			},
@@ -142,13 +161,13 @@ func (d *Dispatcher) mergeFinalize(ctx context.Context, c claim) error {
 	if srcType == "" {
 		srcType = "UPDATE"
 	}
-	if _, err := d.Pool.Exec(ctx, `INSERT INTO merge_log (user_id, merged_at, source_event_type, source_event_id, trace_id, merge_version)
-		SELECT $1, now(), $2, $3, $4, 1 WHERE NOT EXISTS (SELECT 1 FROM merge_log WHERE user_id = $1)`,
-		c.UserID, srcType, c.SourceEvent, c.TraceID); err != nil {
-		return err
-	}
 	c.Payload["merge_logged"] = true
-	return d.finish(ctx, c, c.Payload)
+	return d.complete(ctx, c, c.Payload, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO merge_log (user_id, merged_at, source_event_type, source_event_id, trace_id, merge_version)
+			SELECT $1, now(), $2, $3, $4, 1 WHERE NOT EXISTS (SELECT 1 FROM merge_log WHERE user_id = $1)`,
+			c.UserID, srcType, c.SourceEvent, c.TraceID)
+		return err
+	})
 }
 
 // sumFields — накопительные поля, которые складываются при слиянии (Н5). visits* — целые.
@@ -160,7 +179,11 @@ func (d *Dispatcher) oldSums(ctx context.Context, c claim, phone *string) (map[s
 	out := map[string]*big.Rat{}
 	if raw, ok := c.Payload["old_sums"].(map[string]any); ok {
 		for _, f := range sumFields {
-			if v, ok := payloadNumber(raw, f); ok && v.Sign() != 0 {
+			v, ok, err := payloadNumber(raw, f)
+			if err != nil {
+				return nil, err
+			}
+			if ok && v.Sign() != 0 {
 				out[f] = v
 			}
 		}
@@ -188,10 +211,11 @@ func (d *Dispatcher) oldSums(ctx context.Context, c claim, phone *string) (map[s
 // sumsTarget читает карту и считает абсолютные значения «Teyca + старая база» точно, без float.
 // Поля нет в ответе — ошибка: без текущего значения PUT затёр бы данные Teyca.
 func (d *Dispatcher) sumsTarget(ctx context.Context, c claim, old map[string]*big.Rat) (any, error) {
-	if err := d.Budget.Reserve(ctx); err != nil {
+	// GET и PUT резервируются вместе: иначе при одном вызове на окно GET съедал бы слот каждый раз.
+	if err := d.Budget.Reserve(ctx, 2); err != nil {
 		return nil, err
 	}
-	if err := d.guard(ctx, nil, c); err != nil {
+	if err := d.guard(ctx, c); err != nil {
 		return nil, err
 	}
 	body, err := d.Teyca.GetPass(ctx, c.UserID)
@@ -223,7 +247,7 @@ func (d *Dispatcher) sumsTarget(ctx context.Context, c claim, old map[string]*bi
 		}
 		target[f] = json.Number(pynum.Canonical(sum))
 	}
-	return target, d.Budget.Reserve(ctx) // резерв на сам PUT
+	return target, nil
 }
 
 // cardNumber — число карты: JSON-число, строка с числом, null или пустая строка (= 0).

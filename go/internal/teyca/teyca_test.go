@@ -38,3 +38,44 @@ func TestNotSentOnlyWhenRequestNotWritten(t *testing.T) {
 		}
 	}
 }
+
+// Повторяемы только ошибки до записи запроса: DNS, dial, TLS. Остальное — исход неизвестен.
+func TestPreSendClassification(t *testing.T) {
+	for _, tc := range []struct {
+		err     error
+		class   string
+		notSent bool
+	}{
+		{&net.DNSError{Err: "no such host"}, "dns", true},
+		{&net.OpError{Op: "dial", Err: errors.New("refused")}, "dial", true},
+		{&net.OpError{Op: "read", Err: errors.New("reset")}, "other", false},
+		{context.DeadlineExceeded, "timeout", false},
+		{context.Canceled, "canceled", false},
+		{io.ErrUnexpectedEOF, "other", false},
+	} {
+		if class, notSent := preSend(tc.err); class != tc.class || notSent != tc.notSent {
+			t.Errorf("%v: got %s/%v", tc.err, class, notSent)
+		}
+	}
+}
+
+// Редирект не исполняется и в текст ошибки не попадают ни Location, ни тело ответа.
+func TestRedirectNotFollowedNoLeak(t *testing.T) {
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n++
+		w.Header().Set("Location", "/v1/secret-location/x")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+		_, _ = io.WriteString(w, "body-secret")
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, Token: "tok", HTTP: &http.Client{Timeout: 5 * time.Second}}
+	err := c.AccrueBonus(context.Background(), 1, "1.0")
+	var te *Error
+	if !errors.As(err, &te) || te.NotSent || n != 1 {
+		t.Fatalf("err = %v, requests = %d", err, n)
+	}
+	if s := err.Error(); strings.Contains(s, "secret") || s != "teyca accrue_bonuses: status 307" {
+		t.Fatalf("error text = %q", s)
+	}
+}

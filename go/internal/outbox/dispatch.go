@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"math/big"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/pynum"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/teyca"
 )
 
@@ -193,16 +195,10 @@ func (d *Dispatcher) releaseStale(ctx context.Context) error {
 }
 
 // guard перепроверяет токен перед внешним вызовом (Н2).
-func (d *Dispatcher) guard(ctx context.Context, q pgx.Tx, c claim) error {
+func (d *Dispatcher) guard(ctx context.Context, c claim) error {
 	var ok bool
-	var err error
-	const sql = `SELECT EXISTS(SELECT 1 FROM external_call_outbox WHERE id = $1 AND status = 'processing' AND locked_by = $2)`
-	if q != nil {
-		err = q.QueryRow(ctx, sql, c.ID, c.Token).Scan(&ok)
-	} else {
-		err = d.Pool.QueryRow(ctx, sql, c.ID, c.Token).Scan(&ok)
-	}
-	if err != nil {
+	if err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM external_call_outbox
+		WHERE id = $1 AND status = 'processing' AND locked_by = $2)`, c.ID, c.Token).Scan(&ok); err != nil {
 		return err
 	}
 	if !ok {
@@ -211,21 +207,62 @@ func (d *Dispatcher) guard(ctx context.Context, q pgx.Tx, c claim) error {
 	return nil
 }
 
-// finish закрывает задачу с токеном; payload nil — не менять.
-func (d *Dispatcher) finish(ctx context.Context, c claim, payload map[string]any) error {
-	tag, err := d.Pool.Exec(ctx, `UPDATE external_call_outbox SET status = 'done', locked_at = NULL, locked_by = NULL,
-		last_error = NULL, next_retry_at = NULL, processed_at = now(), updated_at = now(), payload = coalesce($3, payload)
-		WHERE id = $1 AND status = 'processing' AND locked_by = $2`, c.ID, c.Token, payload)
-	if err == nil && tag.RowsAffected() != 1 {
-		return errClaimLost
+// fenced — запись результатов в транзакции, которая держит строку задачи (FOR UPDATE) по токену
+// захвата: если захват потерян, ничего не пишется (Н2). fn получает актуальный payload задачи.
+func (d *Dispatcher) fenced(ctx context.Context, c claim, fn func(tx pgx.Tx, payload map[string]any) error) error {
+	return pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
+		var raw []byte
+		err := tx.QueryRow(ctx, `SELECT coalesce(payload, '{}') FROM external_call_outbox
+			WHERE id = $1 AND status = 'processing' AND locked_by = $2 FOR UPDATE`, c.ID, c.Token).Scan(&raw)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errClaimLost
+		}
+		if err != nil {
+			return err
+		}
+		var p map[string]any
+		if err := decodePayload(raw, &p); err != nil {
+			return diag.Safef("payload is not a JSON object")
+		}
+		return fn(tx, p)
+	})
+}
+
+// complete — побочные записи и закрытие задачи одной транзакцией под захватом; payload nil — не менять.
+func (d *Dispatcher) complete(ctx context.Context, c claim, payload map[string]any, side func(tx pgx.Tx) error) error {
+	var enc any
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return diag.Safef("payload encode failed")
+		}
+		enc = string(b)
 	}
-	return err
+	return d.fenced(ctx, c, func(tx pgx.Tx, _ map[string]any) error {
+		if side != nil {
+			if err := side(tx); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(ctx, `UPDATE external_call_outbox SET status = 'done', locked_at = NULL, locked_by = NULL,
+			last_error = NULL, next_retry_at = NULL, processed_at = now(), updated_at = now(), payload = coalesce($2::jsonb, payload)
+			WHERE id = $1`, c.ID, enc)
+		return err
+	})
+}
+
+func (d *Dispatcher) finish(ctx context.Context, c claim, payload map[string]any) error {
+	return d.complete(ctx, c, payload, nil)
 }
 
 // saveProgress сохраняет флаги шагов в payload задачи (Python читает их при откате).
 func (d *Dispatcher) saveProgress(ctx context.Context, c claim) error {
+	b, err := json.Marshal(c.Payload)
+	if err != nil {
+		return diag.Safef("payload encode failed")
+	}
 	tag, err := d.Pool.Exec(ctx, `UPDATE external_call_outbox SET payload = $3, updated_at = now()
-		WHERE id = $1 AND status = 'processing' AND locked_by = $2`, c.ID, c.Token, c.Payload)
+		WHERE id = $1 AND status = 'processing' AND locked_by = $2`, c.ID, c.Token, string(b))
 	if err == nil && tag.RowsAffected() != 1 {
 		return errClaimLost
 	}
@@ -234,16 +271,17 @@ func (d *Dispatcher) saveProgress(ctx context.Context, c claim) error {
 
 // callTeyca: резерв бюджета → проверка токена → вызов. Для идемпотентных PUT ошибка — обычный повтор.
 func (d *Dispatcher) callTeyca(ctx context.Context, c claim, call func() error) error {
-	if err := d.Budget.Reserve(ctx); err != nil {
+	if err := d.Budget.Reserve(ctx, 1); err != nil {
 		return err
 	}
-	if err := d.guard(ctx, nil, c); err != nil {
+	if err := d.guard(ctx, c); err != nil {
 		return err
 	}
 	return call()
 }
 
 // sendKeyIfChanged: PUT key1/key2 только если такое значение ещё не отправлялось (users.teyca_keyN_sent).
+// Отметка «отправлено» пишется под захватом; при потере захвата повтор PUT того же значения безвреден.
 func (d *Dispatcher) sendKeyIfChanged(ctx context.Context, c claim, key, value string) error {
 	col := map[string]string{"key1": "teyca_key1_sent", "key2": "teyca_key2_sent"}[key]
 	var last *string
@@ -257,8 +295,10 @@ func (d *Dispatcher) sendKeyIfChanged(ctx context.Context, c claim, key, value s
 	if err := d.callTeyca(ctx, c, func() error { return d.Teyca.UpdatePass(ctx, c.UserID, map[string]any{key: value}) }); err != nil {
 		return err
 	}
-	_, err = d.Pool.Exec(ctx, `UPDATE users SET `+col+` = $2, updated_at = now() WHERE user_id = $1`, c.UserID, value)
-	return err
+	return d.fenced(ctx, c, func(tx pgx.Tx, _ map[string]any) error {
+		_, err := tx.Exec(ctx, `UPDATE users SET `+col+` = $2, updated_at = now() WHERE user_id = $1`, c.UserID, value)
+		return err
+	})
 }
 
 func (d *Dispatcher) userExists(ctx context.Context, userID int64) (bool, error) {
@@ -285,20 +325,51 @@ func decodePayload(raw []byte, dst *map[string]any) error {
 	return nil
 }
 
-func payloadNumber(p map[string]any, key string) (*big.Rat, bool) {
-	n, ok := p[key].(json.Number)
-	if !ok {
-		return nil, false
+// payloadNumber — число из payload: JSON-число или строка с числом (Python читает оба, _payload_optional_float).
+// ok=false — значения нет (ключа нет или null); ошибка — значение есть, но не число.
+func payloadNumber(p map[string]any, key string) (*big.Rat, bool, error) {
+	var s string
+	switch v := p[key].(type) {
+	case nil:
+		return nil, false, nil
+	case json.Number:
+		s = v.String()
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return nil, false, nil
+		}
+		r, ok, err := pynum.Decimal(v)
+		if err != nil || !ok {
+			return nil, false, diag.Safef("payload %s is not a number", key)
+		}
+		return r, true, nil
+	default:
+		return nil, false, diag.Safef("payload %s is not a number", key)
 	}
-	return new(big.Rat).SetString(n.String())
+	r, ok := new(big.Rat).SetString(s)
+	if !ok {
+		return nil, false, diag.Safef("payload %s is not a number", key)
+	}
+	return r, true, nil
 }
 
-func payloadInt(p map[string]any, key string) (int64, bool) {
-	r, ok := payloadNumber(p, key)
-	if !ok || !r.IsInt() || !r.Num().IsInt64() {
-		return 0, false
+// payloadInt — целый ID: JSON-число или строка из цифр (_payload_optional_int), в диапазоне int64.
+func payloadInt(p map[string]any, key string) (int64, bool, error) {
+	var n int64
+	var ok bool
+	switch v := p[key].(type) {
+	case nil:
+		return 0, false, nil
+	case json.Number:
+		n, ok = pynum.JSONInt(v.String())
+	case string:
+		n, ok = pynum.Int(v)
+		ok = ok && n >= 0 && !strings.ContainsAny(v, "+-_") // isdigit(): только цифры
 	}
-	return r.Num().Int64(), true
+	if !ok {
+		return 0, false, diag.Safef("payload %s is not an integer id", key)
+	}
+	return n, true, nil
 }
 
 func payloadBool(p map[string]any, key string) bool {

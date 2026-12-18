@@ -279,7 +279,8 @@ func TestBonusNotSentReturnsPendingInBothRecords(t *testing.T) {
 	e.merge(150.0, map[string]any{})
 	e.runOnce()
 	if got := e.val(`SELECT (SELECT payload->>'state' || '/' || (payload->>'bonus_done') FROM bonus_accrual_log) || '|' ||
-		(SELECT status || '/' || (payload->>'bonus_done') FROM external_call_outbox)`); got != "pending/false|failed/false" {
+		(SELECT status || '/' || (payload->>'bonus_done') FROM external_call_outbox) || '|' ||
+		(SELECT payload->>'amount' FROM bonus_accrual_log)`); got != "pending/false|failed/false|150" {
 		t.Fatalf("records = %v", got)
 	}
 	tr.fail = false
@@ -453,27 +454,33 @@ func TestSumsMissingFieldIsError(t *testing.T) {
 	}
 }
 
-// Бюджет занят посреди задачи: отложить с расходом попытки, бонус не повторяется.
-func TestBudgetBusyDefers(t *testing.T) {
+// Бюджет 2 вызова в секунду: бонус (1) и суммы (GET+PUT, 2) не помещаются в одно окно.
+// Суммы резервируют оба вызова сразу, поэтому каждое окно даёт прогресс, а бонус не повторяется.
+func TestBudgetTwoPerWindowMakesProgress(t *testing.T) {
 	e := newEnv(t)
-	e.d.Budget.Limits = teyca.Limits{1, 100, 100, 100}
-	e.merge(150.0, map[string]any{})
-	e.runOnce() // резерв на POST есть, на PUT key2 — нет
+	e.d.Budget.Limits = teyca.Limits{2, 100, 100, 100}
+	e.s.card = `{"visits":1}`
+	e.merge(150.0, map[string]any{"visits": 3})
+	e.runOnce() // POST бонуса; на GET+PUT слотов не хватает
 	if got := e.val(`SELECT status || '/' || attempts || '/' || (next_retry_at > now()) FROM external_call_outbox`); got != "pending/1/true" {
 		t.Fatalf("task = %v", got)
 	}
-	if got := e.state("merge:1"); got != stateDone {
-		t.Fatalf("state = %s", got)
+	if e.state("merge:1") != stateDone || e.s.count("GET", "") != 0 {
+		t.Fatalf("state = %s, GET = %d", e.state("merge:1"), e.s.count("GET", ""))
 	}
-	time.Sleep(1100 * time.Millisecond)
-	e.exec(`UPDATE external_call_outbox SET next_retry_at = NULL`)
-	e.runOnce()
-	if n := e.s.count("POST", "/bonuses"); n != 1 || e.val(`SELECT status FROM external_call_outbox`) != "done" {
-		t.Fatalf("POST = %d", n)
+	for i := 0; e.val(`SELECT status FROM external_call_outbox`) != "done"; i++ {
+		if i > 3 {
+			t.Fatal("no progress")
+		}
+		time.Sleep(1100 * time.Millisecond)
+		e.exec(`UPDATE external_call_outbox SET next_retry_at = NULL`)
+		e.runOnce()
+	}
+	if e.s.count("POST", "/bonuses") != 1 || e.s.count("GET", "") != 1 || e.s.find("PUT", "visits").body != `{"visits":4}` {
+		t.Fatalf("calls = %+v", e.s.calls)
 	}
 	// Пустой бюджет: задачи не захватываются.
 	e.d.Budget.Limits = teyca.Limits{0, 0, 0, 0}
-	e.merge(1.0, map[string]any{}) // ключ тот же — задача не появится; проверяем только захват
 	if worked, err := e.d.RunOnce(context.Background()); worked || err != nil {
 		t.Fatalf("RunOnce with empty budget = %v, %v", worked, err)
 	}
@@ -496,7 +503,133 @@ func TestCASBlocksConcurrentSend(t *testing.T) {
 		},
 		send: func(context.Context, any) error { sent = true; return nil },
 	})
-	if !errors.Is(err, errClaimLost) || sent {
-		t.Fatalf("err = %v, sent = %v", err, sent)
+	// Захват наш, журнал сменили: перечитать и продолжить с его состояния — sending без своей попытки → разбор.
+	if err != nil || sent || e.state("merge:1") != stateNeedsReview {
+		t.Fatalf("err = %v, sent = %v, state = %s", err, sent, e.state("merge:1"))
+	}
+}
+
+// P1: Go → Python → Go. Go оставил журнал в pending, Python начислил и упал на key2:
+// флаг в задаче сверяется до POST, второго начисления нет.
+func TestPythonBonusAfterGoPendingNoRepost(t *testing.T) {
+	e := newEnv(t)
+	e.merge(150.0, map[string]any{})
+	e.exec(`INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
+		VALUES (1, 'merge_old_db', 'merge:1', 'pending', '{"state":"pending","bonus_done":false,"amount":150}', now(), now())`)
+	e.exec(`UPDATE external_call_outbox SET payload = payload || '{"bonus_done":true,"key2_done":false}'`)
+	e.runOnce()
+	if n := e.s.count("POST", "/bonuses"); n != 0 {
+		t.Fatalf("POST count = %d", n)
+	}
+	if got := e.val(`SELECT payload->>'state' || '/' || (payload->>'resolution') FROM bonus_accrual_log`); got != "done/python_bonus_done" {
+		t.Fatalf("journal = %v", got)
+	}
+	if e.s.find("PUT", "key2").body == "" || e.val(`SELECT status FROM external_call_outbox`) != "done" {
+		t.Fatalf("key2/merge not finished: %+v", e.s.calls)
+	}
+}
+
+// P1: редирект на POST не исполняется: ровно один сетевой вызов, исход 3xx — на разбор.
+func TestBonusRedirectNotFollowed(t *testing.T) {
+	for _, code := range []int{http.StatusTemporaryRedirect, http.StatusFound} {
+		e := newEnv(t)
+		e.s.handle = func(w http.ResponseWriter, r *http.Request, c call) bool {
+			if r.Method == http.MethodPost {
+				http.Redirect(w, r, r.URL.String(), code)
+				return true
+			}
+			return false
+		}
+		e.merge(150.0, map[string]any{})
+		e.runOnce()
+		if e.s.count("POST", "/bonuses") != 1 || e.s.count("GET", "") != 0 || e.state("merge:1") != stateNeedsReview {
+			t.Fatalf("%d: calls = %+v, state = %s", code, e.s.calls, e.state("merge:1"))
+		}
+	}
+}
+
+// P2: захват сменился во время POST. Исход денег записывается в журнал (это правда о деньгах),
+// а служебные записи и закрытие задачи — нет.
+func TestClaimLostDuringPost(t *testing.T) {
+	e := newEnv(t)
+	e.s.handle = func(w http.ResponseWriter, r *http.Request, c call) bool {
+		if r.Method == http.MethodPost {
+			_, _ = e.pool.Exec(context.Background(), `UPDATE external_call_outbox SET locked_by = 'other'`)
+		}
+		return false
+	}
+	e.merge(150.0, map[string]any{})
+	e.runOnce()
+	if got := e.state("merge:1"); got != stateDone {
+		t.Fatalf("state = %s", got)
+	}
+	if got := e.val(`SELECT status || '/' || locked_by || '/' || (SELECT count(*) FROM merge_log) || '/' ||
+		(SELECT coalesce(teyca_key2_sent, '-') FROM users) FROM external_call_outbox`); got != "processing/other/0/-" {
+		t.Fatalf("row = %v", got)
+	}
+}
+
+// P2: запрос не ушёл, но захват потерян: флаг задачи не вернуть — запись на разбор, а не pending.
+func TestNotSentWithLostClaimGoesToReview(t *testing.T) {
+	e := newEnv(t)
+	e.d.Teyca.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		_, _ = e.pool.Exec(context.Background(), `UPDATE external_call_outbox SET locked_by = 'other'`)
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	})}
+	e.merge(150.0, map[string]any{})
+	e.runOnce()
+	if got := e.val(`SELECT payload->>'state' || '/' || (SELECT payload->>'bonus_done' FROM external_call_outbox) FROM bonus_accrual_log`); got != "needs_review/true" {
+		t.Fatalf("got %v", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// P2: legacy-строки в payload Python читаются как числа; мусор — ошибка, а не «выполнено».
+func TestLegacyStringNumbers(t *testing.T) {
+	e := newEnv(t)
+	e.merge("150.00", map[string]any{})
+	e.runOnce()
+	if got := e.s.find("POST", "value").body; got != `{"bonus":[{"value":"150.0"}]}` {
+		t.Fatalf("POST = %q", got)
+	}
+	e2 := newEnv(t)
+	e2.merge("abc", map[string]any{})
+	e2.runOnce()
+	if got := e2.val(`SELECT status || '|' || last_error FROM external_call_outbox`); got != "failed|payload old_bonus_value is not a number" {
+		t.Fatalf("task = %v", got)
+	}
+	e3 := newEnv(t)
+	e3.exec(`INSERT INTO users (user_id, created_at, updated_at, version) VALUES (2, now(), now(), 1)`)
+	e3.exec(`INSERT INTO email_repair_log (id, normalized_email, incoming_user_id, existing_user_id, source_event_type,
+		status, attempts, created_at, updated_at) VALUES (12, 'x@ok.test', 1, 1, 'BACKFILL', 'db_applied', 0, now(), now())`)
+	e3.enqueue(OpTeycaEmailRepairSync, KeyEmailRepairSync(12), map[string]any{"repair_id": "12", "winner_user_id": " 2 ",
+		"winner_subscriber_id": nil, "mark_bad_email": true})
+	e3.runOnce()
+	if got := e3.val(`SELECT (SELECT status FROM external_call_outbox) || '/' || status FROM email_repair_log`); got != "done/teyca_synced" {
+		t.Fatalf("repair = %v", got)
+	}
+}
+
+// P2: email repair с бюджетом 2: шаг победителя сохраняется и не повторяется.
+func TestEmailRepairWinnerStepSaved(t *testing.T) {
+	e := newEnv(t)
+	e.d.Budget.Limits = teyca.Limits{2, 100, 100, 100}
+	e.exec(`INSERT INTO users (user_id, created_at, updated_at, version) VALUES (2, now(), now(), 1)`)
+	e.exec(`INSERT INTO email_repair_log (id, normalized_email, incoming_user_id, existing_user_id, source_event_type,
+		status, attempts, created_at, updated_at) VALUES (12, 'x@ok.test', 1, 1, 'BACKFILL', 'db_applied', 0, now(), now())`)
+	e.enqueue(OpTeycaEmailRepairSync, KeyEmailRepairSync(12), map[string]any{"repair_id": 12, "winner_user_id": 2, "mark_bad_email": true})
+	e.exec(`INSERT INTO teyca_call_budget (window_kind, window_start, used_count, updated_at) VALUES ('second', now(), 1, now())`)
+	e.runOnce() // один слот: только победитель
+	if got := e.val(`SELECT (payload->>'winner_done') || '/' || status FROM external_call_outbox`); got != "true/pending" {
+		t.Fatalf("task = %v", got)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	e.exec(`UPDATE external_call_outbox SET next_retry_at = NULL`)
+	e.runOnce()
+	if e.s.count("PUT", "passes/2") != 1 || e.s.count("PUT", "passes/1") != 1 {
+		t.Fatalf("calls = %+v", e.s.calls)
 	}
 }

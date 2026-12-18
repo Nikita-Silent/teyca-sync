@@ -4,10 +4,12 @@ package teyca
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -27,12 +29,14 @@ type Client struct {
 	HTTP                   *http.Client
 }
 
-// Error — неуспех вызова. NotSent — запрос точно не записан в соединение, повтор безопасен.
-// Текст безопасен для логов: действие, статус и сетевая ошибка без URL (в нём токен).
+// Error — неуспех вызова. NotSent — доказано, что запрос не ушёл (сбой до HTTP-обмена), повтор безопасен.
+// Текст — только действие, статус и класс транспортной ошибки: исходные тексты (тело ответа,
+// Location редиректа с токеном) в логи и журнал не попадают; Err — только для классификации.
 type Error struct {
 	Action  string
 	Status  int // 0 — ответа нет
 	NotSent bool
+	Class   string
 	Err     error
 }
 
@@ -40,12 +44,35 @@ func (e *Error) Error() string {
 	if e.Status != 0 {
 		return fmt.Sprintf("teyca %s: status %d", e.Action, e.Status)
 	}
-	return fmt.Sprintf("teyca %s: not_sent=%v: %v", e.Action, e.NotSent, e.Err)
+	return fmt.Sprintf("teyca %s: transport %s, not_sent=%v", e.Action, e.Class, e.NotSent)
 }
 
 func (e *Error) Unwrap() error { return e.Err }
 
 func fail(e *Error) error { return diag.Safe(e) }
+
+// preSend — положительное доказательство, что запрос не начал уходить: DNS, установка TCP или TLS.
+// Остальное (запись, чтение, таймаут ответа) — исход неизвестен.
+func preSend(err error) (class string, notSent bool) {
+	var dns *net.DNSError
+	var op *net.OpError
+	var cert *tls.CertificateVerificationError
+	var rh tls.RecordHeaderError
+	var alert tls.AlertError
+	switch {
+	case errors.As(err, &dns):
+		return "dns", true
+	case errors.As(err, &op) && op.Op == "dial":
+		return "dial", true
+	case errors.As(err, &cert), errors.As(err, &rh), errors.As(err, &alert):
+		return "tls", true
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout", false
+	case errors.Is(err, context.Canceled):
+		return "canceled", false
+	}
+	return "other", false
+}
 
 // AccrueBonus — POST /v1/{token}/passes/{id}/bonuses с одной операцией.
 func (c *Client) AccrueBonus(ctx context.Context, userID int64, value string) error {
@@ -70,7 +97,7 @@ func (c *Client) do(ctx context.Context, action, method, path string, body any) 
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return nil, fail(&Error{Action: action, NotSent: true, Err: errors.New("encode body")})
+			return nil, fail(&Error{Action: action, NotSent: true, Class: "encode"})
 		}
 		rd = bytes.NewReader(b)
 	}
@@ -79,19 +106,22 @@ func (c *Client) do(ctx context.Context, action, method, path string, body any) 
 	// Токен в пути URL: в ошибки и логи URL не попадает (О3/Б1).
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.BaseURL, "/")+"/v1/"+url.PathEscape(c.Token)+path, rd)
 	if err != nil {
-		return nil, fail(&Error{Action: action, NotSent: true, Err: errors.New("build request")})
+		return nil, fail(&Error{Action: action, NotSent: true, Class: "build"})
 	}
 	req.Header.Set("Authorization", c.APIKey)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.HTTP.Do(req)
+	// Редиректы запрещены: повторная отправка POST внутри одного Do обошла бы журнал и бюджет,
+	// а 301/302/303 превратили бы POST в GET с «успешным» 2xx. 3xx — обычный не-2xx исход.
+	hc := *c.HTTP
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := hc.Do(req)
 	if err != nil {
-		var uerr *url.Error
-		if errors.As(err, &uerr) {
-			err = uerr.Err
-		}
-		return nil, fail(&Error{Action: action, NotSent: !wrote.Load(), Err: err})
+		class, pre := preSend(err)
+		// Хук WroteRequest мог не успеть сработать до возврата Do, поэтому он не доказательство;
+		// pending только по сбою до HTTP-обмена и при молчащем хуке.
+		return nil, fail(&Error{Action: action, NotSent: pre && !wrote.Load(), Class: class, Err: err})
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -99,7 +129,7 @@ func (c *Client) do(ctx context.Context, action, method, path string, body any) 
 		return nil, fail(&Error{Action: action, Status: resp.StatusCode})
 	}
 	if readErr != nil {
-		return nil, fail(&Error{Action: action, Err: readErr})
+		return nil, fail(&Error{Action: action, Class: "read", Err: readErr})
 	}
 	return data, nil
 }
@@ -125,8 +155,8 @@ type Budget struct {
 	Limits Limits
 }
 
-// Reserve атомарно резервирует один вызов во всех окнах или возвращает *BusyError.
-func (b *Budget) Reserve(ctx context.Context) error {
+// Reserve атомарно резервирует n вызовов во всех окнах или возвращает *BusyError.
+func (b *Budget) Reserve(ctx context.Context, n int) error {
 	return pgx.BeginFunc(ctx, b.Pool, func(tx pgx.Tx) error {
 		now := time.Now().UTC()
 		var retry time.Duration
@@ -146,7 +176,7 @@ func (b *Budget) Reserve(ctx context.Context) error {
 			if !now.Before(end) {
 				rolled[i], used[i], end = true, 0, now.Add(w.dur)
 			}
-			if used[i]+1 > b.Limits[i] {
+			if used[i]+n > b.Limits[i] {
 				retry = max(retry, end.Sub(now))
 			}
 		}
@@ -156,7 +186,7 @@ func (b *Budget) Reserve(ctx context.Context) error {
 		for i, w := range windows {
 			if _, err := tx.Exec(ctx, `UPDATE teyca_call_budget SET used_count = $2, updated_at = $3,
 				window_start = CASE WHEN $4 THEN $3 ELSE window_start END WHERE window_kind = $1`,
-				w.kind, used[i]+1, now, rolled[i]); err != nil {
+				w.kind, used[i]+n, now, rolled[i]); err != nil {
 				return err
 			}
 		}

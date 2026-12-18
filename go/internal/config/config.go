@@ -61,6 +61,9 @@ func Load() (Config, error) {
 		if c.TeycaLimits[i], err = strconv.Atoi(env(kv[0], kv[1])); err != nil {
 			return Config{}, fmt.Errorf("%s: not an integer", kv[0])
 		}
+		if c.TeycaLimits[i] < 2 { // суммы слияния резервируют GET+PUT разом
+			return Config{}, fmt.Errorf("%s: must be at least 2", kv[0])
+		}
 	}
 	// Как parse_list_ids: нечисловые куски молча пропускаются.
 	for _, part := range strings.Split(os.Getenv("LISTMONK_LIST_IDS"), ",") {
