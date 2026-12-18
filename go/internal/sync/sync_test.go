@@ -462,14 +462,20 @@ func TestReconcileRestoreTransportErrorStops(t *testing.T) {
 	e.user(3, "c@ok.test", 13)
 	e.lm.add(11, "a@ok.test", "enabled", t0, target)
 	e.lm.postErr = -1
-	if n, err := e.r.Reconcile(context.Background()); err != nil || n != 0 || e.lm.posts != 1 {
+	n, err := e.r.Reconcile(context.Background())
+	e.lm.mu.Lock() // клиент видит обрыв раньше, чем обработчик отпускает мьютекс
+	defer e.lm.mu.Unlock()
+	if err != nil || n != 0 || e.lm.posts != 1 {
 		t.Fatalf("restored = %d, posts = %d, err = %v", n, e.lm.posts, err)
 	}
 	if e.watermark(sourceConsistency) != "-/1" {
 		t.Fatalf("watermark = %s", e.watermark(sourceConsistency))
 	}
 	e.lm.posts, e.lm.postErr = 0, http.StatusUnprocessableEntity
-	if _, err := e.r.Reconcile(context.Background()); err != nil || e.lm.posts != 2 {
+	e.lm.mu.Unlock()
+	_, err = e.r.Reconcile(context.Background())
+	e.lm.mu.Lock()
+	if err != nil || e.lm.posts != 2 {
 		t.Fatalf("posts = %d, err = %v", e.lm.posts, err)
 	}
 }
