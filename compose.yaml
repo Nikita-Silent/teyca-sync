@@ -75,7 +75,7 @@ services:
       - ${COMPOSE_ENV_FILE:-.env}
     command: ["serve"]
     restart: unless-stopped
-    stop_grace_period: 90s
+    stop_grace_period: 150s # больше срока задачи outbox (2 мин)
     logging:
       driver: json-file
       options:
