@@ -113,11 +113,11 @@ func TestTakeoverMarksCandidates(t *testing.T) {
 	for i := int64(1); i <= 8; i++ {
 		e.user(i)
 	}
-	e.pyConsent(1, `{"bonus_done": false}`)                   // кандидат
-	e.pyConsent(2, `{"bonus_done": true, "key1_done": true}`) // Python начислил
+	e.pyConsent(1, `{"bonus_done": false}`)                     // кандидат
+	e.pyConsent(2, `{"bonus_done": true, "key1_done": true}`)   // Python начислил
 	e.pyConsent(3, `{"state": "pending", "bonus_done": false}`) // кандидат: pending от Go, Python в откате мог отправить POST
-	e.pyConsent(4, `{"bonus_done": false}`) // кандидат, доказано «не ушло»
-	e.mergeTask(5, "failed", 150, false)    // кандидат
+	e.pyConsent(4, `{"bonus_done": false}`)                     // кандидат, доказано «не ушло»
+	e.mergeTask(5, "failed", 150, false)                        // кандидат
 	e.mergeTask(6, "done", 150, false)
 	e.mergeTask(7, "pending", 0, false)
 	e.mergeTask(8, "pending", 30.5, false) // кандидат, доказано «не ушло»
