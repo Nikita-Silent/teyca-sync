@@ -40,12 +40,13 @@ type moneyStep struct {
 	// amount — известная заранее сумма (бонус): пишется в строку уже при создании (Н1). nil — станет известна в prepare.
 	amount any
 	// prepare делает всё, что нужно до смены состояния (чтение карты) и возвращает amount.
-	// Слот бюджета на сам денежный вызов резервирует runMoneyStep.
+	// Слоты бюджета на prepare и денежный вызов резервирует runMoneyStep (slots).
 	prepare func(ctx context.Context) (any, error)
 	send    func(ctx context.Context, amount any) error
-	// waitSlot: prepare уже потратил вызов Teyca (GET карты). Слот на денежный вызов ждём в пределах срока
-	// задачи: иначе при одном вызове на окно каждая попытка снова начиналась бы с GET и не доходила до PUT.
-	waitSlot bool
+	// slots — сколько вызовов Teyca резервируется одним разом перед prepare: денежный вызов и вызовы
+	// prepare (суммы: GET карты и PUT — 2). Вместе — значит в одном окне: GET не отбирает слот у PUT,
+	// и при лимите окна не меньше 2 (config) свежее окно всегда даёт прогресс. 0 — один вызов.
+	slots int
 }
 
 // runMoneyStep проводит шаг по протоколу Н1. nil — шаг в done или needs_review (дальше идут
@@ -60,30 +61,20 @@ func (d *Dispatcher) runMoneyStep(ctx context.Context, c claim, s moneyStep) err
 	return diag.Safef("journal %s keeps changing", s.reason)
 }
 
-// slotFits — ожидание слота оставляет на сам вызов не меньше половины оставшегося срока задачи.
-func slotFits(ctx context.Context, wait time.Duration) bool {
-	dl, ok := ctx.Deadline()
-	return ok && 2*wait < time.Until(dl)
-}
-
 func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) error {
 	state, err := d.loadState(ctx, c, s)
 	if err != nil || state != statePending {
 		return err
 	}
-	amount, err := s.prepare(ctx)
-	if err != nil {
-		return err // состояние не менялось, вызова не было
-	}
-	// Слот — как можно ближе к отправке. Окно сменилось, пока ждали блокировок, — запрос не уходит.
-	until, err := d.Budget.Reserve(ctx, 1)
-	var busy *teyca.BusyError
-	for s.waitSlot && errors.As(err, &busy) && slotFits(ctx, busy.RetryAfter) {
-		time.Sleep(busy.RetryAfter)
-		until, err = d.Budget.Reserve(ctx, 1)
-	}
+	// Слоты — перед prepare и денежным вызовом, одним резервом. Окно сменилось, пока шли блокировки и
+	// prepare, — запрос не уходит (until ниже).
+	until, err := d.Budget.Reserve(ctx, max(1, s.slots))
 	if err != nil {
 		return err
+	}
+	amount, err := s.prepare(ctx)
+	if err != nil {
+		return err // состояние не менялось, денежного вызова не было
 	}
 	amountJSON, err := json.Marshal(amount)
 	if err != nil {
@@ -124,7 +115,7 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 	switch {
 	case sendErr != nil: // проверка не удалась — запрос не отправлялся
 		sendErr = errors.Join(errNotSent, sendErr)
-	case !live, !time.Now().Before(until), d.tooLate(ctx):
+	case !live, !d.Budget.Now().Before(until), d.tooLate(ctx):
 		sendErr = errNotSent
 	default:
 		sendErr = s.send(ctx, amount)
@@ -225,10 +216,9 @@ func NeedsReview(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 	return n, err
 }
 
-// Health — данные /health по outbox: записи журнала на разборе (Н1) и возраст самой старой задачи
-// в очереди по операциям против порога (Н2, хвост с приоритетом 2). Ошибка — /health красный.
-// Это возраст без движения (от updated_at), а не с постановки: повтор и enqueue_latest его сбрасывают,
-// поэтому голодание хвоста он ловит, а «застряла в повторах» — нет (это проверка dead, шаг 6).
+// Health — данные /health по outbox: записи журнала на разборе (Н1) и возраст самой старой открытой задачи
+// по операциям против порога (Н2, хвост с приоритетом 2). Ошибка — /health красный. Возраст считается
+// от created_at (с какого момента задача ждёт, см. EnqueueLatest): повторы и отсрочки его не сбрасывают.
 // failingAttempts — столько попыток подряд без успеха делают /health красным (backoff 1 с·2^n до 15 мин: ~1 ч).
 const failingAttempts = 12
 
@@ -237,9 +227,11 @@ func Health(ctx context.Context, pool *pgxpool.Pool, maxAge time.Duration) (map[
 	if err != nil {
 		return nil, err
 	}
-	// Возраст сбрасывается каждой попыткой, поэтому задача, которая падает с паузой меньше порога, по нему
-	// не видна. Срок без прогресса — число попыток подряд: failingAttempts при штатном backoff — около часа.
-	rows, err := pool.Query(ctx, `SELECT operation, floor(extract(epoch FROM now() - min(updated_at)))::bigint, max(attempts)
+	var dead int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM external_call_outbox WHERE status = 'dead'`).Scan(&dead); err != nil {
+		return nil, err
+	}
+	rows, err := pool.Query(ctx, `SELECT operation, floor(extract(epoch FROM now() - min(created_at)))::bigint, max(attempts)
 		FROM external_call_outbox WHERE status IN ('pending', 'failed') GROUP BY operation ORDER BY operation`)
 	if err != nil {
 		return nil, err
@@ -257,7 +249,7 @@ func Health(ctx context.Context, pool *pgxpool.Pool, maxAge time.Duration) (map[
 	}); err != nil {
 		return nil, err
 	}
-	details := map[string]any{"bonus_needs_review": n, "outbox_oldest_idle_seconds": ages, "outbox_max_attempts": tries,
+	details := map[string]any{"bonus_needs_review": n, "outbox_oldest_seconds": ages, "outbox_dead_total": dead, "outbox_max_attempts": tries,
 		"outbox_pending_max_age_seconds": int64(maxAge.Seconds()), "outbox_failing_attempts": int64(failingAttempts)}
 	switch {
 	case n > 0:
