@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,14 +10,18 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/config"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/db"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/httpapi"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/inbox"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
 )
 
 func main() {
@@ -40,10 +43,12 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	conn, err := sql.Open("pgx", cfg.DatabaseURL)
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}
+	defer pool.Close()
+	conn := stdlib.OpenDBFromPool(pool)
 	defer func() { _ = conn.Close() }()
 	if args[0] == "migrate" {
 		return db.Migrate(ctx, conn)
@@ -51,7 +56,28 @@ func run(args []string) error {
 	if err := db.CheckSchema(ctx, conn); err != nil {
 		return err
 	}
-	return serve(ctx, ":8000", httpapi.Handler(conn.PingContext))
+
+	old := oldb.New(cfg.ExportDBURL)
+	defer old.Close()
+	worker := &inbox.Worker{
+		H:           &inbox.Handler{Pool: pool, OldDB: old, MX: inbox.NewMXChecker(), ListIDs: cfg.ListmonkListIDs},
+		Concurrency: cfg.InboxConcurrency,
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		worker.Run(ctx)
+	}()
+	defer wg.Wait() // при остановке начатые события дорабатываются
+
+	return serve(ctx, ":8000", httpapi.Handler(httpapi.Options{
+		Webhook: cfg.Webhook, AuthEnabled: cfg.AuthEnabled, AuthToken: cfg.AuthToken, MaxBodyBytes: cfg.MaxBodyBytes,
+		Ping: pool.Ping,
+		Insert: func(ctx context.Context, sourceEventID, eventType string, payload []byte, traceID string) (bool, error) {
+			return inbox.Insert(ctx, pool, sourceEventID, eventType, payload, traceID)
+		},
+	}))
 }
 
 func serve(ctx context.Context, addr string, h http.Handler) error {

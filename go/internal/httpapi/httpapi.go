@@ -3,26 +3,157 @@ package httpapi
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
+
+	"github.com/Nikita-Silent/teyca-sync/go/internal/inbox"
 )
 
-// Handler отдаёт /live (процесс жив) и /health (БД доступна).
-func Handler(ping func(context.Context) error) http.Handler {
+// Options — настройки приёма webhook (спека §1.1).
+type Options struct {
+	Webhook      string
+	AuthEnabled  bool
+	AuthToken    string
+	MaxBodyBytes int64
+	// Ping — проверка БД для /ready и /health.
+	Ping func(context.Context) error
+	// Insert пишет событие в webhook_inbox; false — такой source_event_id уже есть.
+	Insert func(ctx context.Context, sourceEventID, eventType string, payload []byte, traceID string) (bool, error)
+}
+
+// Handler отдаёт приём webhook и проверки здоровья (и те же под префиксом WEBHOOK).
+func Handler(o Options) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /live", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+	live := func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	}
+	ready := func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		if err := ping(ctx); err != nil {
+		if err := o.Ping(ctx); err != nil {
 			slog.Error("health_db_unavailable", "error", err)
-			w.WriteHeader(http.StatusServiceUnavailable)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error"})
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-	})
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	}
+	prefix := strings.TrimSuffix(o.Webhook, "/")
+	for _, p := range []string{"", prefix} {
+		mux.HandleFunc("GET "+p+"/live", live)
+		mux.HandleFunc("GET "+p+"/ready", ready)
+		mux.HandleFunc("GET "+p+"/health", ready)
+	}
+	mux.HandleFunc("POST "+o.Webhook, o.webhook)
 	return mux
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func fail(w http.ResponseWriter, status int, detail string) {
+	writeJSON(w, status, map[string]string{"detail": detail})
+}
+
+// authorize — app/api/auth.py: префикс «Bearer » необязателен; 401 / 403 / 503.
+func (o Options) authorize(w http.ResponseWriter, r *http.Request) bool {
+	if !o.AuthEnabled {
+		return true
+	}
+	if o.AuthToken == "" {
+		fail(w, http.StatusServiceUnavailable, "Webhook auth not configured")
+		return false
+	}
+	raw := strings.TrimSpace(r.Header.Get("Authorization"))
+	if raw == "" {
+		fail(w, http.StatusUnauthorized, "Missing Authorization")
+		return false
+	}
+	token := raw
+	if strings.HasPrefix(strings.ToLower(raw), "bearer ") {
+		token = strings.TrimSpace(strings.TrimPrefix(raw, "Bearer ")) // как removeprefix: регистр важен
+	}
+	if subtle.ConstantTimeCompare([]byte(token), []byte(o.AuthToken)) != 1 {
+		fail(w, http.StatusForbidden, "Invalid Authorization")
+		return false
+	}
+	return true
+}
+
+func (o Options) webhook(w http.ResponseWriter, r *http.Request) {
+	if !o.authorize(w, r) {
+		return
+	}
+	traceID := headerOrRandom(r, "X-Trace-Id")
+	sourceEventID := headerOrRandom(r, "X-Event-Id")
+	log := slog.With("trace_id", traceID, "source_event_id", sourceEventID)
+	if cl, err := strconv.ParseInt(r.Header.Get("Content-Length"), 10, 64); err == nil && cl > o.MaxBodyBytes {
+		log.Warn("webhook_body_too_large", "content_length", cl)
+		fail(w, http.StatusRequestEntityTooLarge, "Payload too large")
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, o.MaxBodyBytes))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		log.Warn("webhook_body_too_large", "limit", o.MaxBodyBytes)
+		fail(w, http.StatusRequestEntityTooLarge, "Payload too large")
+		return
+	}
+	if err != nil { // клиент оборвал соединение
+		log.Debug("webhook_client_disconnected", "error", err)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	if !json.Valid(body) {
+		log.Warn("webhook_invalid_json")
+		fail(w, http.StatusBadRequest, "Invalid JSON body")
+		return
+	}
+	var msg map[string]json.RawMessage
+	env, err := inbox.Envelope{}, json.Unmarshal(body, &msg)
+	if err == nil {
+		env, err = inbox.ParseEnvelope(msg)
+	}
+	if err != nil {
+		log.Error("webhook_validation_failed", "error", err)
+		fail(w, http.StatusUnprocessableEntity, "Invalid webhook payload")
+		return
+	}
+	// Тело сохраняется как есть, плюс три поля (webhook.py:163-189).
+	msg["trace_id"], _ = json.Marshal(traceID)
+	msg["source_event_id"], _ = json.Marshal(sourceEventID)
+	msg["received_at"], _ = json.Marshal(time.Now().UTC().Format("2006-01-02T15:04:05.000000-07:00"))
+	payload, err := json.Marshal(msg)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "Internal error")
+		return
+	}
+	log.Info("webhook_received", "type", env.Type, "user_id", env.UserID)
+	inserted, err := o.Insert(r.Context(), sourceEventID, env.Type, payload, traceID)
+	if err != nil {
+		log.Error("webhook_inbox_insert_failed", "error", err)
+		fail(w, http.StatusInternalServerError, "Internal error")
+		return
+	}
+	if !inserted {
+		log.Info("webhook_duplicate_event")
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func headerOrRandom(r *http.Request, name string) string {
+	if v := strings.TrimSpace(r.Header.Get(name)); v != "" {
+		return v
+	}
+	return rand.Text()
 }

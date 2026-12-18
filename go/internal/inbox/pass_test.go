@@ -1,0 +1,90 @@
+package inbox
+
+import (
+	"encoding/json"
+	"errors"
+	"testing"
+)
+
+func parse(t *testing.T, passJSON string) (Pass, error) {
+	t.Helper()
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(`{"type":"UPDATE","pass":`+passJSON+`}`), &body); err != nil {
+		t.Fatal(err)
+	}
+	env, err := ParseEnvelope(body)
+	if err != nil {
+		return Pass{}, err
+	}
+	return ParsePass(env)
+}
+
+// Примеры перенесены из tests/unit/test_webhook_schema.py.
+func TestParsePass(t *testing.T) {
+	for _, tc := range []struct {
+		name, pass string
+		invalid    bool
+		check      func(Pass) bool
+	}{
+		{"tags null hole dropped", `{"user_id":1,"tags":[null]}`, false, func(p Pass) bool { return p.Tags != nil && len(p.Tags) == 0 }},
+		{"tags mixed", `{"user_id":1,"tags":[12,null]}`, false, func(p Pass) bool { return len(p.Tags) == 1 && p.Tags[0] == 12 }},
+		{"tags bool dropped", `{"user_id":1,"tags":[true,5,false]}`, false, func(p Pass) bool { return len(p.Tags) == 1 && p.Tags[0] == 5 }},
+		{"tags null", `{"user_id":1,"tags":null}`, false, func(p Pass) bool { return p.Tags == nil && p.HasTags }},
+		{"tags missing", `{"user_id":1}`, false, func(p Pass) bool { return p.Tags == nil && !p.HasTags }},
+		{"tags object", `{"user_id":1,"tags":{"a":1}}`, true, nil},
+		{"barcode number", `{"user_id":1,"barcode":1234567}`, false, func(p Pass) bool { return *p.Str("barcode") == "1234567" }},
+		{"phone number", `{"user_id":1,"phone":79001234567}`, false, func(p Pass) bool { return *p.Str("phone") == "79001234567" }},
+		{"key1 zero", `{"user_id":1,"key1":0}`, false, func(p Pass) bool { return *p.Str("key1") == "0" }},
+		{"discount float", `{"user_id":1,"discount":5.5}`, false, func(p Pass) bool { return *p.Str("discount") == "5.5" }},
+		{"str bool rejected", `{"user_id":1,"barcode":true}`, true, nil},
+		{"bonus blank", `{"user_id":1,"bonus":"  "}`, false, func(p Pass) bool { return p.Float("bonus") == nil }},
+		{"check_summ numeric str", `{"user_id":1,"check_summ":"300"}`, false, func(p Pass) bool { return *p.Float("check_summ") == 300 }},
+		{"bonus junk", `{"user_id":1,"bonus":"abc"}`, true, nil},
+		{"summ str", `{"user_id":1,"summ":"100.5"}`, false, func(p Pass) bool { return *p.Float("summ") == 100.5 }},
+		{"visits str", `{"user_id":1,"visits":"12"}`, false, func(p Pass) bool { return *p.Int("visits") == 12 }},
+		{"visits fraction", `{"user_id":1,"visits":"12.5"}`, false, func(p Pass) bool { return p.Int("visits") == nil }},
+		{"user_id float int", `{"user_id":123.0}`, false, func(p Pass) bool { return p.UserID == 123 }},
+		{"user_id str", `{"user_id":"77"}`, false, func(p Pass) bool { return p.UserID == 77 }},
+		{"user_id big", `{"user_id":9007199254740993}`, false, func(p Pass) bool { return p.UserID == 9007199254740993 }},
+		{"user_id fraction", `{"user_id":1.5}`, true, nil},
+		{"user_id bool", `{"user_id":true}`, true, nil},
+		{"user_id missing", `{}`, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := parse(t, tc.pass)
+			if tc.invalid {
+				if !errors.Is(err, ErrInvalid) {
+					t.Fatalf("err = %v, want ErrInvalid", err)
+				}
+				return
+			}
+			if err != nil || !tc.check(p) {
+				t.Fatalf("err = %v, pass = %+v", err, p)
+			}
+		})
+	}
+}
+
+func TestParseEnvelopeAlias(t *testing.T) {
+	var body map[string]json.RawMessage
+	_ = json.Unmarshal([]byte(`{"type":"DELETE","pass_data":{"user_id":5}}`), &body)
+	if env, err := ParseEnvelope(body); err != nil || env.UserID != 5 {
+		t.Fatalf("env = %+v, err = %v", env, err)
+	}
+	_ = json.Unmarshal([]byte(`{"type":"PATCH","pass":{"user_id":5}}`), &body)
+	if _, err := ParseEnvelope(body); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("err = %v, want ErrInvalid", err)
+	}
+}
+
+func TestAttributesKeepUnknownAndDropNull(t *testing.T) {
+	p, err := parse(t, `{"user_id":"7","phone":79001234567,"bonus":"","extra":12345678901234567890,"city":null,"tags":[1,null]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := json.Marshal(p.Attributes())
+	want := `{"extra":12345678901234567890,"phone":"79001234567","tags":[1],"user_id":7}`
+	if string(got) != want {
+		t.Fatalf("attributes = %s, want %s", got, want)
+	}
+}
