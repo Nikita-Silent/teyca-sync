@@ -21,14 +21,15 @@ const watchdogFactor = 3
 
 // Beats — время последней отметки каждого цикла.
 type Beats struct {
-	mu    sync.Mutex
-	last  map[string]time.Time
-	limit map[string]time.Duration
+	mu         sync.Mutex
+	last       map[string]time.Time
+	limit      map[string]time.Duration
+	healthOnly map[string]bool
 }
 
 // New — пустой набор циклов.
 func New() *Beats {
-	return &Beats{last: map[string]time.Time{}, limit: map[string]time.Duration{}}
+	return &Beats{last: map[string]time.Time{}, limit: map[string]time.Duration{}, healthOnly: map[string]bool{}}
 }
 
 // Add регистрирует цикл и возвращает его отметку; limit — сколько цикл может молчать для /health.
@@ -43,12 +44,25 @@ func (b *Beats) Add(name string, limit time.Duration) func() {
 	}
 }
 
-// silent — циклы, молчащие дольше factor·limit, по имени.
-func (b *Beats) silent(factor time.Duration) []string {
+// AddSuccess — отметка последнего успешного прогона: видна в /health, но watchdog по ней процесс не
+// перезапускает (перезапуск не лечит недоступный Listmonk, а цикл при этом жив).
+func (b *Beats) AddSuccess(name string, limit time.Duration) func() {
+	beat := b.Add(name, limit)
+	b.mu.Lock()
+	b.healthOnly[name] = true
+	b.mu.Unlock()
+	return beat
+}
+
+// silent — циклы, молчащие дольше factor·limit, по имени; watchdog — без отметок только для /health.
+func (b *Beats) silent(factor time.Duration, watchdog bool) []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	out := []string{}
 	for name, at := range b.last {
+		if watchdog && b.healthOnly[name] {
+			continue
+		}
 		if time.Since(at) > factor*b.limit[name] {
 			out = append(out, name)
 		}
@@ -67,7 +81,7 @@ func (b *Beats) Watchdog(ctx context.Context, every time.Duration, onSilent func
 			return
 		case <-time.After(every):
 		}
-		if s := b.silent(watchdogFactor); len(s) > 0 {
+		if s := b.silent(watchdogFactor, true); len(s) > 0 {
 			slog.Error("watchdog_task_silent_exit", "tasks", s)
 			onSilent()
 			return
@@ -103,7 +117,7 @@ func Health(ctx context.Context, pool *pgxpool.Pool, l Limits, b *Beats) (map[st
 		l.DeadWindow.Seconds()).Scan(&inboxAge, &deadInbox, &deadOutbox); err != nil {
 		return nil, err
 	}
-	silent := b.silent(1)
+	silent := b.silent(1, false)
 	details["inbox_oldest_idle_seconds"] = inboxAge
 	details["inbox_pending_max_age_seconds"] = int64(l.InboxMaxAge.Seconds())
 	details["dead_window_seconds"] = int64(l.DeadWindow.Seconds())

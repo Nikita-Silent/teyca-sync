@@ -12,7 +12,11 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/listmonk"
 )
+
+// errSubscriberTaken — подписчик, которого изменил бы upsert, связан с другим пользователем.
+var errSubscriberTaken = diag.Safef("listmonk_users: subscriber_id is mapped to another user")
 
 // subscriberLock — пространство pg_advisory_xact_lock для subscriber_id (LISTMONK_SUBSCRIBER_LOCK_NAMESPACE).
 const subscriberLock = 2002
@@ -41,8 +45,29 @@ func (d *Dispatcher) listmonkUpsert(ctx context.Context, c claim) error {
 	if err := d.guard(ctx, c); err != nil {
 		return err
 	}
-	st, err := d.Listmonk.Upsert(ctx, email, listIDs, attribs, subID)
-	if err != nil {
+	// Перед каждым изменением в Listmonk: захват ещё наш (EnqueueLatest мог сменить его во время GET)
+	// и подписчик не связан с другим пользователем (устаревший subscriber_id, email чужой записи).
+	var takenID int64
+	check := func(ctx context.Context, id int64) error {
+		if err := d.guard(ctx, c); err != nil || id == 0 {
+			return err
+		}
+		var other bool
+		if err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM listmonk_users WHERE subscriber_id = $1 AND user_id <> $2)`,
+			id, c.UserID).Scan(&other); err != nil {
+			return err
+		}
+		if other {
+			takenID = id
+			return errSubscriberTaken
+		}
+		return nil
+	}
+	st, err := d.Listmonk.Upsert(ctx, email, listIDs, attribs, subID, check)
+	switch {
+	case errors.Is(err, errSubscriberTaken):
+		st = listmonk.State{ID: takenID} // Listmonk не менялся; ниже — тот же разбор конфликта, что после записи
+	case err != nil:
 		return err
 	}
 	attrJSON, err := json.Marshal(orEmpty(attribs))
@@ -62,15 +87,6 @@ func (d *Dispatcher) listmonkUpsert(ctx context.Context, c claim) error {
 		}
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, subscriberLock, st.ID); err != nil {
 			return err
-		}
-		var taken bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM listmonk_users WHERE subscriber_id = $1 AND user_id <> $2)`,
-			st.ID, c.UserID).Scan(&taken); err != nil {
-			return err
-		}
-		if taken {
-			dup = diag.Safef("listmonk_users: subscriber_id is mapped to another user")
-			return nil
 		}
 		if email != "" {
 			rows, err := tx.Query(ctx, `SELECT user_id FROM listmonk_users WHERE lower(trim(email)) = $1 AND user_id <> $2
@@ -99,14 +115,33 @@ func (d *Dispatcher) listmonkUpsert(ctx context.Context, c claim) error {
 				return nil
 			}
 		}
+		var taken bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM listmonk_users WHERE subscriber_id = $1 AND user_id <> $2)`,
+			st.ID, c.UserID).Scan(&taken); err != nil {
+			return err
+		}
+		if taken {
+			dup = diag.Safef("listmonk_users: subscriber_id is mapped to another user")
+			return nil
+		}
+		// Заблокированный подписчик (статус или подписка в целевом списке): решение «blocked» не сбрасывается,
+		// бонуса и key1=confirmed нет, блокировка в Teyca — той же транзакцией (как consent-sync и сверка).
+		status := st.Status
+		if st.Blocked {
+			status = "blocked"
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO listmonk_users (user_id, subscriber_id, email, status, list_ids, attributes,
-				consent_pending, created_at, updated_at)
-			VALUES ($1, $2, NULLIF($3, ''), $4, $5, $6, true, now(), now())
+				consent_pending, consent_checked_at, created_at, updated_at)
+			VALUES ($1, $2, NULLIF($3, ''), $4, $5, $6, NOT $7, CASE WHEN $7 THEN now() END, now(), now())
 			ON CONFLICT (user_id) DO UPDATE SET subscriber_id = EXCLUDED.subscriber_id, email = EXCLUDED.email,
 				status = EXCLUDED.status, list_ids = EXCLUDED.list_ids, attributes = EXCLUDED.attributes,
-				consent_pending = true, updated_at = now()`,
-			c.UserID, st.ID, email, st.Status, strings.Join(lists, ","), string(attrJSON)); err != nil {
+				consent_pending = EXCLUDED.consent_pending,
+				consent_checked_at = coalesce(EXCLUDED.consent_checked_at, listmonk_users.consent_checked_at), updated_at = now()`,
+			c.UserID, st.ID, email, status, strings.Join(lists, ","), string(attrJSON), st.Blocked); err != nil {
 			return err
+		}
+		if st.Blocked {
+			return EnqueueConsentBlock(ctx, tx, "listmonk-upsert", c.UserID, st.ID)
 		}
 		mapped = true
 		return nil

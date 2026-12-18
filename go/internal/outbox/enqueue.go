@@ -76,3 +76,14 @@ func encode(t Task) (string, error) {
 	}
 	return string(b), nil
 }
+
+// EnqueueConsentBlock — задача teyca_block_consent «один раз» на пользователя: ключ общий для consent-sync,
+// сверки и upsert.
+func EnqueueConsentBlock(ctx context.Context, tx pgx.Tx, origin string, userID, subID int64) error {
+	trace := fmt.Sprintf("%s:%d:%d", origin, userID, subID)
+	source := fmt.Sprintf("%s:%d", origin, subID)
+	_, err := EnqueueOnce(ctx, tx, Task{Operation: OpTeycaBlockConsent,
+		DedupeKey: fmt.Sprintf("consent-block:%d", userID), UserID: userID, Payload: map[string]any{"status": "blocked"},
+		TraceID: &trace, SourceEvent: &source})
+	return err
+}

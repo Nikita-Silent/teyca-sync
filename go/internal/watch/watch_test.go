@@ -39,18 +39,31 @@ func TestWatchdog(t *testing.T) {
 		t.Fatal("fired while beating")
 	case <-time.After(300 * time.Millisecond):
 	}
-	if s := b.silent(1); len(s) != 0 {
+	if s := b.silent(1, false); len(s) != 0 {
 		t.Fatalf("silent = %v", s)
 	}
 	close(stop)
 	time.Sleep(60 * time.Millisecond)
-	if s := b.silent(1); len(s) != 1 || s[0] != "a" {
+	if s := b.silent(1, false); len(s) != 1 || s[0] != "a" {
 		t.Fatalf("silent = %v", s)
 	}
 	select {
 	case <-fired:
 	case <-ctx.Done():
 		t.Fatal("not fired")
+	}
+}
+
+// Отметка успеха видна /health, но watchdog по ней не срабатывает: перезапуск не лечит внешний сбой.
+func TestSuccessBeatHealthOnly(t *testing.T) {
+	b := New()
+	b.AddSuccess("sync_success", time.Millisecond)
+	time.Sleep(5 * time.Millisecond)
+	if s := b.silent(1, false); len(s) != 1 || s[0] != "sync_success" {
+		t.Fatalf("health silent = %v", s)
+	}
+	if s := b.silent(watchdogFactor, true); len(s) != 0 {
+		t.Fatalf("watchdog silent = %v", s)
 	}
 }
 

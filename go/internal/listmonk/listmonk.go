@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,15 +31,16 @@ type Client struct {
 type Error struct {
 	Action   string
 	Status   int
-	Conflict bool // email уже занят другим подписчиком
-	Err      error
+	Conflict bool   // email уже занят другим подписчиком
+	Class    string // задан кодом: без статуса — что именно не удалось
+	Err      error  // исходная причина — только для классификации, в текст не идёт (URL, Location, email)
 }
 
 func (e *Error) Error() string {
 	if e.Status != 0 {
 		return fmt.Sprintf("listmonk %s: status %d", e.Action, e.Status)
 	}
-	return fmt.Sprintf("listmonk %s: %v", e.Action, e.Err)
+	return fmt.Sprintf("listmonk %s: %s", e.Action, e.Class)
 }
 
 func (e *Error) Unwrap() error { return e.Err }
@@ -50,6 +52,10 @@ type State struct {
 	ID      int64
 	Status  string // enabled | blocklisted
 	ListIDs []int64
+	// Blocked — подписчик или его подписка в одном из целевых списков заблокированы (как blocked в sync).
+	Blocked bool
+	// Existing — запись найдена по email после конфликта (чужая живая запись, а не созданная или своя).
+	Existing bool
 }
 
 type listRef struct {
@@ -74,8 +80,12 @@ func (s *subscriber) id() (int64, bool) {
 	return n, err == nil
 }
 
-// Upsert — upsert_subscriber из app/clients/listmonk.py:592-796.
-func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attribs map[string]any, subscriberID *int64) (State, error) {
+// Check вызывается перед каждым изменением в Listmonk: id — подписчик, которого изменит PUT, 0 — перед
+// созданием. Ошибка — изменения нет (захват задачи потерян, подписчик связан с другим пользователем).
+type Check func(ctx context.Context, id int64) error
+
+// Upsert — upsert_subscriber из app/clients/listmonk.py:592-796. check — перед каждым POST и PUT.
+func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attribs map[string]any, subscriberID *int64, check Check) (State, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	lists := normalizeLists(listIDs)
 	if len(lists) == 0 {
@@ -94,10 +104,13 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 			if email == "" {
 				return State{}, diag.Safef("listmonk: subscriber_id=%d not found and email is empty", *subscriberID)
 			}
-			return c.Upsert(ctx, email, lists, attribs, nil)
+			return c.Upsert(ctx, email, lists, attribs, nil, check)
 		}
 		effective := *subscriberID
 		current := statusOr(sub.Status)
+		if err := check(ctx, effective); err != nil {
+			return State{}, err
+		}
 		err = c.update(ctx, sub, email, name, attribs, lists, current)
 		var le *Error
 		if err != nil {
@@ -112,12 +125,20 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 			if ex == nil {
 				return State{}, diag.Safef("listmonk: email conflict for subscriber_id=%d, but no subscriber by email", *subscriberID)
 			}
-			if id, ok := ex.id(); ok {
-				effective = id
+			id, ok := ex.id()
+			if !ok {
+				return State{}, diag.Safef("listmonk: subscriber without id")
+			}
+			effective = id
+			if err := check(ctx, id); err != nil {
+				return State{}, err
 			}
 			if err := c.update(ctx, ex, email, name, attribs, lists, statusOr(ex.Status)); err != nil {
 				return State{}, err
 			}
+			st, err := c.state(ctx, effective, statusOr(ex.Status), lists)
+			st.Existing = true
+			return st, err
 		}
 		return c.state(ctx, effective, current, lists)
 	}
@@ -127,6 +148,10 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 	var created struct {
 		Data subscriber `json:"data"`
 	}
+	if err := check(ctx, 0); err != nil {
+		return State{}, err
+	}
+	existing := false
 	err := c.do(ctx, "create_subscriber", http.MethodPost, "/api/subscribers", body, &created)
 	var le *Error
 	if err != nil {
@@ -140,10 +165,18 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 		if ex == nil {
 			return State{}, diag.Safef("listmonk: 409 on create, but no subscriber by email")
 		}
+		id, ok := ex.id()
+		if !ok {
+			return State{}, diag.Safef("listmonk: subscriber without id")
+		}
+		if err := check(ctx, id); err != nil {
+			return State{}, err
+		}
 		if err := c.update(ctx, ex, email, name, attribs, lists, statusOr(ex.Status)); err != nil {
 			return State{}, err
 		}
 		created.Data = *ex
+		existing = true
 	}
 	id, ok := created.Data.id()
 	if !ok {
@@ -153,7 +186,9 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 	if fallback == "" {
 		fallback = "enabled"
 	}
-	return c.state(ctx, id, fallback, lists)
+	st, err := c.state(ctx, id, fallback, lists)
+	st.Existing = existing
+	return st, err
 }
 
 // Delete — DELETE /api/subscribers/{id}. Не 2xx — ошибка и повтор, как в проде.
@@ -199,15 +234,21 @@ func (c *Client) state(ctx context.Context, id int64, fallback string, lists []i
 	if sub != nil {
 		if st := normalizeStatus(sub.Status); st != "" {
 			ids := []int64{}
+			blocked := st == "blocklisted"
 			for _, l := range sub.Lists {
 				if n, err := strconv.ParseInt(l.ID.String(), 10, 64); err == nil {
 					ids = append(ids, n)
+					ls := l.SubscriptionStatus
+					if strings.TrimSpace(ls) == "" {
+						ls = l.Status
+					}
+					blocked = blocked || slices.Contains(lists, n) && normalizeStatus(ls) == "blocklisted"
 				}
 			}
-			return State{ID: id, Status: st, ListIDs: ids}, nil
+			return State{ID: id, Status: st, ListIDs: ids, Blocked: blocked}, nil
 		}
 	}
-	return State{ID: id, Status: fallback, ListIDs: lists}, nil
+	return State{ID: id, Status: fallback, ListIDs: lists, Blocked: fallback == "blocklisted"}, nil
 }
 
 func (c *Client) byQuery(ctx context.Context, action, query string) (*subscriber, error) {
@@ -242,33 +283,39 @@ func (c *Client) do(ctx context.Context, action, method, path string, body, out 
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return fail(&Error{Action: action, Err: errors.New("encode body")})
+			return fail(&Error{Action: action, Class: "encode body"})
 		}
 		rd = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.BaseURL, "/")+path, rd)
 	if err != nil {
-		return fail(&Error{Action: action, Err: errors.New("build request")})
+		return fail(&Error{Action: action, Class: "build request"})
 	}
 	req.SetBasicAuth(c.User, c.Password)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.HTTP.Do(req)
+	// Редиректы запрещены: basic auth не должен уходить по Location, 3xx — обычный не-2xx исход.
+	hc := *c.HTTP
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := hc.Do(req)
 	if err != nil {
-		var uerr *url.Error
-		if errors.As(err, &uerr) {
-			err = uerr.Err // без URL: в query бывает email
+		class := "transport"
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			class = "timeout"
+		case errors.Is(err, context.Canceled):
+			class = "canceled"
 		}
-		return fail(&Error{Action: action, Err: err})
+		return fail(&Error{Action: action, Class: class, Err: err})
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
-		return fail(&Error{Action: action, Err: errors.New("read body")})
+		return fail(&Error{Action: action, Class: "read body", Err: err})
 	}
 	if len(data) > maxBody { // обрезанное тело дало бы «invalid JSON» без причины
-		return fail(&Error{Action: action, Err: errors.New("response too large")})
+		return fail(&Error{Action: action, Class: "response too large"})
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		// Listmonk сообщает о занятом email то 409, то 500 с текстом ошибки Postgres (listmonk.py:1171).
@@ -281,7 +328,7 @@ func (c *Client) do(ctx context.Context, action, method, path string, body, out 
 	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {
-			return fail(&Error{Action: action, Err: errors.New("invalid JSON response")})
+			return fail(&Error{Action: action, Class: "invalid JSON response"})
 		}
 	}
 	return nil
@@ -378,6 +425,9 @@ func (c *Client) Updated(ctx context.Context, listID int64, wmTime *time.Time, w
 		case s.CreatedAt != nil:
 			at = s.CreatedAt.UTC()
 		}
+		// Точность закладки — микросекунды (timestamptz в sync_state, datetime в Python): сравнение, порядок
+		// и сохранение в одной точности, иначе запись с наносекундами проходила фильтр снова и снова.
+		at = at.Truncate(time.Microsecond)
 		if wmTime != nil && (at.Before(*wmTime) || at.Equal(*wmTime) && id <= wmID) {
 			continue
 		}
@@ -429,23 +479,27 @@ func (c *Client) Existing(ctx context.Context, ids []int64) (map[int64]bool, err
 	return out, nil
 }
 
-// Restore — restore_subscriber (listmonk.py:797-874): создать подписчика (409 — обновить найденного по email)
-// и выставить желаемый статус. Пока нет Н4, пропавших подписчиков восстанавливаем, как в проде.
-func (c *Client) Restore(ctx context.Context, email string, listIDs []int64, attribs map[string]any, desired string) (State, error) {
+// Restore — restore_subscriber (listmonk.py:797-874): создать подписчика и выставить желаемый статус.
+// Пока нет Н4, пропавших подписчиков восстанавливаем, как в проде. 409 — живая запись с этим email:
+// её статус не меняется (в отличие от Python), State.Existing и фактический статус. check — как у Upsert.
+func (c *Client) Restore(ctx context.Context, email string, listIDs []int64, attribs map[string]any, desired string, check Check) (State, error) {
 	if strings.TrimSpace(email) == "" {
 		return State{}, diag.Safef("listmonk: cannot restore subscriber without email")
 	}
-	st, err := c.Upsert(ctx, email, listIDs, attribs, nil)
+	st, err := c.Upsert(ctx, email, listIDs, attribs, nil, check)
 	if err != nil {
 		return State{}, err
 	}
 	target := normalizeStatus(desired)
-	if target == "" {
+	if target == "" || st.Existing {
 		return st, nil
 	}
 	sub, err := c.byQuery(ctx, "subscriber_by_id", fmt.Sprintf("subscribers.id=%d", st.ID))
 	if err != nil || sub == nil {
 		return st, err
+	}
+	if err := check(ctx, st.ID); err != nil {
+		return State{}, err
 	}
 	if err := c.update(ctx, sub, sub.Email, sub.Name, decodeAttribs(sub.Attribs), normalizeLists(listIDs), target); err != nil {
 		return State{}, err
