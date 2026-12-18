@@ -66,7 +66,7 @@ func (c *MXChecker) hasMX(ctx context.Context, domain string) bool {
 	case errors.As(err, &dnsErr) && dnsErr.IsNotFound: // NXDOMAIN и NoAnswer
 		res = false
 	case err != nil:
-		slog.Warn("email_domain_mx_check_failed_open", "domain", domain, "error", diag.String(err))
+		slog.Warn("email_domain_mx_check_failed_open", "error", diag.String(err)) // домен — часть email, не пишется
 	default:
 		res = false
 		for _, r := range records {
