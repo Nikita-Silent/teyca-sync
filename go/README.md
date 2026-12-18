@@ -4,9 +4,13 @@
 
 ```sh
 DATABASE_URL=postgres://... go run ./cmd/teyca-sync migrate  # миграции goose
-DATABASE_URL=postgres://... go run ./cmd/teyca-sync serve    # :8000, /live и /health
+DATABASE_URL=postgres://... go run ./cmd/teyca-sync serve    # :8000: POST $WEBHOOK, /live, /ready, /health; inbox-воркеры
 TEST_DATABASE_URL=postgres://postgres:...@localhost:5432/postgres?sslmode=disable go test -race ./...
 ```
+
+## Окружение
+
+Имена — как у Python-прода (`app/config.py`), значения по умолчанию те же: `DATABASE_URL` (обязательна; DSN `postgresql+asyncpg://` тоже принимается), `WEBHOOK`, `WEBHOOK_AUTH_ENABLED`, `WEBHOOK_AUTH_TOKEN`, `WEBHOOK_MAX_BODY_BYTES`, `WEBHOOK_INBOX_MAX_CONCURRENCY`, `EXPORT_DB_URL`, `LISTMONK_LIST_IDS`. Политики повтора inbox — константы со значениями прода (`internal/inbox/worker.go`).
 
 ## Схема
 

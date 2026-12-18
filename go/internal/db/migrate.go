@@ -5,12 +5,12 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
-	"errors"
-	"fmt"
 	"log/slog"
 
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
+
+	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 )
 
 // AlembicHead — ревизия Alembic, снимок которой лежит в schema.sql (Alembic заморожен).
@@ -40,10 +40,10 @@ func checkAlembic(ctx context.Context, q querier) (bool, error) {
 	var n int
 	var rev sql.NullString
 	if err := q.QueryRowContext(ctx, `SELECT count(*), min(version_num) FROM public.alembic_version`).Scan(&n, &rev); err != nil {
-		return true, fmt.Errorf("read alembic_version: %w", err)
+		return true, diag.Stage("read alembic_version", err)
 	}
 	if n != 1 || rev.String != AlembicHead {
-		return true, fmt.Errorf("alembic revision %q (%d rows), want exactly %q: Python schema is not at the frozen head", rev.String, n, AlembicHead)
+		return true, diag.Safef("alembic revision %q (%d rows), want exactly %q: Python schema is not at the frozen head", rev.String, n, AlembicHead)
 	}
 	var queues bool
 	if err := q.QueryRowContext(ctx, `SELECT to_regclass('public.webhook_inbox') IS NOT NULL
@@ -51,7 +51,7 @@ func checkAlembic(ctx context.Context, q querier) (bool, error) {
 		return true, err
 	}
 	if !queues {
-		return true, errors.New("alembic at head but webhook_inbox or external_call_outbox is missing")
+		return true, diag.Safef("alembic at head but webhook_inbox or external_call_outbox is missing")
 	}
 	return true, nil
 }
@@ -98,14 +98,14 @@ func CheckSchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if !ok {
-		return errors.New("goose_db_version is missing: run migrate")
+		return diag.Safef("goose_db_version is missing: run migrate")
 	}
 	var cur int64
 	if err := db.QueryRowContext(ctx, `SELECT coalesce(max(version_id), 0) FROM public.goose_db_version WHERE is_applied`).Scan(&cur); err != nil {
 		return err
 	}
 	if want := migrations[len(migrations)-1].Version; cur != want {
-		return fmt.Errorf("schema version %d, binary expects %d: run migrate", cur, want)
+		return diag.Safef("schema version %d, binary expects %d: run migrate", cur, want)
 	}
 	return nil
 }

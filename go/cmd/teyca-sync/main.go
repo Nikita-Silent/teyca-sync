@@ -3,47 +3,59 @@ package main
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/config"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/db"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/httpapi"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/inbox"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
 )
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
-	if err := run(os.Args[1:]); err != nil {
-		slog.Error("fatal", "error", err)
+	if err := run(os.Args[1:], ":8000"); err != nil {
+		slog.Error("fatal", "error", diag.String(err))
 		os.Exit(1)
 	}
 }
 
-func run(args []string) error {
+func run(args []string, addr string) error {
 	if len(args) != 1 || (args[0] != "migrate" && args[0] != "serve") {
-		return errors.New("usage: teyca-sync migrate|serve")
+		return diag.Safef("usage: teyca-sync migrate|serve")
 	}
-	cfg, err := config.Load()
+	// migrate зависит только от DATABASE_URL; настройки HTTP и старой БД проверяет serve.
+	dbURL, err := config.DatabaseURL()
 	if err != nil {
-		return err
+		return diag.Safe(err) // тексты config — имя параметра и причина, без значения
+	}
+	var cfg config.Config
+	if args[0] == "serve" {
+		if cfg, err = config.Load(); err != nil {
+			return diag.Safe(err)
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	conn, err := sql.Open("pgx", cfg.DatabaseURL)
+	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
 		return err
 	}
+	defer pool.Close()
+	conn := stdlib.OpenDBFromPool(pool)
 	defer func() { _ = conn.Close() }()
 	if args[0] == "migrate" {
 		return db.Migrate(ctx, conn)
@@ -51,18 +63,47 @@ func run(args []string) error {
 	if err := db.CheckSchema(ctx, conn); err != nil {
 		return err
 	}
-	return serve(ctx, ":8000", httpapi.Handler(conn.PingContext))
-}
 
-func serve(ctx context.Context, addr string, h http.Handler) error {
+	// Маршруты и порт — до запуска воркеров: при ошибке события не обрабатываются без HTTP.
+	handler := httpapi.Handler(httpapi.Options{
+		Webhook: cfg.Webhook, AuthEnabled: cfg.AuthEnabled, AuthToken: cfg.AuthToken, MaxBodyBytes: cfg.MaxBodyBytes,
+		Ping: pool.Ping,
+		Insert: func(ctx context.Context, sourceEventID, eventType string, payload []byte, traceID string) (bool, error) {
+			return inbox.Insert(ctx, pool, sourceEventID, eventType, payload, traceID)
+		},
+	})
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return fmt.Errorf("listen: %w", err)
+		return diag.Safef("listen %s: %w", addr, err)
 	}
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	old := oldb.New(cfg.ExportDBURL)
+	defer old.Close()
+	worker := &inbox.Worker{
+		H:           &inbox.Handler{Pool: pool, OldDB: old, MX: inbox.NewMXChecker(), ListIDs: cfg.ListmonkListIDs},
+		Concurrency: cfg.InboxConcurrency,
+	}
+	wctx, stopWorkers := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		worker.Run(wctx)
+	}()
+	defer wg.Wait()     // начатые события дорабатываются в пределах срока события
+	defer stopWorkers() // любой выход из HTTP останавливает воркеры (defer — в обратном порядке)
+
+	return serve(ctx, ln, handler)
+}
+
+// readTimeout — срок чтения запроса вместе с телом. Меньше срока остановки (30 с): начатый при SIGTERM
+// запрос либо дочитывается и записывается, либо получает 408 и повторяется Teyca. var — для теста.
+var readTimeout = 20 * time.Second
+
+func serve(ctx context.Context, ln net.Listener, h http.Handler) error {
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: readTimeout}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
-	slog.Info("serve_started", "addr", addr)
+	slog.Info("serve_started", "addr", ln.Addr().String())
 	select {
 	case err := <-errc:
 		return fmt.Errorf("serve: %w", err)
