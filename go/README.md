@@ -21,6 +21,7 @@ TEST_DATABASE_URL=postgres://postgres:...@localhost:5432/postgres?sslmode=disabl
     | grep -v '^--\|^SET \|^SELECT pg_catalog\|^\\\(un\)\?restrict' | cat -s   # затем убрать alembic_version
   ```
   Сверка с текущим снимком — `diff` этого вывода с `schema.sql` без шапки.
+
 CI — `.github/workflows/go.yml`, только на self-hosted раннере. `deadcode` без `-test`: код, нужный только тестам, считается мёртвым.
 
 ## Граница доверия для CI (обязательно до регистрации раннера)
