@@ -1,0 +1,51 @@
+name: go
+
+on:
+  push:
+    branches: [dev, main]
+    paths: ["go/**", ".github/workflows/go.yml"]
+  pull_request:
+    branches: [dev, main]
+    paths: ["go/**", ".github/workflows/go.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # Только self-hosted раннер (решение владельца). Docker на раннере нужен для service-контейнера.
+    runs-on: [self-hosted, linux, x64]
+    defaults:
+      run:
+        working-directory: go
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432/tcp"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: go vet
+        run: go vet ./...
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+          working-directory: go
+      - name: deadcode
+        run: go run golang.org/x/tools/cmd/deadcode@v0.54.0 -test ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: test
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+        run: go test -race -count=1 ./...
