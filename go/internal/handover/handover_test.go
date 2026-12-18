@@ -185,48 +185,67 @@ func TestTakeoverExistingMergeRows(t *testing.T) {
 	}
 }
 
-// Откат и возврат: выгрузка — все sending и needs_review; при возврате неразобранные снова на разборе,
-// даже если Python переписал payload; решение владельца не трогается; флаг задачи merge ставится.
+// Откат и возврат: выгрузка — все sending и needs_review и денежные маркеры done; при возврате неразобранные
+// снова на разборе, даже если Python переписал payload; удалённые Python маркеры done восстановлены; повторное
+// начисление Python после своего DELETE — на разбор; решение владельца не трогается; флаг задачи merge ставится.
 func TestExportAndReimport(t *testing.T) {
 	e := newEnv(t)
-	for i := int64(1); i <= 4; i++ {
+	for i := int64(1); i <= 7; i++ {
 		e.user(i)
 	}
 	e.exec(`INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at) VALUES
 		(1, 'email_consent', 'email_consent:1', 'needs_review', '{"state":"needs_review","bonus_done":true}', now(), now()),
 		(2, 'merge_old_db', 'merge:2', 'sending', '{"state":"sending","bonus_done":true,"amount":150}', now(), now()),
 		(3, 'merge_old_db', 'merge:3', 'needs_review', '{"state":"needs_review","bonus_done":true}', now(), now()),
-		(4, 'email_consent', 'email_consent:4', 'done', '{"state":"done","bonus_done":true}', now(), now())`)
+		(4, 'email_consent', 'email_consent:4', 'done', '{"state":"done","bonus_done":true}', now(), now()),
+		(5, 'email_consent', 'email_consent:5', 'done', '{"state":"done","bonus_done":true,"amount":"100.0"}', now(), now()),
+		(6, 'merge_sums', 'merge_sums:6', 'done', '{"state":"done","bonus_done":true,"amount":{"visits":4}}', now(), now()),
+		(7, 'email_consent', 'email_consent:7', 'done', '{"state":"done","bonus_done":true}', now(), now())`)
 	e.mergeTask(2, "failed", 150, true)
 	var buf bytes.Buffer
 	n, err := Export(context.Background(), e.pool, &buf)
-	if err != nil || n != 3 || strings.Count(buf.String(), "\n") != 3 || !strings.Contains(buf.String(), `"amount":150`) {
+	if err != nil || n != 3 || strings.Count(buf.String(), "\n") != 9 || !strings.Contains(buf.String(), `"amount":150`) {
 		t.Fatalf("export = %d, %v: %s", n, err, buf.String())
 	}
-	recs, err := ReadExport(&buf)
-	if err != nil || len(recs) != 3 {
+	full := buf.String()
+	recs, err := ReadExport(strings.NewReader(full))
+	if err != nil || len(recs) != 7 {
 		t.Fatalf("read = %v, %v", recs, err)
 	}
-	// Период Python: DELETE удалил строки журнала пользователя 1, merge:2 переписан (state пропал),
-	// задача merge — с флагом false; владелец закрыл merge:3.
-	e.exec(`DELETE FROM bonus_accrual_log WHERE user_id = 1`)
+	// Неполная выгрузка (нет итоговой строки, лишняя строка, чужой формат) не принимается.
+	lines := strings.SplitAfter(full, "\n")
+	for _, bad := range []string{strings.Join(lines[:len(lines)-2], ""), full + lines[1], strings.Join(lines[1:], ""), lines[0] + strings.Join(lines[2:], ""),
+		"{\"key\":\"\"}\n"} {
+		if _, err := ReadExport(strings.NewReader(bad)); err == nil {
+			t.Fatalf("bad export accepted: %q", bad)
+		}
+	}
+	// Период Python: DELETE удалил строки журнала пользователей 1, 4, 6; пользователя 5 тоже удалили, потом
+	// он вернулся, и Python начислил снова (строка без state); merge:2 переписан (state пропал), задача merge —
+	// с флагом false; владелец закрыл merge:3.
+	// Пользователь 7 тоже удалён и вернулся: строка pending без флага, по ней есть доказательство «не ушло».
+	e.exec(`DELETE FROM bonus_accrual_log WHERE user_id IN (1, 4, 5, 6, 7)`)
+	e.exec(`INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at) VALUES
+		(5, 'email_consent', 'email_consent:5', 'done', '{"bonus_done":true}', now(), now()),
+		(7, 'email_consent', 'email_consent:7', 'pending', '{"bonus_done":false}', now(), now())`)
 	e.exec(`UPDATE bonus_accrual_log SET payload = '{"bonus_done": true}' WHERE idempotency_key = 'merge:2'`)
 	e.exec(`UPDATE external_call_outbox SET payload = payload || '{"bonus_done": false}'`)
 	e.exec(`UPDATE bonus_accrual_log SET payload = payload || '{"state":"done","resolution":"confirmed_present"}'
 		WHERE idempotency_key = 'merge:3'`)
-	r, err := Takeover(context.Background(), e.pool, nil, recs, true)
-	if err != nil || r.Reimported != 2 || r.Restored != 1 {
+	r, err := Takeover(context.Background(), e.pool, map[string]bool{"consent:7": true}, recs, true)
+	if err != nil || r.Reimported != 2 || r.Restored != 1 || r.MarkersRestored != 2 || r.PythonRepaid != 1 {
 		t.Fatalf("takeover = %+v, %v", r, err)
 	}
 	if got := e.journal(); got != "email_consent:1:needs_review:needs_review:true,email_consent:4:done:done:true,"+
-		"merge:2:needs_review:needs_review:true,merge:3:needs_review:done:true" {
+		"email_consent:5:needs_review:needs_review:true,email_consent:7:done:done:true,merge:2:needs_review:needs_review:true,"+
+		"merge:3:needs_review:done:true,merge_sums:6:done:done:true" {
 		t.Fatalf("journal = %s", got)
+	}
+	if got := e.val(`SELECT (payload->'amount')::text FROM bonus_accrual_log WHERE idempotency_key = 'merge_sums:6'`); got != `{"visits": 4}` {
+		t.Fatalf("restored amount = %s", got)
 	}
 	if got := e.taskFlags(); got != "2:true" {
 		t.Fatalf("tasks = %s", got)
-	}
-	if _, err := ReadExport(strings.NewReader("{\"key\":\"\"}\n")); err == nil {
-		t.Fatal("bad export accepted")
 	}
 }
 

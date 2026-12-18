@@ -151,14 +151,17 @@ func run(args []string, addr string) error {
 	var wg sync.WaitGroup
 	consentBeat := beats.Add("consent_sync", cfg.ConsentInterval+30*time.Minute)
 	reconcileBeat := beats.Add("listmonk_reconcile", cfg.ReconcileInterval+30*time.Minute)
+	// Последний успешный прогон: при постоянно недоступном Listmonk цикл жив, но /health красный.
+	consentOK := beats.AddSuccess("consent_sync_success", cfg.ConsentInterval+30*time.Minute)
+	reconcileOK := beats.AddSuccess("listmonk_reconcile_success", cfg.ReconcileInterval+30*time.Minute)
 	wg.Add(5)
 	go func() {
 		defer wg.Done()
-		lmsync.Loop(wctx, "consent_sync", cfg.ConsentInterval, consentBeat, syncer.Consent)
+		lmsync.Loop(wctx, "consent_sync", cfg.ConsentInterval, consentBeat, consentOK, syncer.Consent)
 	}()
 	go func() {
 		defer wg.Done()
-		lmsync.Loop(wctx, "listmonk_reconcile", cfg.ReconcileInterval, reconcileBeat, syncer.Reconcile)
+		lmsync.Loop(wctx, "listmonk_reconcile", cfg.ReconcileInterval, reconcileBeat, reconcileOK, syncer.Reconcile)
 	}()
 	go func() {
 		defer wg.Done()
@@ -195,8 +198,12 @@ func run(args []string, addr string) error {
 // (2 мин) и закрытие HTTP (30 с) с запасом.
 const watchdogHardExit = 3 * time.Minute
 
+// readTimeout — срок чтения запроса вместе с телом. Меньше срока остановки (30 с): начатый при SIGTERM
+// запрос либо дочитывается и записывается, либо получает 408 и повторяется Teyca. var — для теста.
+var readTimeout = 20 * time.Second
+
 func serve(ctx context.Context, ln net.Listener, h http.Handler) error {
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: readTimeout}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 	slog.Info("serve_started", "addr", ln.Addr().String())

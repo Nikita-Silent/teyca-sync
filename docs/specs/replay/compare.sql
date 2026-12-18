@@ -2,7 +2,8 @@
 --   psql "$PY_URL" -XAt -f compare.sql > py.txt; psql "$GO_URL" -XAt -f compare.sql > go.txt; diff py.txt go.txt
 -- Время, id строк, токены захвата и тексты ошибок не сравниваются: они различаются по природе.
 \pset footer off
-SELECT '== inbox', status, event_type, count(*) FROM webhook_inbox GROUP BY 2, 3 ORDER BY 2, 3;
+-- Каждое событие по source_event_id: агрегат по типам и статусам скрыл бы потерю одного и лишнее другого.
+SELECT '== inbox', source_event_id, event_type, status FROM webhook_inbox ORDER BY source_event_id;
 SELECT '== users', user_id, email, phone, bonus, summ, summ_all, visits, visits_all, tags::text, referal,
     teyca_key1_sent, teyca_key2_sent
 FROM users ORDER BY user_id;

@@ -21,8 +21,10 @@ dropdb -h $H replay_b
 # события недели после T0 — в pending на обеих копиях (из каталога с week.csv)
 psql "$PY_URL" -f prepare.sql
 psql "$GO_URL" -f prepare.sql
+# бинарники собираются заранее: модуль Go — в каталоге go/, а kill -9 в шаге 5 бьёт по PID самого процесса
+(cd go && go build -o ../teyca-sync ./cmd/teyca-sync && go build -o ../stub ../docs/specs/replay/stub.go)
 # Go: служебная таблица goose (схему прода не меняет)
-DATABASE_URL="$GO_URL" go run ./go/cmd/teyca-sync migrate
+DATABASE_URL="$GO_URL" ./teyca-sync migrate
 ```
 
 ## 2. Заглушки, по экземпляру на версию
@@ -32,13 +34,16 @@ DATABASE_URL="$GO_URL" go run ./go/cmd/teyca-sync migrate
 ```sh
 psql "$PY_URL" -X --csv -t -c "SELECT subscriber_id, email, status, coalesce(list_ids, '') FROM listmonk_users
   WHERE subscriber_id IS NOT NULL" > seed.csv
+# карты Teyca: накопительные поля из users копии; заглушка хранит записанное PUT и отдаёт его на GET
+psql "$PY_URL" -X --csv -t -c "SELECT user_id, coalesce(summ, 0), coalesce(summ_all, 0), coalesce(visits, 0),
+  coalesce(visits_all, 0) FROM users" > cards.csv
 # DROP — user_id, на которых заглушка примет POST бонуса и оборвёт соединение (точки обрыва):
 # взять несколько пользователей с событием в week.csv, у которых ожидается бонус за согласие или merge.
-go run docs/specs/replay/stub.go -teyca :18081 -listmonk :18082 -journal py.jsonl -seed seed.csv -drop $DROP
-go run docs/specs/replay/stub.go -teyca :18091 -listmonk :18092 -journal go.jsonl -seed seed.csv -drop $DROP
+./stub -teyca :18081 -listmonk :18082 -journal py.jsonl -seed seed.csv -cards cards.csv -drop $DROP
+./stub -teyca :18091 -listmonk :18092 -journal go.jsonl -seed seed.csv -cards cards.csv -drop $DROP
 ```
 
-`-consent-amount` должен совпадать с `CONSENT_BONUS_AMOUNT`: по сумме заглушка отличает бонус за согласие от бонуса merge. Если старый бонус пользователя равен бонусу за согласие, тип в журнале будет `consent`; такие строки разбираются по журналу бонусов в БД.
+`-consent-amount` должен совпадать с `CONSENT_BONUS_AMOUNT`: по сумме заглушка отличает бонус за согласие от бонуса merge. POST пишется строкой на каждое начисление в теле: совмещённый POST Python (согласие и merge сразу) даёт две строки. Если старый бонус пользователя равен бонусу за согласие, тип в журнале будет `consent`; такие строки разбираются по журналу бонусов в БД.
 
 ## 3. Прогон
 
@@ -50,15 +55,19 @@ DATABASE_URL="postgresql+asyncpg://…/replay_py" TEYCA_BASE_URL=http://127.0.0.
   uv run python -m app.workers.run_worker
 # Go
 DATABASE_URL="$GO_URL" TEYCA_BASE_URL=http://127.0.0.1:18091 LISTMONK_URL=http://127.0.0.1:18092 \
-  go run ./go/cmd/teyca-sync serve
+  ./teyca-sync serve
 ```
 
-Остановить обе версии, когда очереди разобраны. Строки `failed` у точек обрыва в Python дойдут до `dead` не скоро, их не ждать:
+Остановить обе версии, когда очереди разобраны: незавершённых строк нет, кроме `failed` у точек обрыва в Python (они дойдут до `dead` не скоро). `failed` с запланированным повтором — тоже незавершённая работа, их считать и разбирать поимённо:
 
 ```sql
-SELECT (SELECT count(*) FROM webhook_inbox WHERE status IN ('pending', 'processing')) inbox,
-       (SELECT count(*) FROM external_call_outbox WHERE status IN ('pending', 'processing')) outbox;
+SELECT 'inbox', id, source_event_id, status, attempts FROM webhook_inbox WHERE status IN ('pending', 'processing', 'failed')
+UNION ALL
+SELECT 'outbox', id, dedupe_key, status, attempts FROM external_call_outbox WHERE status IN ('pending', 'processing', 'failed')
+ORDER BY 1, 2;
 ```
+
+Каждая строка списка — либо точка обрыва из `$DROP` (по `user_id` в `dedupe_key` или payload), либо расхождение.
 
 ## 4. Сравнение
 
@@ -71,7 +80,12 @@ jq -r 'select(.svc=="teyca" and .method=="POST") | "\(.kind) \(.user_id)"' py.js
 jq -r 'select(.svc=="teyca" and .method=="POST") | "\(.kind) \(.user_id)"' go.jsonl | sort | uniq -c > go.posts
 awk '$1 > 1' go.posts   # должно быть пусто
 diff py.posts go.posts
+# перенос сумм: не больше одного PUT с суммами на пользователя и итоговые значения карт
+jq -r 'select(.kind=="update_pass" and (.body | test("summ|visits"))) | .user_id' go.jsonl | sort | uniq -c | awk '$1 > 1'  # пусто
+curl -s localhost:18091/stub/cards > go.cards; curl -s localhost:18081/stub/cards > py.cards
 ```
+
+Итоговые карты Go проверяются по `cards.csv` и старой базе: у слитых за неделю каждое из четырёх полей равно исходному плюс история один раз; у остальных — исходному.
 
 Ожидаемые расхождения — только исправления раздела 2 спеки:
 
@@ -86,11 +100,11 @@ diff py.posts go.posts
 
 ## 5. Цикл переходов Go → Python → Go
 
-На копии Go после сравнения, по шагам `docs/specs/switch/README.md`, но командами `go run` вместо compose. Заглушка Go перезапускается с `-hang $HANG`: на этом `user_id` она примет POST бонуса и не ответит.
+На копии Go после сравнения, по шагам `docs/specs/switch/README.md`, но бинарниками из шага 1 вместо compose (`kill -9` — по PID `pgrep -x teyca-sync`). Заглушка Go перезапускается с `-hang $HANG`: на этом `user_id` она примет POST бонуса и не ответит.
 
 1. В `webhook_inbox` копии добавить новый UPDATE (с бонусом для `$HANG`) и DELETE другого пользователя; запустить `serve`. Когда в журнале заглушки появится POST `$HANG` с `"hang":true`, выполнить `kill -9` процесса `serve`. Журнал Go остаётся в `sending`.
-2. Откат: `DATABASE_URL="$GO_URL" go run ./go/cmd/teyca-sync rollback-export --out rollback.jsonl`. Число строк должно совпасть с `count(*)` `sending` и `needs_review`.
+2. Откат: `DATABASE_URL="$GO_URL" ./teyca-sync rollback-export --out rollback.jsonl`. Число строк должно совпасть с `count(*)` `sending` и `needs_review`.
 3. Python `worker` на копии Go (заглушка Python): он не должен отправить POST для `$HANG` и для записей из выгрузки — проверить по журналу заглушки.
 4. Остановить Python и вернуться на Go: `takeover --apply --import rollback.jsonl`, затем `serve`.
 
-Что проверяется: в журналах заглушек на каждый `(тип, user_id)` не больше одного POST за весь цикл, кроме точек обрыва Python; `$HANG` и записи из выгрузки после возврата снова в `needs_review`; DELETE-пользователь не получил ни одного запроса после удаления.
+Что проверяется: в журналах заглушек на каждый `(тип, user_id)` не больше одного POST за весь цикл, кроме точек обрыва Python; `$HANG` и записи из выгрузки после возврата снова в `needs_review`; DELETE-пользователь не получил ни одного запроса после удаления; PUT сумм на пользователя не больше одного, итоговые четыре поля карт (`/stub/cards`) — исходные плюс история один раз, в том числе после DELETE и принятого запроса с оборванным ответом.

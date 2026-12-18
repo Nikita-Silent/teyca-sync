@@ -2,10 +2,13 @@
 
 // Заглушки Teyca и Listmonk для разового прогона (спека, раздел 5). Только стандартная библиотека:
 //
-//	go run docs/specs/replay/stub.go -teyca :18081 -listmonk :18082 -journal go.jsonl \
-//	    -seed seed.csv -drop 5,17 -consent-amount 100.0
+//	go build -o stub docs/specs/replay/stub.go
+//	./stub -teyca :18081 -listmonk :18082 -journal go.jsonl -seed seed.csv -cards cards.csv -drop 5,17 -consent-amount 100.0
 //
-// Каждый запрос пишется строкой JSON в журнал. На user_id из -drop заглушка принимает POST бонуса
+// Каждый запрос пишется строкой JSON в журнал; POST бонуса — строкой на каждое начисление в теле (у Python
+// согласие и merge бывают в одном POST). Карты Teyca хранят summ, summ_all, visits, visits_all: PUT их
+// меняет, GET отдаёт записанное (-cards — CSV «user_id,summ,summ_all,visits,visits_all» из users копии),
+// GET /stub/cards — итоговые значения всех карт. На user_id из -drop заглушка принимает POST бонуса
 // целиком и обрывает соединение без ответа — точка обрыва. На user_id из -hang POST бонуса принимается
 // и ответ не приходит, пока клиент не отключится: так процесс убивают посреди запроса (падение в sending). Listmonk держит подписчиков в памяти;
 // -seed — CSV «subscriber_id,email,status,list_ids» из listmonk_users копии (см. README.md).
@@ -36,6 +39,7 @@ type entry struct {
 	UserID int64     `json:"user_id,omitempty"`
 	Kind   string    `json:"kind,omitempty"` // consent | merge | update_pass | get_pass
 	Body   string    `json:"body,omitempty"`
+	Value  string    `json:"value,omitempty"` // сумма одного начисления
 	Drop   bool      `json:"drop,omitempty"`
 	Hang   bool      `json:"hang,omitempty"`
 }
@@ -66,6 +70,8 @@ var (
 	drop      = map[int64]bool{}
 	hang      = map[int64]bool{}
 	consent   string
+	cards     = map[int64]map[string]json.Number{}
+	cardKeys  = []string{"summ", "summ_all", "visits", "visits_all"}
 	passPath  = regexp.MustCompile(`^/v1/[^/]+/passes/(userid/)?(\d+)(/bonuses)?$`)
 	subPath   = regexp.MustCompile(`^/api/subscribers/(\d+)$`)
 	tokenPath = regexp.MustCompile(`^/v1/[^/]+/`) // токен в журнал не пишется
@@ -76,6 +82,7 @@ func main() {
 	lmAddr := flag.String("listmonk", ":18082", "")
 	journalPath := flag.String("journal", "journal.jsonl", "")
 	seed := flag.String("seed", "", "")
+	cardsCSV := flag.String("cards", "", "")
 	dropIDs := flag.String("drop", "", "")
 	hangIDs := flag.String("hang", "", "")
 	flag.StringVar(&consent, "consent-amount", "100.0", "")
@@ -94,6 +101,9 @@ func main() {
 	}
 	if *seed != "" {
 		loadSeed(*seed)
+	}
+	if *cardsCSV != "" {
+		loadCards(*cardsCSV)
 	}
 	go func() { log.Fatal(http.ListenAndServe(*lmAddr, http.HandlerFunc(listmonk))) }()
 	log.Fatal(http.ListenAndServe(*teycaAddr, http.HandlerFunc(teyca)))
@@ -129,6 +139,37 @@ func loadSeed(path string) {
 	}
 }
 
+func loadCards(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		log.Fatal(err)
+	}
+	rows, err := csv.NewReader(f).ReadAll()
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, r := range rows {
+		id, err := strconv.ParseInt(r[0], 10, 64)
+		if err != nil || len(r) < 5 {
+			continue
+		}
+		c := card(id)
+		for i, k := range cardKeys {
+			if v := strings.TrimSpace(r[i+1]); v != "" {
+				c[k] = json.Number(v)
+			}
+		}
+	}
+}
+
+// card — карта пользователя; новых нулями.
+func card(id int64) map[string]json.Number {
+	if cards[id] == nil {
+		cards[id] = map[string]json.Number{"summ": "0", "summ_all": "0", "visits": "0", "visits_all": "0"}
+	}
+	return cards[id]
+}
+
 func write(e entry) {
 	e.At = time.Now().UTC()
 	_ = journal.Encode(e)
@@ -139,6 +180,10 @@ func teyca(w http.ResponseWriter, r *http.Request) {
 	mu.Lock()
 	defer mu.Unlock()
 	e := entry{Svc: "teyca", Method: r.Method, Path: tokenPath.ReplaceAllString(r.URL.Path, "/v1/{token}/"), Body: string(body)}
+	if r.URL.Path == "/stub/cards" {
+		_ = json.NewEncoder(w).Encode(cards)
+		return
+	}
 	m := passPath.FindStringSubmatch(r.URL.Path)
 	if m == nil {
 		write(e)
@@ -150,7 +195,11 @@ func teyca(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && m[1] != "":
 		e.Kind = "get_pass"
 		write(e)
-		fmt.Fprintf(w, `{"pass":{"user_id":%d,"summ":0,"summ_all":0,"visits":0,"visits_all":0}}`, e.UserID)
+		out := map[string]any{"user_id": e.UserID}
+		for k, v := range card(e.UserID) {
+			out[k] = v
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"pass": out})
 	case r.Method == http.MethodPost && m[3] != "":
 		var in struct {
 			Bonus []struct {
@@ -158,12 +207,17 @@ func teyca(w http.ResponseWriter, r *http.Request) {
 			} `json:"bonus"`
 		}
 		_ = json.Unmarshal(body, &in)
-		e.Kind = "merge"
-		if len(in.Bonus) == 1 && sameAmount(in.Bonus[0].Value.String(), consent) {
-			e.Kind = "consent"
-		}
 		e.Drop, e.Hang = drop[e.UserID], hang[e.UserID]
-		write(e)
+		for _, b := range in.Bonus { // строка на каждое начисление
+			e.Kind, e.Value = "merge", b.Value.String()
+			if sameAmount(e.Value, consent) {
+				e.Kind = "consent"
+			}
+			write(e)
+		}
+		if len(in.Bonus) == 0 {
+			write(e)
+		}
 		if e.Hang {
 			mu.Unlock() // остальные запросы идут, пока этот висит
 			<-r.Context().Done()
@@ -180,6 +234,15 @@ func teyca(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPut && m[1] == "":
 		e.Kind = "update_pass"
 		write(e)
+		var in map[string]json.RawMessage // в теле бывают и строки (key1, key2)
+		_ = json.Unmarshal(body, &in)
+		c := card(e.UserID)
+		for _, k := range cardKeys {
+			var v json.Number
+			if raw, ok := in[k]; ok && json.Unmarshal(raw, &v) == nil {
+				c[k] = v
+			}
+		}
 		_, _ = io.WriteString(w, `{}`)
 	default:
 		write(e)

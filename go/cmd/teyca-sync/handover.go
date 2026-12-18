@@ -88,6 +88,10 @@ func (t *takeoverArgs) run(ctx context.Context, pool *pgxpool.Pool) error {
 	if r.Restored > 0 { // Python DELETE удалил строки на разборе — они восстановлены из выгрузки
 		slog.Warn("takeover_restored_deleted_records", "count", r.Restored)
 	}
+	slog.Info("takeover_paid_markers", "restored", r.MarkersRestored, "python_repaid", r.PythonRepaid)
+	if r.PythonRepaid > 0 { // Go начислил до отката, Python после DELETE начислил снова — на разборе
+		slog.Warn("takeover_python_repaid_after_delete", "count", r.PythonRepaid)
+	}
 	return nil
 }
 
@@ -104,17 +108,32 @@ func parseExport(args []string) (*exportArgs, error) {
 	return e, nil
 }
 
-// run пишет файл целиком или не пишет: O_EXCL — старую выгрузку не затираем.
+// run пишет файл целиком или не пишет: сначала --out.partial, после успешной записи и fsync — жёсткая ссылка
+// под итоговым именем (существующую выгрузку не затирает), затем .partial удаляется. Сбой оставляет только
+// .partial, который импорт не примет (нет итоговой строки).
 func (e *exportArgs) run(ctx context.Context, pool *pgxpool.Pool) error {
-	f, err := os.OpenFile(e.out, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if _, err := os.Lstat(e.out); err == nil {
+		return diag.Safef("rollback-export: --out file exists")
+	}
+	tmp := e.out + ".partial"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return diag.Safef("rollback-export: cannot create --out file (exists?)")
+		return diag.Safef("rollback-export: cannot create %s (left from a failed run?)", ".partial file")
 	}
 	n, err := handover.Export(ctx, pool, f)
+	if err == nil {
+		err = f.Sync()
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
+	if err == nil {
+		err = os.Link(tmp, e.out)
+	}
 	if err != nil {
+		return err
+	}
+	if err := os.Remove(tmp); err != nil {
 		return err
 	}
 	slog.Info("rollback_export_done", "records", n)

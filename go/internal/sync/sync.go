@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -53,10 +52,14 @@ type Runner struct {
 
 // Loop — как scheduled_task.py, но с паузой minPause, пока прогон что-то обработал, иначе пауза interval.
 // beat — отметка цикла для watchdog и /health, перед каждым прогоном.
-func Loop(ctx context.Context, name string, interval time.Duration, beat func(), run func(context.Context) (int, error)) {
+// beat — цикл жив (перед прогоном), ok — прогон завершился без ошибки.
+func Loop(ctx context.Context, name string, interval time.Duration, beat, ok func(), run func(context.Context) (int, error)) {
 	for ctx.Err() == nil {
 		beat()
 		n, err := run(ctx)
+		if err == nil {
+			ok()
+		}
 		if err != nil && ctx.Err() == nil {
 			slog.Error(name+"_failed", "error", diag.String(err))
 			n = 0
@@ -174,22 +177,12 @@ func (r *Runner) markConsent(ctx context.Context, userID int64, d listmonk.Delta
 		if !isBlocked {
 			return nil
 		}
-		if err := enqueueBlock(ctx, tx, "consent-sync", userID, d.ID); err != nil {
+		if err := outbox.EnqueueConsentBlock(ctx, tx, "consent-sync", userID, d.ID); err != nil {
 			return err
 		}
 		slog.Info("consent_sync_blocked", "user_id", userID, "subscriber_id", d.ID)
 		return nil
 	})
-}
-
-// enqueueBlock — задача teyca_block_consent «один раз» на пользователя: ключ общий для consent-sync и сверки.
-func enqueueBlock(ctx context.Context, tx pgx.Tx, origin string, userID, subID int64) error {
-	trace := fmt.Sprintf("%s:%d:%d", origin, userID, subID)
-	source := fmt.Sprintf("%s:%d", origin, subID)
-	_, err := outbox.EnqueueOnce(ctx, tx, outbox.Task{Operation: outbox.OpTeycaBlockConsent,
-		DedupeKey: fmt.Sprintf("consent-block:%d", userID), UserID: userID, Payload: map[string]any{"status": "blocked"},
-		TraceID: &trace, SourceEvent: &source})
-	return err
 }
 
 // Reconcile — один прогон reconcile (listmonk_reconcile_worker.py:160-245): фаза 1 по изменениям
@@ -404,7 +397,27 @@ func (r *Runner) consistency(ctx context.Context) (int, error) {
 		if err != nil {
 			return restored, err
 		}
-		st, err := r.Listmonk.Restore(ctx, deref(x.email), lists, attribs, deref(x.status))
+		// Перед изменением в Listmonk: подписчик, найденный по email, не связан с другим пользователем.
+		check := func(ctx context.Context, id int64) error {
+			if id == 0 {
+				return nil
+			}
+			users, err := r.usersBySubscriber(ctx, id)
+			if err != nil {
+				return err
+			}
+			for _, u := range users {
+				if u != x.userID {
+					return diag.Safef("%w: subscriber_id is mapped to another user", errMappingConflict)
+				}
+			}
+			return nil
+		}
+		st, err := r.Listmonk.Restore(ctx, deref(x.email), lists, attribs, deref(x.status), check)
+		if errors.Is(err, errMappingConflict) {
+			log.Error("listmonk_reconcile_mapping_conflict", "error", diag.String(err))
+			continue
+		}
 		if err != nil {
 			var le *listmonk.Error
 			if !errors.As(err, &le) || le.Status == 0 { // нет ответа: не ждать таймаут на каждой строке
@@ -414,7 +427,9 @@ func (r *Runner) consistency(ctx context.Context) (int, error) {
 			log.Error("listmonk_reconcile_restore_failed", "error", diag.String(err)) // ответ по одной строке проход не обрывает
 			continue
 		}
-		err = r.writeMapping(ctx, x.userID, st.ID, deref(x.email), st.Status, st.ListIDs, attribs, &x.subID, false)
+		// Живая запись, принятая по email, привязывается с фактическим статусом; если она заблокирована —
+		// блокировка в Teyca ставится той же транзакцией, как при первичной привязке в фазе 1.
+		err = r.writeMapping(ctx, x.userID, st.ID, deref(x.email), st.Status, st.ListIDs, attribs, &x.subID, st.Existing && st.Blocked)
 		switch {
 		case errors.Is(err, errMappingGone):
 			log.Warn("listmonk_reconcile_consistency_mapping_changed_after_restore", "new_subscriber_id", st.ID)
@@ -496,7 +511,7 @@ func (r *Runner) writeMapping(ctx context.Context, userID, subID int64, email, s
 		if err != nil || !block {
 			return err
 		}
-		return enqueueBlock(ctx, tx, "reconcile", userID, subID)
+		return outbox.EnqueueConsentBlock(ctx, tx, "reconcile", userID, subID)
 	})
 }
 

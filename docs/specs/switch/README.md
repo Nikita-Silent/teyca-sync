@@ -79,7 +79,7 @@ API хуков Teyca (`docs/teyca-api.md`, раздел «Webhook»): `GET /v1/{
    - в логе Go есть `webhook_received` этого типа (`docker compose --profile go logs go-app | grep webhook_received`).
 
    При ошибке или таймауте `PUT` из `GET` видно, куда смотрит каждый хук: дальше либо продолжить, либо вернуть хук на старый URL из `hooks-before.json`.
-3. Когда все три хука смотрят на Go и прошло 5 минут — `docker compose stop app`. До этого оба приёмника пишут в один `webhook_inbox`, а uvicorn и Go при `SIGTERM` дорабатывают начатые запросы.
+3. Когда все три хука смотрят на Go и прошло 5 минут — `docker compose stop app`. До этого оба приёмника пишут в один `webhook_inbox`, а uvicorn и Go при `SIGTERM` дорабатывают начатые запросы. Go читает запрос вместе с телом не дольше 20 с (меньше 30 с остановки HTTP): медленный запрос получает 408 и повторяется Teyca, а не обрывается на остановке. У uvicorn такого срока нет — если в логе Python есть незавершённые запросы, подождать дольше. Доставку Teyca на недоступный адрес проверять отдельно.
 
 ## Откат
 
@@ -94,21 +94,21 @@ API хуков Teyca (`docs/teyca-api.md`, раздел «Webhook»): `GET /v1/{
    docker compose --profile go stop go-app
    docker compose --profile go ps -a go-app   # State: exited
    ```
-3. **После остановки Go и до запуска Python `worker`** выгрузить все записи `sending` и `needs_review`: тип, `user_id`, сумма, время. Файл не перезаписывается: если он есть, команда откажет.
+3. **После остановки Go и до запуска Python `worker`** выгрузить все записи `sending` и `needs_review` и денежные маркеры `done` (оплаченное: Python DELETE удалит и их): тип, `user_id`, сумма, время. Файл пишется как `.partial` и появляется под итоговым именем только целиком; существующий файл не перезаписывается, оставшийся от сбоя `.partial` надо удалить вручную. Импорт принимает только полный файл (заголовок формата и итоговая строка с числом записей).
    ```sh
    mkdir -p handover
    docker compose --profile go run --rm --user "$(id -u):$(id -g)" -v "$PWD/handover:/handover" go-app \
      rollback-export --out /handover/rollback-$(date +%F).jsonl
-   wc -l handover/rollback-*.jsonl
+   grep -c '"state":"\(sending\|needs_review\)"' handover/rollback-*.jsonl
    psql "$DATABASE_URL" -Atc "SELECT count(*) FROM bonus_accrual_log WHERE payload->>'state' IN ('sending', 'needs_review')"
    ```
-   Три числа должны совпасть: `records` в логе `rollback_export_done`, `wc -l` и `count`. Python при записи затрёт `state`, а DELETE удалит строки, поэтому файл — единственный список разбора на время Python. Хранить вместе с бэкапом.
+   Три числа должны совпасть: `records` в логе `rollback_export_done` (записи на разборе), `grep -c` и `count`. Python при записи затрёт `state`, а DELETE удалит строки, поэтому файл — единственный список разбора на время Python. Хранить вместе с бэкапом.
 4. Запустить Python `worker`: `docker compose up -d worker`.
 5. Записи `sending` и `needs_review` Python видит как `bonus_done=true` и POST не повторяет.
 
 **Записи из выгрузки во время работы Python не закрывать.** Python переписывает payload целиком и сотрёт `resolution`, и после возврата запись снова встанет на разбор. Разбирать до отката или после возврата на Go.
 
-Возврат на Go — снова этап 1, с `--import` этой выгрузки (шаг 5). Строки, которые за это время удалил DELETE Python (он, в отличие от Go, удаляет журнал пользователя), восстанавливаются из выгрузки на разбор; в логе — `takeover_restored_deleted_records`.
+Возврат на Go — снова этап 1, с `--import` этой выгрузки (шаг 5). Строки, которые за это время удалил DELETE Python (он, в отличие от Go, удаляет журнал пользователя), восстанавливаются из выгрузки: записи на разбор — на разбор (`takeover_restored_deleted_records`), маркеры `done` — как `done`, чтобы Go не начислил второй раз (`takeover_paid_markers`). Если Python после своего DELETE создал строку заново и снова начислил (`bonus_done=true` без `state`), это повторное начисление: строка уходит на разбор, в логе `takeover_python_repaid_after_delete`.
 
 ## Ручной разбор записей `needs_review`
 

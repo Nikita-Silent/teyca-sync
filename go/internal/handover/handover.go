@@ -55,6 +55,10 @@ type Report struct {
 	Pending     int // кандидатов с доказательством «запроса не было»
 	Reimported  int // записей из выгрузки отката снова на разборе
 	Restored    int // из них восстановлено из выгрузки: строку удалил DELETE Python
+	// Маркеры оплаченного (done) из выгрузки: строку удалил DELETE Python — восстановлена как done.
+	MarkersRestored int
+	// Оплачено Go до отката, а Python строку удалил, создал заново и снова начислил — на разбор.
+	PythonRepaid int
 }
 
 // Takeover — этап 1, шаги 2–5, одной транзакцией. Все кандидаты становятся needs_review, кроме
@@ -116,6 +120,12 @@ func Takeover(ctx context.Context, pool *pgxpool.Pool, notSent map[string]bool, 
 		}
 	}
 	for _, rec := range imported {
+		if rec.State == "done" {
+			if err := restoreMarker(ctx, tx, rec, &r); err != nil {
+				return r, err
+			}
+			continue
+		}
 		// Python не знает state: строку мог переписать, а его DELETE — удалить (Go строки журнала хранит).
 		// Удалённая строка восстанавливается из выгрузки. Решение владельца (resolution) не трогаем.
 		var amount any
@@ -193,40 +203,115 @@ func mark(ctx context.Context, tx pgx.Tx, c Candidate, state string) (bool, erro
 	return tag.RowsAffected() > 0, err
 }
 
-// Export — откат, шаг 2: все записи sending и needs_review строками JSON в w. Возвращает их число —
-// сверить с SELECT count(*) до запуска Python worker.
+// restoreMarker — денежный маркер done из выгрузки (Н1: «операция + user_id» оплачена). Нет строки (DELETE
+// Python) — восстанавливается done. Строка pending (Python создал заново, флаг не ставил; или --not-sent) —
+// done: Go уже начислил. Строка Python без state с bonus_done=true — Python начислил второй раз: на разбор.
+// sending, needs_review, done Go и решение владельца не трогаются.
+func restoreMarker(ctx context.Context, tx pgx.Tx, rec Record, r *Report) error {
+	var amount any
+	if len(rec.Amount) > 0 && string(rec.Amount) != "null" {
+		amount = string(rec.Amount)
+	}
+	var inserted bool
+	var state string
+	err := tx.QueryRow(ctx, `INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, error_text,
+			processed_at, created_at, updated_at)
+		VALUES ($2, $3, $1, 'done', jsonb_strip_nulls(jsonb_build_object('state', 'done', 'bonus_done', true, 'amount', $4::jsonb)),
+			'rollback export: paid marker restored', now(), now(), now())
+		ON CONFLICT ON CONSTRAINT uq_bonus_accrual_idempotency_key DO UPDATE SET updated_at = now(),
+			status = CASE WHEN bonus_accrual_log.payload->>'state' IS NULL THEN 'needs_review' ELSE 'done' END,
+			error_text = CASE WHEN bonus_accrual_log.payload->>'state' IS NULL
+				THEN 'rollback export: paid by go, recreated and paid again by python' ELSE 'rollback export: paid by go' END,
+			payload = coalesce(bonus_accrual_log.payload, '{}') || jsonb_build_object('bonus_done', true,
+				'state', CASE WHEN bonus_accrual_log.payload->>'state' IS NULL THEN 'needs_review' ELSE 'done' END)
+		WHERE bonus_accrual_log.payload->>'resolution' IS NULL AND (bonus_accrual_log.payload->>'state' = 'pending'
+			OR bonus_accrual_log.payload->>'state' IS NULL AND coalesce((bonus_accrual_log.payload->>'bonus_done')::bool, false))
+		RETURNING xmax = 0, payload->>'state'`, rec.Key, rec.UserID, rec.Reason, amount).Scan(&inserted, &state)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil
+	case err != nil:
+		return err
+	case inserted:
+		r.MarkersRestored++
+	case state == "needs_review":
+		r.PythonRepaid++
+	}
+	return nil
+}
+
+// exportFormat — первая строка выгрузки; последняя — {"records": N}. Без них файл неполный.
+const exportFormat = "teyca-sync-rollback-export/2"
+
+type exportHeader struct {
+	Format string `json:"format"`
+}
+
+type exportFooter struct {
+	Records *int `json:"records"`
+}
+
+// Export — откат, шаг 2: записи sending и needs_review и денежные маркеры done (оплаченное Go или Python —
+// Python DELETE их удалит, а вернуть их нужно при возврате) строками JSON в w, с заголовком формата и
+// итоговой строкой. Возвращает число записей на разборе (sending, needs_review) — сверить с SELECT count(*).
 func Export(ctx context.Context, pool *pgxpool.Pool, w io.Writer) (int, error) {
-	rows, err := pool.Query(ctx, `SELECT idempotency_key, reason, user_id, payload->>'state', payload->'amount', updated_at
-		FROM bonus_accrual_log WHERE payload->>'state' IN ('sending', 'needs_review') ORDER BY id`)
+	rows, err := pool.Query(ctx, `SELECT idempotency_key, reason, user_id, coalesce(payload->>'state', 'done'),
+			payload->'amount', updated_at
+		FROM bonus_accrual_log WHERE payload->>'state' IN ('sending', 'needs_review', 'done')
+			OR payload->>'state' IS NULL AND coalesce((payload->>'bonus_done')::bool, false) ORDER BY id`)
 	if err != nil {
 		return 0, err
 	}
 	enc := json.NewEncoder(w)
-	n := 0
+	if err := enc.Encode(exportHeader{exportFormat}); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	n, review := 0, 0
 	var rec Record
 	var amount []byte
 	_, err = pgx.ForEachRow(rows, []any{&rec.Key, &rec.Reason, &rec.UserID, &rec.State, &amount, &rec.UpdatedAt}, func() error {
 		rec.Amount = amount
 		n++
+		if rec.State != "done" {
+			review++
+		}
 		return enc.Encode(rec)
 	})
-	return n, err
+	if err != nil {
+		return 0, err
+	}
+	return review, enc.Encode(exportFooter{&n})
 }
 
-// ReadExport читает выгрузку Export.
+// ReadExport читает выгрузку Export: заголовок формата, записи, итоговая строка с их числом.
 func ReadExport(r io.Reader) ([]Record, error) {
-	var out []Record
+	var lines [][]byte
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	for sc.Scan() {
-		if len(sc.Bytes()) == 0 {
-			continue
+		if len(sc.Bytes()) > 0 {
+			lines = append(lines, append([]byte(nil), sc.Bytes()...))
 		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	var h exportHeader
+	if len(lines) < 2 || json.Unmarshal(lines[0], &h) != nil || h.Format != exportFormat {
+		return nil, diag.Safef("export: unknown format or empty file (want %s)", exportFormat)
+	}
+	var f exportFooter
+	if json.Unmarshal(lines[len(lines)-1], &f) != nil || f.Records == nil || *f.Records != len(lines)-2 {
+		return nil, diag.Safef("export: incomplete file (no final line or wrong record count)")
+	}
+	out := make([]Record, 0, len(lines)-2)
+	for i, l := range lines[1 : len(lines)-1] {
 		var rec Record
-		if err := json.Unmarshal(sc.Bytes(), &rec); err != nil || rec.Key == "" {
-			return nil, diag.Safef("export line %d: not a record", len(out)+1)
+		if err := json.Unmarshal(l, &rec); err != nil || rec.Key == "" {
+			return nil, diag.Safef("export line %d: not a record", i+2)
 		}
 		out = append(out, rec)
 	}
-	return out, sc.Err()
+	return out, nil
 }
