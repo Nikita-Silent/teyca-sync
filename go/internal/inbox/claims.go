@@ -10,12 +10,13 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/outbox"
 )
 
 // claimsMarker — строка журнала «закрепление прежних слияний выполнено» (user_id 0, не деньги).
-const claimsMarker = "merge_claim_backfill:v1"
+const claimsMarker = "merge_claim_backfill:v2" // v1 — черновик до первого запуска Go, без id_column
 
 // claimsLock — ключ pg_advisory_xact_lock закрепления: два процесса при перекрывающемся деплое не строят его вдвоём.
 const claimsLock = 0x7465796361_02 // "teyca" + 02
@@ -44,11 +45,14 @@ const (
 // Старая БД нужна только до отметки: потом её недоступность старт не останавливает. Колонка ID, выбранная
 // при закреплении, записана в отметке и закрепляется за процессом (Pin): ключи *:old:<ID> не меняют смысл.
 func BackfillLegacyClaims(ctx context.Context, pool *pgxpool.Pool, old *oldb.Repo) error {
-	var col string
-	err := pool.QueryRow(ctx, `SELECT coalesce(payload->>'id_column', '') FROM bonus_accrual_log WHERE idempotency_key = $1`,
+	var col *string
+	err := pool.QueryRow(ctx, `SELECT payload->>'id_column' FROM bonus_accrual_log WHERE idempotency_key = $1`,
 		claimsMarker).Scan(&col)
 	if err == nil {
-		old.Pin(col)
+		if col == nil || *col == "" { // отметку пишет только этот код, всегда с колонкой: иначе её правили руками
+			return diag.Safef("%s: id_column is missing", claimsMarker)
+		}
+		old.Pin(*col)
 		return nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {

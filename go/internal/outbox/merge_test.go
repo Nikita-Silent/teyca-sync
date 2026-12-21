@@ -264,3 +264,37 @@ func TestOwnerWaitsYoungAttempt(t *testing.T) {
 		t.Fatalf("after opTimeout: %s", e.state("merge:old:1"))
 	}
 }
+
+// Окно бюджета и запас до срока проверяются после финальной сверки, непосредственно перед запросом:
+// сверка пересекла границу окна или съела запас — запрос не уходит, шаг возвращается в pending.
+func TestBudgetAndDeadlineAfterLastCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		check func(e *env)
+		ttl   time.Duration
+	}{
+		{"window", func(e *env) { e.clk.Advance(1100 * time.Millisecond) }, time.Minute},
+		{"deadline", func(*env) { time.Sleep(1500 * time.Millisecond) }, 6 * time.Second},
+	} {
+		e := newEnv(t)
+		e.goMerge("501", map[string]any{})
+		e.exec(`UPDATE external_call_outbox SET status = 'processing', locked_by = 'tok'`)
+		c := claim{ID: e.val(`SELECT id::bigint FROM external_call_outbox`).(int64), Token: "tok", Op: OpMergeFinalize, UserID: 1,
+			Payload: map[string]any{}}
+		ctx, cancel := context.WithTimeout(context.Background(), tc.ttl) // запас: таймаут клиента Teyca 5 с
+		sent, checks := 0, 0
+		err := e.d.runMoneyStep(ctx, c, moneyStep{key: "merge:old:501", reason: "merge_old_db",
+			prepare: func(context.Context) (any, error) { return 1, nil },
+			send:    func(context.Context, any) error { sent++; return nil },
+			check: func(context.Context, queryer) error {
+				if checks++; checks == 2 { // первая — в CAS, вторая — lastCheck
+					tc.check(e)
+				}
+				return nil
+			}})
+		cancel()
+		if !errors.Is(err, errNotSent) || sent != 0 || e.state("merge:old:501") != statePending {
+			t.Fatalf("%s: err = %v, sent = %d, journal = %q", tc.name, err, sent, e.state("merge:old:501"))
+		}
+	}
+}
