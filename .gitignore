@@ -1,36 +1,12 @@
-# Editable install
-*.egg-info/
-*.egg
-pip-wheel-metadata/
-build/
-dist/
-
-# Virtual env
-.venv/
-venv/
-env/
-
-# Python
-__pycache__/
-*.py[cod]
-*.pyo
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-.coverage.*
-htmlcov/
-.hypothesis/
-.tox/
-.nox/
-beads_teyca-sync/*
-config.yaml
-.dolt*
 # Env (secrets)
 .env
 !.env.example
 .env.local
 .env.*.local
+
+# Go build output (go build -o в корне, docs/specs/replay)
+/teyca-sync
+/stub
 
 # IDE
 .idea/
@@ -42,12 +18,8 @@ config.yaml
 .DS_Store
 *.log
 
-# Дампы БД (персональные данные — никогда в git)
+# Дампы БД и выгрузки прогона (персональные данные — никогда в git)
 *.dump
 *.sql.gz
 *.backup
-
-# Beads / Dolt files (added by bd init)
-.dolt/
-*.db
-.beads-credential-key
+week.csv

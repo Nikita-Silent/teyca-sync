@@ -1,10 +1,11 @@
 // Command teyca-sync: migrate — миграции схемы; serve — миграции, затем HTTP и воркеры; replay-dead — вернуть dead-строки
 // webhook_inbox в очередь; takeover — план разового приёма задач у Python (записывает migrate, спека, раздел 5);
-// healthcheck — проверка /live для Docker (в образе distroless нет curl).
+// healthcheck — проверка /health служебного порта для Docker (в образе distroless нет curl).
 package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"io"
@@ -55,7 +56,7 @@ func run(args []string, addr string) error {
 			return usage
 		}
 	case "healthcheck":
-		return healthcheck(addr)
+		return healthcheck(config.ServiceAddr())
 	case "replay-dead":
 		r, err := parseReplay(args[1:])
 		if err != nil {
@@ -108,11 +109,19 @@ func run(args []string, addr string) error {
 		return tool(ctx, pool)
 	}
 
+	old := oldb.New(cfg.ExportDBURL)
+	defer old.Close()
+	// Закрепление записей старой БД за прежними слияниями — до приёма событий: без него перенос по такой
+	// записи мог бы уйти новой карте. Один раз на базу, ошибка — выход, как у миграций.
+	if err := inbox.BackfillLegacyClaims(ctx, pool, old); err != nil {
+		return diag.Stage("legacy_claims", err)
+	}
+
 	// Пороги молчания: самый долгий прогон цикла плюс пауза между прогонами.
 	beats := watch.New()
 	// Маршруты и порт — до запуска воркеров: при ошибке события не обрабатываются без HTTP.
-	handler := httpapi.Handler(httpapi.Options{
-		Webhook: cfg.Webhook, AuthEnabled: cfg.AuthEnabled, AuthToken: cfg.AuthToken, MaxBodyBytes: cfg.MaxBodyBytes,
+	opts := httpapi.Options{
+		Webhook: cfg.Webhook, AuthToken: cfg.AuthToken, MaxBodyBytes: cfg.MaxBodyBytes,
 		Ping: pool.Ping,
 		Health: func(ctx context.Context) (map[string]any, error) {
 			return watch.Health(ctx, pool, watch.Limits{OutboxMaxAge: cfg.PendingMaxAge, InboxMaxAge: cfg.InboxMaxAge,
@@ -121,13 +130,16 @@ func run(args []string, addr string) error {
 		Insert: func(ctx context.Context, sourceEventID, eventType string, payload []byte, traceID string) (bool, error) {
 			return inbox.Insert(ctx, pool, sourceEventID, eventType, payload, traceID)
 		},
-	})
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return diag.Safef("listen %s: %w", addr, err)
 	}
-	old := oldb.New(cfg.ExportDBURL)
-	defer old.Close()
+	svcLn, err := net.Listen("tcp", cfg.ServiceAddr)
+	if err != nil {
+		_ = ln.Close()
+		return diag.Safef("listen service %s: %w", cfg.ServiceAddr, err)
+	}
 	worker := &inbox.Worker{
 		H:           &inbox.Handler{Pool: pool, OldDB: old, MX: inbox.NewMXChecker(), ListIDs: cfg.ListmonkListIDs},
 		Concurrency: cfg.InboxConcurrency,
@@ -138,13 +150,16 @@ func run(args []string, addr string) error {
 	}
 	dispatcher := &outbox.Dispatcher{
 		Pool:   pool,
-		Teyca:  &teyca.Client{BaseURL: cfg.TeycaBaseURL, Token: cfg.TeycaToken, APIKey: cfg.TeycaAPIKey, HTTP: &http.Client{Timeout: 30 * time.Second}},
+		Teyca:  &teyca.Client{BaseURL: cfg.TeycaBaseURL, Token: cfg.TeycaToken, APIKey: cfg.TeycaAPIKey, HTTP: tlsClient(30 * time.Second)},
 		Budget: &teyca.Budget{Pool: pool, Limits: cfg.TeycaLimits},
-		OldDB:  old,
 		Listmonk: &listmonk.Client{BaseURL: cfg.ListmonkURL, User: cfg.ListmonkUser, Password: cfg.ListmonkPassword,
-			HTTP: &http.Client{Timeout: cfg.ListmonkTimeout}},
+			HTTP: tlsClient(cfg.ListmonkTimeout)},
 		ConsentBonus: cfg.ConsentBonus,
 		Beat:         beats.Add("outbox", 10*time.Minute),
+		OldDB:        old,
+		EventPhone: func(ctx context.Context, sourceEventID string, userID int64) (string, error) {
+			return inbox.EventPhone(ctx, pool, sourceEventID, userID)
+		},
 	}
 	syncer := &lmsync.Runner{Pool: pool, Listmonk: dispatcher.Listmonk, ListIDs: cfg.ListmonkListIDs, BatchSize: cfg.SyncBatchSize}
 	wctx, stopWorkers := context.WithCancel(ctx)
@@ -155,7 +170,14 @@ func run(args []string, addr string) error {
 	// Последний успешный прогон: при постоянно недоступном Listmonk цикл жив, но /health красный.
 	consentOK := beats.AddSuccess("consent_sync_success", cfg.ConsentInterval+30*time.Minute)
 	reconcileOK := beats.AddSuccess("listmonk_reconcile_success", cfg.ReconcileInterval+30*time.Minute)
-	wg.Add(5)
+	wg.Add(6)
+	go func() {
+		defer wg.Done()
+		if err := serve(ctx, svcLn, httpapi.Service(opts)); err != nil {
+			slog.Error("service_serve_failed", "error", diag.String(err))
+			stop() // без служебного порта healthcheck контейнера красный — останавливаемся сразу
+		}
+	}()
 	go func() {
 		defer wg.Done()
 		lmsync.Loop(wctx, "consent_sync", cfg.ConsentInterval, consentBeat, consentOK, syncer.Consent)
@@ -188,11 +210,18 @@ func run(args []string, addr string) error {
 	defer wg.Wait()     // начатые события дорабатываются в пределах срока события
 	defer stopWorkers() // любой выход из HTTP останавливает воркеры (defer — в обратном порядке)
 
-	err = serve(ctx, ln, handler)
+	err = serve(ctx, ln, httpapi.Handler(opts))
 	if watchdogFired.Load() {
 		return diag.Safef("watchdog: silent task, restart") // код 1 — Docker перезапустит
 	}
 	return err
+}
+
+// tlsClient — HTTP-клиент внешних API с TLS не ниже 1.2 (схему URL проверяет config).
+func tlsClient(timeout time.Duration) *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	return &http.Client{Timeout: timeout, Transport: t}
 }
 
 // watchdogHardExit — сколько ждать штатной остановки после срабатывания watchdog: срок задачи outbox
@@ -203,8 +232,19 @@ const watchdogHardExit = 3 * time.Minute
 // запрос либо дочитывается и записывается, либо получает 408 и повторяется Teyca. var — для теста.
 var readTimeout = 20 * time.Second
 
+// Лимиты сервера: maxConns — открытых соединений (лишние ждут в очереди ядра); writeTimeout — от заголовков
+// до конца ответа: чтение тела (readTimeout), ожидание места (5 с) и запись в inbox (10 с) с запасом.
+const (
+	maxConns       = 256
+	writeTimeout   = 45 * time.Second
+	idleTimeout    = 60 * time.Second
+	maxHeaderBytes = 16 << 10
+)
+
 func serve(ctx context.Context, ln net.Listener, h http.Handler) error {
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: readTimeout}
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: readTimeout,
+		WriteTimeout: writeTimeout, IdleTimeout: idleTimeout, MaxHeaderBytes: maxHeaderBytes}
+	ln = &limitListener{Listener: ln, sem: make(chan struct{}, maxConns)}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 	slog.Info("serve_started", "addr", ln.Addr().String())
@@ -216,6 +256,33 @@ func serve(ctx context.Context, ln net.Listener, h http.Handler) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutdownCtx)
+}
+
+// limitListener — не больше cap(sem) открытых соединений: следующее принимается, когда закроется одно из них.
+type limitListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	l.sem <- struct{}{}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limitConn{Conn: c, release: sync.OnceFunc(func() { <-l.sem })}, nil
+}
+
+type limitConn struct {
+	net.Conn
+	release func()
+}
+
+func (c *limitConn) Close() error {
+	err := c.Conn.Close()
+	c.release()
+	return err
 }
 
 type replayArgs struct {

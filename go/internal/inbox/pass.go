@@ -49,24 +49,37 @@ func ParseEnvelope(body map[string]json.RawMessage) (Envelope, error) {
 	if err := json.Unmarshal(rawPass, &pass); err != nil || pass == nil {
 		return Envelope{}, diag.Safef("%w: pass", ErrInvalid)
 	}
-	v, err := decodeScalar(pass["user_id"])
-	if err != nil {
-		return Envelope{}, invalid("user_id")
-	}
-	var uid int64
-	var ok2 bool
-	switch x := v.(type) {
-	case bool: // pydantic int в нестрогом режиме: true → 1
-		uid, ok2 = boolInt(x), true
-	case json.Number:
-		uid, ok2 = pynum.JSONInt(x.String()) // 12.0, 1e3; точно, без float (§1.1)
-	case string:
-		uid, ok2 = pynum.PydanticInt(x) // "12", " 12 ", "+1_2.0"; "1.5", "1e3" — нет
-	}
-	if !ok2 {
+	uid, ok := parseUserID(pass["user_id"])
+	if !ok {
 		return Envelope{}, invalid("user_id")
 	}
 	return Envelope{Type: typ, UserID: uid, Pass: pass}, nil
+}
+
+// parseUserID — pass.user_id как int в нестрогом pydantic.
+func parseUserID(raw json.RawMessage) (int64, bool) {
+	v, err := decodeScalar(raw)
+	if err != nil {
+		return 0, false
+	}
+	switch x := v.(type) {
+	case bool: // pydantic int в нестрогом режиме: true → 1
+		return boolInt(x), true
+	case json.Number:
+		return pynum.JSONInt(x.String()) // 12.0, 1e3; точно, без float (§1.1)
+	case string:
+		return pynum.PydanticInt(x) // "12", " 12 ", "+1_2.0"; "1.5", "1e3" — нет
+	}
+	return 0, false
+}
+
+// passPhone — pass.phone так, как его записал бы приём события; nil — нет или не строка.
+func passPhone(raw json.RawMessage) *string {
+	p, err := ParsePass(Envelope{Pass: map[string]json.RawMessage{"phone": raw}})
+	if err != nil {
+		return nil
+	}
+	return p.Str("phone")
 }
 
 func boolInt(b bool) int64 {

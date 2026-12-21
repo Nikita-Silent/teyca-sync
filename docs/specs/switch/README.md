@@ -31,7 +31,7 @@
    ```sh
    git pull
    ```
-   `.env` Python подходит как есть (в Arcane — те же переменные проекта). Новое — `TAKEOVER_NOT_SENT`, `TZ`, `TEYCA_SYNC_HTTP_BIND` (ниже, по умолчанию пусто); сверить с `.env.example`.
+   `.env` Python подходит как есть (в Arcane — те же переменные проекта). Новое — `TAKEOVER_NOT_SENT`, `TZ`, `TEYCA_SYNC_HTTP_BIND` (обязательно, LAN-IP хоста), служебный порт 8001 только внутри контейнера (Uptime Kuma — монитор Docker Container, README); `WEBHOOK_AUTH_TOKEN` — не короче 32 символов, `WEBHOOK_AUTH_ENABLED` убран; сверить с `.env.example`.
 3. План takeover — необязательно, только чтобы решить про `TAKEOVER_NOT_SENT`. Только читает (транзакция read only), ничего не блокирует:
    ```sh
    docker compose run --rm --no-deps app takeover
@@ -41,7 +41,7 @@
    ```sh
    docker compose up -d --build
    docker compose logs app | grep -E 'takeover|migration_applied'
-   curl -s localhost:8000/ready; curl -s localhost:8000/health
+   docker compose ps app                       # healthy: /live служебного порта
    ```
    В Arcane вместо `up` — Build & Deploy проекта. Порт открывается только после успешных миграций. `app` может ждать до 2 мин тишины Python в базе (`takeover_waiting_python_stop` в логе). Отказ `python worker is still running` значит, что с этой базой работает другой Python worker (другой каталог, другой сервер): найти и остановить его, затем снова `docker compose up -d`. При любом отказе миграция откатывается целиком, контейнер выходит и перезапускается с новой попыткой.
 5. `/health` красный, пока есть записи на разборе (кандидаты takeover). Это ожидаемо: пункт для Uptime Kuma — см. «Ручной разбор».
@@ -73,4 +73,4 @@ WHERE idempotency_key = 'merge:15' AND payload->>'state' = 'needs_review';
 
 ## Python-код
 
-Остаётся в репозитории для справки, в compose не запускается. Удаление — отдельный PR после решения владельца.
+Удалён из репозитория. Последний коммит с ним — `7555372` (ветка `dev`): `git worktree add ../teyca-sync-py 7555372`. Схему Python удаление не затрагивает: takeover проверяет её по базе (`alembic_version`), снимок — `go/internal/db/schema.sql`.

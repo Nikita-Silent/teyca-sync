@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Примеры из tests/unit/test_email_validation.py.
@@ -62,5 +64,22 @@ func TestMXChecker(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "email_domain_mx_check_failed_open") || strings.Contains(strings.ToLower(logs.String()), "broken.test") {
 		t.Fatalf("fail-open log must exist without the domain: %s", logs.String())
+	}
+}
+
+// Кэш MX ограничен: истёкшие записи вытесняются, при переполнении живыми — сброс.
+func TestMXCacheBounded(t *testing.T) {
+	defer func(n int) { mxCacheMax = n }(mxCacheMax)
+	mxCacheMax = 3
+	c := &MXChecker{cache: map[string]mxEntry{"old.test": {ok: true, expires: time.Now().Add(-time.Second)}},
+		lookup: func(context.Context, string) ([]*net.MX, error) { return []*net.MX{{Host: "mx."}}, nil }}
+	for i := range 10 {
+		c.hasMX(context.Background(), fmt.Sprintf("d%d.test", i))
+		if len(c.cache) > mxCacheMax {
+			t.Fatalf("cache size %d > %d", len(c.cache), mxCacheMax)
+		}
+		if _, ok := c.cache["old.test"]; ok && i >= 2 {
+			t.Fatalf("expired entry not evicted")
+		}
 	}
 }

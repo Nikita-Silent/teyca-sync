@@ -25,9 +25,15 @@ import (
 // Data — история для merge (OldUserData). nil — значения нет (SQL NULL или нечисловая строка).
 // Суммы — точные десятичные строки: numeric переносится без float (В2, Н5).
 type Data struct {
+	// ID — неизменяемый ID записи старой БД (колонка idColumns, текстом): к нему привязан перенос, а не к
+	// получателю. Ambiguous — по телефону больше одной записи с историей или у записи нет ID: переносить
+	// нельзя, только ручной разбор. У такой Data прочие поля пусты.
+	ID                                 string
+	Ambiguous                          bool
 	Bonus                              *float64 // рубли: int(value) // 100
 	Summ, SummAll, SummLast, CheckSumm *json.Number
 	Visits, VisitsAll                  *int64
+	phone                              string // последние 10 цифр телефона записи (для IDs)
 }
 
 // HasMergeData — хотя бы одно поле не nil и не 0 (old_db.py:30-43).
@@ -59,7 +65,10 @@ var aliases = map[string][]string{
 	"visits": {"check_count", "visits"}, "visits_all": {"visits_all", "check_count"},
 }
 
-const timeout = 15 * time.Second
+const (
+	timeout     = 15 * time.Second
+	bulkTimeout = 5 * time.Minute // IDs при старте: все телефоны слитых карт одним запросом
+)
 
 // Repo — ленивое подключение к старой БД. Пустой URL — истории нет ни у кого.
 type Repo struct {
@@ -67,6 +76,26 @@ type Repo struct {
 	mu   sync.Mutex
 	pool *pgxpool.Pool
 	cols map[string]bool
+	// idCol — уникальная колонка ID (idColumns); "" — её нет: все переносы уходят на разбор.
+	idCol string
+	// pin — колонка ID, к которой уже привязаны ключи переноса (отметка закрепления); "" — ещё не выбрана.
+	pin string
+}
+
+// Pin привязывает выбор колонки ID к уже записанной: другая колонка (экспорт заменили, user_id стал
+// повторяться) дала бы ключам *:old:<ID> другой смысл — тогда ID нет и переносы идут на разбор.
+// Вызывать до первого обращения.
+func (r *Repo) Pin(col string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pin = col
+}
+
+// IDColumn — выбранная колонка ID (после Ready).
+func (r *Repo) IDColumn() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.idCol
 }
 
 // New не подключается сразу, как и Python.
@@ -81,14 +110,70 @@ func (r *Repo) Close() {
 
 // Get ищет историю по последним 10 цифрам телефона. Ошибка запроса — ошибка (повтор события).
 func (r *Repo) Get(ctx context.Context, phone *string) (*Data, error) {
-	if r.url == "" {
-		return nil, nil
-	}
-	last10 := phoneLast10(phone)
+	last10 := PhoneLast10(phone)
 	if last10 == "" {
 		return nil, nil // без 10 цифр телефона истории нет — в старую БД не ходим
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	// Совпадений по телефону может быть несколько: берётся maxMatches+1 в стабильном порядке;
+	// больше maxMatches — однозначности не проверить, только разбор.
+	found, err := r.query(ctx, timeout, "= $1", last10, maxMatches+1)
+	if err != nil || found == nil {
+		return nil, err
+	}
+	if len(found) > maxMatches {
+		return &Data{Ambiguous: true}, nil
+	}
+	var withData []*Data
+	for _, d := range found {
+		if d.HasMergeData() { // запись без истории переносить нечего — она не делает выбор неоднозначным
+			withData = append(withData, d)
+		}
+	}
+	switch {
+	case len(withData) == 0 && len(found) > 0:
+		return &Data{}, nil // история пустая: HasMergeData false, переноса не будет
+	case len(withData) == 0:
+		return nil, nil
+	case len(withData) > 1 || withData[0].ID == "": // без ID запись не привязать — разбор, а не тихий пропуск
+		return &Data{Ambiguous: true}, nil
+	}
+	return withData[0], nil
+}
+
+// IDs — ID записей старой БД с историей по последним 10 цифрам телефонов: last10 → ID (по возрастанию).
+// Для закрепления записей, перенесённых до привязки к ID; записи без истории не переносятся и не закрепляются.
+func (r *Repo) IDs(ctx context.Context, phones []string) (map[string][]string, error) {
+	out := map[string][]string{}
+	if len(phones) == 0 {
+		return out, nil
+	}
+	found, err := r.query(ctx, bulkTimeout, "= ANY($1)", phones, 0)
+	for _, d := range found {
+		if d.ID != "" && d.HasMergeData() {
+			out[d.phone] = append(out[d.phone], d.ID)
+		}
+	}
+	return out, err
+}
+
+// Ready — старая БД настроена и у неё есть уникальная колонка ID: переносы можно привязать к записям.
+func (r *Repo) Ready(ctx context.Context) (bool, error) {
+	if r.url == "" {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, bulkTimeout) // при старте: проверка уникальности ID — полный проход экспорта
+	defer cancel()
+	cols, err := r.columns(ctx)
+	return err == nil && cols["phone"] && r.idCol != "", err
+}
+
+// query читает записи с телефоном phoneExpr <cond> (cond — константа вызывающего), limit 0 — без предела.
+// nil без ошибки — старой БД нет или в ней нет нужных колонок.
+func (r *Repo) query(ctx context.Context, limitTime time.Duration, cond string, arg any, limit int) ([]*Data, error) {
+	if r.url == "" {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, limitTime)
 	defer cancel()
 	cols, err := r.columns(ctx)
 	if err != nil {
@@ -109,20 +194,50 @@ func (r *Repo) Get(ctx context.Context, phone *string) (*Data, error) {
 		return nil, nil
 	}
 	sort.Strings(selected)
-	// Имена колонок — только из белого списка aliases. LIMIT 1 без ORDER BY — как в проде (В6).
-	q := "SELECT " + strings.Join(selected, ", ") +
-		" FROM users WHERE RIGHT(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = $1 LIMIT 1"
-	rows, err := r.pool.Query(ctx, q, last10)
+	idExpr := "NULL::text"
+	if r.idCol != "" {
+		idExpr = r.idCol + "::text"
+	}
+	// Имена колонок — только из белого списка aliases и idColumns.
+	q := "SELECT " + strings.Join(selected, ", ") + ", " + idExpr + " AS " + idAlias + ", " + phoneExpr + " AS " + phoneAlias +
+		" FROM users WHERE " + phoneExpr + " " + cond + " ORDER BY " + idExpr
+	if limit > 0 {
+		q += " LIMIT " + strconv.Itoa(limit)
+	}
+	rows, err := r.pool.Query(ctx, q, arg)
 	if err != nil {
 		return nil, fmt.Errorf("old db query: %w", err)
 	}
-	row, err := pgx.CollectExactlyOneRow(rows, pgx.RowToMap)
-	if err == pgx.ErrNoRows {
-		return nil, nil
-	}
+	found, err := pgx.CollectRows(rows, pgx.RowToMap)
 	if err != nil {
 		return nil, fmt.Errorf("old db query: %w", err)
 	}
+	out := make([]*Data, 0, len(found))
+	for _, row := range found {
+		d, err := parse(row)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+const phoneExpr = "RIGHT(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10)"
+
+// idColumns — колонки неизменяемого ID записи старой БД по приоритету: берётся первая уникальная.
+// idAlias и phoneAlias — имена ID и телефона в выборке.
+var idColumns = []string{"user_id", "id"}
+
+const (
+	idAlias    = "old_record_id__"
+	phoneAlias = "old_record_phone__"
+	maxMatches = 10
+	maxIDLen   = 64 // длиннее не помещается в ключ журнала (varchar(128)) — такая запись считается без ID
+)
+
+// parse разбирает строку старой БД в Data.
+func parse(row map[string]any) (*Data, error) {
 	pick := func(field string) any {
 		for _, a := range aliases[field] {
 			if v := row[a]; v != nil {
@@ -132,6 +247,10 @@ func (r *Repo) Get(ctx context.Context, phone *string) (*Data, error) {
 		return nil
 	}
 	d := &Data{}
+	d.phone, _ = row[phoneAlias].(string)
+	if id, ok := row[idAlias].(string); ok && len(id) <= maxIDLen {
+		d.ID = id
+	}
 	for _, f := range []struct {
 		dst   **json.Number
 		field string
@@ -210,15 +329,39 @@ func (r *Repo) columns(ctx context.Context) (map[string]bool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("old db columns: %w", err)
 	}
-	r.cols = map[string]bool{}
+	cols := map[string]bool{}
 	for _, n := range names {
-		r.cols[n] = true
+		cols[n] = true
 	}
-	slog.Info("old_db_columns_loaded", "count", len(names))
+	// ID — ключ переноса: две записи с одним ID дали бы одной записи право блокировать другую.
+	// Уникальность проверяется по данным (ограничения в экспорте может не быть), один раз.
+	r.idCol = ""
+	for _, c := range idColumns {
+		if !cols[c] || r.pin != "" && c != r.pin {
+			continue
+		}
+		var unique bool
+		if err := r.pool.QueryRow(ctx, "SELECT count("+c+") = count(DISTINCT "+c+"::text) FROM users").Scan(&unique); err != nil {
+			return nil, fmt.Errorf("old db id check: %w", err)
+		}
+		if unique {
+			r.idCol = c
+			break
+		}
+		slog.Error("old_db_id_column_not_unique", "column", c)
+	}
+	r.cols = cols
+	slog.Info("old_db_columns_loaded", "count", len(names), "id_column", r.idCol)
+	if r.idCol == "" && r.pin != "" {
+		slog.Error("old_db_pinned_id_column_unusable", "column", r.pin) // экспорт сменился: переносы — на разбор
+	} else if r.idCol == "" {
+		slog.Error("old_db_no_id_column", "want", idColumns) // переносы уходят на разбор: не к чему привязать
+	}
 	return r.cols, nil
 }
 
-func phoneLast10(phone *string) string {
+// PhoneLast10 — последние 10 цифр телефона; "" — цифр меньше 10.
+func PhoneLast10(phone *string) string {
 	if phone == nil {
 		return ""
 	}
