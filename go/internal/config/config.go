@@ -139,11 +139,6 @@ func Load() (Config, error) {
 	if err := checkBind(os.Getenv("TEYCA_SYNC_HTTP_BIND")); err != nil {
 		return Config{}, fmt.Errorf("TEYCA_SYNC_HTTP_BIND: %w", err)
 	}
-	if v := os.Getenv("TEYCA_SYNC_SERVICE_BIND"); v != "" { // compose.monitor.yaml: публикация служебного порта
-		if err := checkBind(v); err != nil {
-			return Config{}, fmt.Errorf("TEYCA_SYNC_SERVICE_BIND: %w", err)
-		}
-	}
 	// Как parse_list_ids: нечисловые куски молча пропускаются.
 	for _, part := range strings.Split(os.Getenv("LISTMONK_LIST_IDS"), ",") {
 		if id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil {
@@ -157,7 +152,7 @@ func Load() (Config, error) {
 const minTokenLen = 32
 
 // ServiceAddr — адрес служебного порта (SERVICE_ADDR). По умолчанию loopback внутри контейнера: его видит
-// только healthcheck контейнера; для Uptime Kuma — 0.0.0.0:8001 и публикация на LAN-IP (README).
+// только healthcheck контейнера, а его статус — Uptime Kuma (монитор Docker Container, README).
 func ServiceAddr() string { return env("SERVICE_ADDR", "127.0.0.1:8001") }
 
 // checkBind — IP:port хоста для публичного порта: обязателен, IP конкретный (не 0.0.0.0 и не ::).

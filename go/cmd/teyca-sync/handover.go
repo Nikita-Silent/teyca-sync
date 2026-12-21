@@ -13,7 +13,8 @@ import (
 	"github.com/Nikita-Silent/teyca-sync/go/internal/handover"
 )
 
-// healthcheck — GET /live служебного порта своего serve (SERVICE_ADDR); код выхода — для HEALTHCHECK Docker.
+// healthcheck — GET /health служебного порта своего serve (SERVICE_ADDR); код выхода — для HEALTHCHECK Docker.
+// Статус контейнера (healthy/unhealthy) читает Uptime Kuma; перезапуск при зависании — watchdog (Н7), не healthcheck.
 func healthcheck(addr string) error {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -23,7 +24,7 @@ func healthcheck(addr string) error {
 		host = "127.0.0.1"
 	}
 	c := &http.Client{Timeout: 5 * time.Second}
-	resp, err := c.Get("http://" + net.JoinHostPort(host, port) + "/live")
+	resp, err := c.Get("http://" + net.JoinHostPort(host, port) + "/health")
 	if err != nil {
 		return diag.Safef("healthcheck: no answer")
 	}

@@ -31,7 +31,7 @@
    ```sh
    git pull
    ```
-   `.env` Python подходит как есть (в Arcane — те же переменные проекта). Новое — `TAKEOVER_NOT_SENT`, `TZ`, `TEYCA_SYNC_HTTP_BIND` (обязательно, LAN-IP хоста), `COMPOSE_FILE` и `TEYCA_SYNC_SERVICE_BIND` (служебный порт для Uptime Kuma, по желанию); `WEBHOOK_AUTH_TOKEN` — не короче 32 символов, `WEBHOOK_AUTH_ENABLED` убран; сверить с `.env.example`.
+   `.env` Python подходит как есть (в Arcane — те же переменные проекта). Новое — `TAKEOVER_NOT_SENT`, `TZ`, `TEYCA_SYNC_HTTP_BIND` (обязательно, LAN-IP хоста), служебный порт 8001 только внутри контейнера (Uptime Kuma — монитор Docker Container, README); `WEBHOOK_AUTH_TOKEN` — не короче 32 символов, `WEBHOOK_AUTH_ENABLED` убран; сверить с `.env.example`.
 3. План takeover — необязательно, только чтобы решить про `TAKEOVER_NOT_SENT`. Только читает (транзакция read only), ничего не блокирует:
    ```sh
    docker compose run --rm --no-deps app takeover
@@ -42,7 +42,6 @@
    docker compose up -d --build
    docker compose logs app | grep -E 'takeover|migration_applied'
    docker compose ps app                       # healthy: /live служебного порта
-   curl -s <LAN-IP>:8001/health                # если подключён compose.monitor.yaml (README, «Сеть и reverse proxy»)
    ```
    В Arcane вместо `up` — Build & Deploy проекта. Порт открывается только после успешных миграций. `app` может ждать до 2 мин тишины Python в базе (`takeover_waiting_python_stop` в логе). Отказ `python worker is still running` значит, что с этой базой работает другой Python worker (другой каталог, другой сервер): найти и остановить его, затем снова `docker compose up -d`. При любом отказе миграция откатывается целиком, контейнер выходит и перезапускается с новой попыткой.
 5. `/health` красный, пока есть записи на разборе (кандидаты takeover). Это ожидаемо: пункт для Uptime Kuma — см. «Ручной разбор».

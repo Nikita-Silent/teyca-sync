@@ -124,11 +124,6 @@ func TestHTTPBindRequired(t *testing.T) {
 			t.Errorf("%q: err = %v, want ok=%v", in, err, ok)
 		}
 	}
-	t.Setenv("TEYCA_SYNC_HTTP_BIND", "192.168.1.10:8000")
-	t.Setenv("TEYCA_SYNC_SERVICE_BIND", "0.0.0.0:8001")
-	if _, err := Load(); err == nil || !strings.HasPrefix(err.Error(), "TEYCA_SYNC_SERVICE_BIND") {
-		t.Fatalf("service bind 0.0.0.0: %v", err)
-	}
 }
 
 const token = "0123456789abcdef0123456789abcdef"

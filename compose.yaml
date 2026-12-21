@@ -5,7 +5,7 @@
 # Переменные без значения — пустая строка, а не ошибка compose, кроме TEYCA_SYNC_HTTP_BIND (без него порт
 # публиковать некуда). Обязательные (DATABASE_URL, TEYCA_TOKEN, TEYCA_API_KEY, WEBHOOK_AUTH_TOKEN,
 # TEYCA_SYNC_HTTP_BIND) проверяет приложение при старте — выход с перечнем.
-# Служебный порт 8001 для Uptime Kuma — compose.monitor.yaml (COMPOSE_FILE=compose.yaml:compose.monitor.yaml).
+# Uptime Kuma — монитор «Docker Container» по статусу healthcheck (README, «Сеть и reverse proxy»).
 # Миграции и разовый takeover (первый запуск на базе Python) — при старте контейнера, до открытия порта:
 # пока они не прошли, события не принимаются. Переключение с Python — docs/specs/switch/README.md.
 # Разработка с локальным Postgres — compose.dev.yaml.
@@ -61,7 +61,7 @@ services:
       options:
         max-size: "50m"
         max-file: "5"
-    healthcheck: # GET /live служебного порта (SERVICE_ADDR)
+    healthcheck: # GET /health служебного порта (SERVICE_ADDR); статус читает Uptime Kuma
       test: ["CMD", "/teyca-sync", "healthcheck"]
       interval: 30s
       timeout: 10s

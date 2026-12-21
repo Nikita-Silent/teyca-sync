@@ -17,11 +17,11 @@ import (
 	"github.com/Nikita-Silent/teyca-sync/go/internal/db"
 )
 
-// healthcheck: 200 на /live — успех, иначе и без ответа — ошибка (Docker перезапустит контейнер).
+// healthcheck: 200 на /health — успех, иначе и без ответа — ошибка (Docker перезапустит контейнер).
 func TestHealthcheck(t *testing.T) {
 	status := http.StatusOK
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/live" {
+		if r.URL.Path != "/health" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
