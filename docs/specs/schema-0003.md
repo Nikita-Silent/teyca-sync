@@ -9,7 +9,7 @@
 1. деньги в `double precision`;
 2. закрепления переносов (`merge_claim:old:<ID>`) и отметка их бэкфилла (`merge_claim_backfill:v2`) лежат строками в денежном журнале `bonus_accrual_log`;
 3. не хватает индексов на горячих путях;
-4. статусы без `CHECK` (даты `users.birthday`/`date_last` остаются строками — п. 4.2);
+4. статусы без `CHECK`, даты `users.birthday`/`date_last` — строками;
 5. `webhook_inbox` бессрочно хранит ПДн в `payload`.
 
 Правила владельца:
@@ -239,7 +239,7 @@ CREATE INDEX ix_webhook_inbox_queue ON webhook_inbox (created_at, id) WHERE stat
 
 ---
 
-## 4. `CHECK` для статусов; даты
+## 4. `CHECK` для статусов и даты
 
 ### 4.1 Статусы
 
@@ -267,14 +267,50 @@ ALTER TABLE email_repair_log ADD CONSTRAINT ck_email_repair_log_status
 
 Без `NOT VALID`: конкурентов нет (п. 0.1). `payload->>'state'` журнала `CHECK`-ом не покрываем. Новый статус в будущем — новая миграция; записать в `AGENTS.md`.
 
-### 4.2 Даты остаются строками
+### 4.2 Даты: `date_last` → `timestamp`, `birthday` → `date`, исходная строка не теряется
 
-`birthday` никто не читает (Listmonk получает атрибуты из `pass`), а перевод в `date` навсегда терял бы дни рождения без года и нестандартные форматы. `date_last` читает одно место — выбор победителя дубля email (Р5/Р6, `parseDateLast`, `handle.go:550`), и строку оно уже разбирает. Перевод в `timestamptz` не дал бы этому месту ничего, а цену имеет: второй путь разбора в миграции и разница точности — PostgreSQL хранит микросекунды, Go сравнивает наносекунды, и на новых событиях с дробью длиннее 6 знаков победитель мог бы смениться. Поэтому **обе колонки остаются `varchar(32)`**; вернуться к типу стоит, когда появится запрос по датам в SQL.
+**Что присылает Teyca.** Реальные вебхуки (фикстуры Python, `7555372:tests/fixtures/teyca_webhooks/create.json`, `update_tags_*.json`): `"birthday": "01.02.1975"` — `DD.MM.YYYY`, с годом; `"date_last": "03.09.2026 13:19"` — `DD.MM.YYYY HH:MM`, местное время без зоны, точность — минута. Фактическое распределение форм на проде — запрос 7 в п. 7.1.
+
+**Находка.** `parseDateLast` (`handle.go:550`, копия Python `datetime.fromisoformat`) понимает только ISO-формы, поэтому формат Teyca `03.09.2026 13:19` он **не разбирает**: в Р5/Р6 кандидаты с таким `date_last` сейчас ранжируются по `updated_at`. Поведение 0003 не меняет (требование владельца), но владельцу стоит знать — раздел 8.
+
+**Типы.**
+
+- `date_last` → **`timestamp` (без зоны)**: в значении есть время, а зоны Teyca не присылает — храним её «настенное» время как есть, без догадки о поясе. `timestamptz` потребовал бы выбрать пояс (вероятно, Москва) — раздел 8.
+- `birthday` → **`date`**.
+
+**Один парсер.** Новый пакет `go/internal/pydate` (импортируют `inbox` и `db`, цикла нет):
+
+- `ParseTeyca(s) (time.Time, bool)` — после `TrimSpace`: `DD.MM.YYYY HH:MM`, `DD.MM.YYYY` (Teyca), плюс наивные ISO-формы, которые сейчас понимает `parseDateLast` (`2006-01-02T15:04:05.999999999`, `2006-01-02 15:04:05.999999999`, `…T15:04`, `… 15:04`, `2006-01-02`). Формы с зоной (`Z`, `+03:00`) и всё прочее — `false`: зону в `timestamp` не положить без потери. Дробь секунды длиннее 6 знаков — `false` (PostgreSQL хранит микросекунды, иначе значение изменилось бы).
+- `FormatTeyca(t, kind)` — каноничная запись Teyca: `DD.MM.YYYY HH:MM` для `date_last`, `DD.MM.YYYY` для `birthday`.
+- `ParseISO(s)` — нынешний `parseDateLast` без изменений (для Р5/Р6, ниже).
+
+**Без потерь: колонки `date_last_raw`, `birthday_raw` (`varchar(32)`).** В `*_raw` лежит исходная строка, **если её нельзя восстановить из типизированного значения**: не разобралась (`ParseTeyca` → `false`, типизированное — `NULL`) или разобралась, но её каноничная запись не совпадает с исходной (`03.09.2026` без времени, `2026-09-03 13:19`, лишние пробелы, секунды). Иначе `*_raw` — `NULL`. Инвариант для каждой строки: **исходное = `coalesce(*_raw, FormatTeyca(*))`** (и `NULL`, если оба `NULL`). На проде, где Teyca шлёт свой формат, `*_raw` почти везде `NULL`; сколько строк уйдёт в `*_raw` — запрос 7 в п. 7.1.
+
+**Р5/Р6 не меняется.** Сейчас ранг 2 даёт только строка, которую разбирает `parseDateLast` (ISO). Каноничная запись Teyca ISO не бывает, поэтому:
+
+- кандидат из базы: `date_last_raw` → `pydate.ParseISO` — если `NULL`, значит строка была каноничной Teyca, а её `parseDateLast` и раньше не разбирал → ранг по `updated_at`, как сейчас;
+- `self` из события: `pydate.ParseISO` по сырой строке события — как сейчас.
+
+Сравниваются те же строки тем же разбором, что сейчас, поэтому вопрос точности (наносекунды Go против микросекунд PostgreSQL) не возникает: типизированная колонка в Р5/Р6 не участвует. Перевести Р5/Р6 на `date_last` (и тем самым начать учитывать формат Teyca) — отдельное изменение поведения, решение владельца (раздел 8); тогда сравнение идёт по `timestamp` из базы с обеих сторон (`self` — после записи, той же точности).
+
+**Перевод существующих данных** (в транзакции 0003, до `ALTER TABLE users`):
+
+1. Go-код: `SELECT DISTINCT date_last` и `DISTINCT birthday` → для каждого значения `pydate.ParseTeyca` и каноничность → временные таблицы `CREATE TEMP TABLE … ON COMMIT DROP` (`raw text PRIMARY KEY, val timestamp|date, keep_raw bool`), вставка параметрами через `unnest`.
+2. `ALTER TABLE users ADD COLUMN date_last_raw varchar(32), ADD COLUMN birthday_raw varchar(32)` — без перезаписи.
+3. `UPDATE users SET date_last_raw = date_last … WHERE <keep_raw по карте>` (и так же `birthday_raw`) — затрагивает только неканоничные строки.
+4. В общем `ALTER TABLE users` (вместе с деньгами, одна перезапись): `ALTER COLUMN date_last TYPE timestamp USING pg_temp.date_last_val(date_last)`, `ALTER COLUMN birthday TYPE date USING pg_temp.birthday_val(birthday)` — SQL-функции поиска в карте; в конце шага `DROP FUNCTION` (временные объекты не остаются в соединении пула, которое потом использует `serve`). Функция с `FROM` выполняется на каждую строку — её цена входит в замер репетиции.
+5. Лог `users_dates_converted`: сколько значений в типе, сколько в `*_raw` (числа, без значений).
+
+**Новые события.** `profile`: `dateLast`/`birthday` — `*time.Time` (`pydate.ParseTeyca`), `dateLastRaw`/`birthdayRaw` — `*string` по тому же правилу каноничности; `upsertUser` пишет все четыре колонки. Неразобранное значение — не ошибка события: типизированное `NULL`, строка в `*_raw`, `slog.Debug` не нужен (ничего не потеряно). Атрибуты Listmonk — из `pass`, не меняются. `candidate.dateLast` читается из `date_last_raw` (выше).
+
+**Откат вперёд.** Если позже понадобится исходная строка в SQL: `coalesce(date_last_raw, to_char(date_last, 'DD.MM.YYYY HH24:MI'))`, `coalesce(birthday_raw, to_char(birthday, 'DD.MM.YYYY'))` — это выражение записывается в `docs/db-flow.md`.
 
 ### 4.3 Тесты
 
-- `CHECK`: вставка `status = 'bogus'` в каждую из четырёх таблиц → `23514`.
-- `migrate_test.go`: неизвестный статус в `webhook_inbox` → 0003 падает, версия 2.
+- `pydate`: таблица форм — `03.09.2026 13:19`, `01.02.1975`, ISO-формы из `parseDateLast`, `2026-09-03T13:19:00+03:00` (→ `false`), `31.02.2026` (→ `false`), `01.02` без года (→ `false`), `.1234567` (→ `false`), пробелы; для каждой разобранной — `FormatTeyca` и признак каноничности. `ParseISO` — существующие тесты `parseDateLast` без изменений.
+- `migrate_test.go`: строки `users` со всеми формами выше и мусором → после 0003 для **каждой** строки `coalesce(*_raw, to_char(…))` равно исходной строке (без потерь), типизированное значение — как у `ParseTeyca`.
+- `handle_test.go`: Р5/Р6 — набор кандидатов (формат Teyca, ISO с временем, ISO-дата, мусор, равное время с разным `user_id`) даёт того же победителя, что до 0003; событие с `birthday: "01.02"` принимается, `birthday IS NULL`, `birthday_raw = '01.02'`.
+- `CHECK`: вставка `status = 'bogus'` в каждую из четырёх таблиц → `23514`; неизвестный статус в `webhook_inbox` → 0003 падает, версия 2.
 
 ---
 
@@ -352,11 +388,12 @@ WHERE id IN (SELECT id FROM webhook_inbox WHERE <drop> ORDER BY id LIMIT 5000 FO
 `goose.NewGoMigration(3, &goose.GoFunc{RunTx: up0003}, nil)` в `migrate.go`; код — новый файл пакета `db`. Одна транзакция:
 
 1. `SET LOCAL lock_timeout = '5s'`.
-2. `ALTER TABLE users` — одним оператором, пять денежных колонок; `ANALYZE users`.
-3. `merge_claims`, `merge_claim_backfill`, перенос `DELETE … RETURNING`, проверка «закрепления без отметки».
-4. `CHECK` статусов.
-5. Индексы `ix_merge_log_user_id`, `ix_webhook_inbox_queue`.
-6. goose записывает версию 3.
+2. Даты (п. 4.2): карты значений по `pydate`, `ADD COLUMN *_raw`, заполнение `*_raw` у неканоничных строк.
+3. `ALTER TABLE users` — одним оператором: пять денежных колонок + `date_last` + `birthday`; `DROP FUNCTION` временных функций; `ANALYZE users`.
+4. `merge_claims`, `merge_claim_backfill`, перенос `DELETE … RETURNING`, проверка «закрепления без отметки».
+5. `CHECK` статусов.
+6. Индексы `ix_merge_log_user_id`, `ix_webhook_inbox_queue`.
+7. goose записывает версию 3.
 
 Диагностических проходов внутри миграции нет: перечни даёт предрелизная проверка (раздел 7), повторяющая условия миграции; сама миграция падает на ограничениях, если данные изменились. Каждый шаг пишет `slog.Info("migration_0003_step", "step", …, "duration", …)`. `schema.sql` не меняется.
 
@@ -397,6 +434,17 @@ WHERE d.refobjid = 'users'::regclass;
 -- 6. Объёмы (для оценки простоя, места и скелетов inbox).
 SELECT relname, n_live_tup, pg_size_pretty(pg_total_relation_size(relid)) FROM pg_stat_user_tables
 ORDER BY pg_total_relation_size(relid) DESC;
+
+-- 7. Формы дат (значения не выводим — только форму: цифры → 9, прочие буквы → x).
+--    Ожидаемые формы Teyca: '99.99.9999 99:99' (date_last) и '99.99.9999' (birthday) — они идут в тип без *_raw;
+--    всё остальное сохранится в *_raw (п. 4.2), число таких строк — здесь.
+SELECT col, shape, count(*) FROM (
+    SELECT 'date_last' AS col, regexp_replace(regexp_replace(trim(date_last), '[0-9]', '9', 'g'), '[^9 .:+TZ-]', 'x', 'g') AS shape
+    FROM users WHERE date_last IS NOT NULL
+    UNION ALL
+    SELECT 'birthday', regexp_replace(regexp_replace(trim(birthday), '[0-9]', '9', 'g'), '[^9 .:+TZ-]', 'x', 'g')
+    FROM users WHERE birthday IS NOT NULL) f
+GROUP BY 1, 2 ORDER BY 1, 3 DESC;
 ```
 
 ### 7.2 Репетиция на копии
@@ -425,10 +473,8 @@ ORDER BY pg_total_relation_size(relid) DESC;
 
 ## 8. Вопросы владельцу
 
-1. Плохой релиз после миграции чиним только исправлением вперёд — порт закрыт, пока его нет (п. 0.2). Согласны?
-2. `date_last` и `birthday` остаются строками (п. 4.2) — согласны?
-3. Сроки: обработанные события сокращаем через 30 дней и храним навсегда, `dead` удаляем через 90 дней (п. 5.2) — подходят?
-4. Дамп при остановленном приложении удлиняет простой (п. 0.1). Устраивает, если репетиция уложит всё в 5 минут?
+1. Р5/Р6 (кто из двух карт с одним email получает адрес) сейчас не понимает формат даты Teyca `03.09.2026 13:19` и сравнивает карты по времени последнего обновления у нас. 0003 это сохраняет. Чинить отдельным изменением (сравнивать по настоящей дате последнего визита)?
+2. Время в `date_last` Teyca присылает без часового пояса. Храним как есть (`timestamp`) или считаем московским (`timestamptz`)?
 
 ---
 
@@ -453,3 +499,12 @@ ORDER BY pg_total_relation_size(relid) DESC;
 | `pg_temp` остаётся в соединении пула (Claude P3-2) | Снято: временных объектов нет |
 | Первый прогон retention засекать целиком (Claude P3-4) | П. 5.3, 7.2 |
 | Устаревшие строки §9 (Claude P3-6) | Раздел 9 переписан: что действует, что заменено |
+
+### Ответы владельца (после круга 3)
+
+| Ответ | Что сделано |
+|---|---|
+| Исправление вперёд без отката базы — да | П. 0.2 без изменений |
+| `date_last` и `birthday` переводить в даты | П. 4.2: `timestamp` и `date` по формату Teyca из реальных вебхуков; один парсер `pydate` для миграции и Go; исходная строка — в `*_raw`, когда её не восстановить из типа; Р5/Р6 читает ту же строку тем же разбором, что сейчас, — поведение и точность не меняются; запрос форм — 7.1 (7) |
+| Сроки retention 30/90 — да | П. 5.2 без изменений |
+| Дамп при остановленном `app` и простой до 5 минут — да | П. 0.1, 7.3 без изменений |
