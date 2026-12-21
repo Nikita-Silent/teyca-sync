@@ -89,9 +89,9 @@ async def test_<сценарий>():
 **Роль:** Управляет инфраструктурой: Docker, Alembic-миграции, конфигурация, Makefile.
 
 **Зона ответственности:**
-- `compose.yaml` — 3 сервиса: `migrate` (одноразовый `alembic upgrade head`),
-  `app` (FastAPI), `worker` (все фоновые задачи одним процессом,
-  `app/workers/run_worker.py`)
+- `compose.yaml` — Go, один сервис `app` для Arcane: при старте миграции goose и разовый
+  takeover у Python, затем HTTP и все фоновые задачи; базы внешние; Python-сервисов нет
+  (`docs/specs/switch/README.md`). `compose.dev.yaml` — разработка с локальным Postgres
 - `Dockerfile`
 - `Makefile`
 - `migrations/` — Alembic env и версии
@@ -112,6 +112,7 @@ async def test_<сценарий>():
 **Чего не делать:**
 - Не обновлять версии пакетов без явной задачи
 - Не добавлять новые env-переменные без обновления `.env.example`
+- **Alembic заморожен** (переход на Go, `docs/specs/go-rewrite.md` §4): новых миграций не создавать, схема прода меняется только через спеку Go
 - Не создавать Alembic-миграции вручную — только через `--autogenerate`
 - Не удалять существующие миграции
 
@@ -207,7 +208,7 @@ logger.error("listmonk_add_failed", user_id=user_id, status_code=resp.status_cod
 ## Как запускать проект
 
 ```bash
-# Поднять сервис (app + worker + migrate; Postgres — внешняя БД, DATABASE_URL)
+# Поднять сервис (app: миграции при старте; Postgres — внешняя БД, DATABASE_URL)
 make up
 
 # Применить миграции
