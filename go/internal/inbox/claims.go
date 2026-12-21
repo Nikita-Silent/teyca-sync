@@ -23,8 +23,16 @@ const claimsLock = 0x7465796361_02 // "teyca" + 02
 // Основание закрепления (payload.proof). Поведение одно — запись другой карте только через разбор, —
 // но оператору видно, доказан ли перенос: ошибочное «candidate» снимается удалением строки закрепления (README).
 const (
-	proofSourceEvent = "source_event" // телефон события, по которому Python ставил слияние, и одна запись с историей
-	proofCandidate   = "candidate"    // источник не записан: запись по одному из телефонов карты, могла быть и чужой
+	proofSourceEvent = "source_event" // завершённое слияние; телефон его события и одна запись с историей
+	proofCandidate   = "candidate"    // источник не записан, записей несколько или исход слияния неизвестен
+)
+
+// Состояние слияния карты по старым ключам. Открытые (задача Python ещё не выполнялась, денег не было)
+// при старте не закрепляются: источник резервирует dispatcher перед первым денежным шагом задачи.
+const (
+	mergeOpen     = 0
+	mergeUnknown  = 1 // задача dead, строка журнала в sending/needs_review: деньги могли уйти
+	mergeComplete = 2 // merge_log, выполненная задача или отправленный шаг
 )
 
 // BackfillLegacyClaims один раз на базу закрепляет записи старой БД за картами, слитыми до привязки к ID
@@ -33,11 +41,17 @@ const (
 // Запускается serve при старте, до открытия порта: переносы не ставятся, пока закрепление не сделано.
 // Без старой БД или её уникальной колонки ID ничего не делает (переносов нет или они идут на разбор) и
 // выполнится при первом старте, когда они появятся.
-// Старая БД нужна только до отметки: потом её недоступность старт не останавливает.
+// Старая БД нужна только до отметки: потом её недоступность старт не останавливает. Колонка ID, выбранная
+// при закреплении, записана в отметке и закрепляется за процессом (Pin): ключи *:old:<ID> не меняют смысл.
 func BackfillLegacyClaims(ctx context.Context, pool *pgxpool.Pool, old *oldb.Repo) error {
-	var done bool
-	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM bonus_accrual_log WHERE idempotency_key = $1)`,
-		claimsMarker).Scan(&done); err != nil || done {
+	var col string
+	err := pool.QueryRow(ctx, `SELECT coalesce(payload->>'id_column', '') FROM bonus_accrual_log WHERE idempotency_key = $1`,
+		claimsMarker).Scan(&col)
+	if err == nil {
+		old.Pin(col)
+		return nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
 	if ready, err := old.Ready(ctx); err != nil || !ready {
@@ -58,6 +72,7 @@ func BackfillLegacyClaims(ctx context.Context, pool *pgxpool.Pool, old *oldb.Rep
 
 type cardPhones struct {
 	proof, other map[string]bool // последние 10 цифр: телефон события слияния; остальные известные
+	state        int             // mergeOpen/mergeUnknown/mergeComplete — по самому сильному следу
 }
 
 func backfillClaims(ctx context.Context, tx pgx.Tx, old *oldb.Repo) error {
@@ -70,6 +85,9 @@ func backfillClaims(ctx context.Context, tx pgx.Tx, old *oldb.Repo) error {
 	var unmapped []int64
 	uids := make([]int64, 0, len(cards))
 	for uid, c := range cards {
+		if c.state == mergeOpen {
+			continue
+		}
 		uids = append(uids, uid)
 		set := c.proof
 		if len(set) == 0 {
@@ -91,28 +109,58 @@ func backfillClaims(ctx context.Context, tx pgx.Tx, old *oldb.Repo) error {
 	if err != nil {
 		return err
 	}
-	// Одна запись — одно закрепление: доказанное важнее кандидата, при равенстве — меньший user_id.
+	// Одна запись — одно закрепление. Сильнее: завершённое слияние с доказанным источником, затем завершённое
+	// кандидатом, затем с неизвестным исходом; при равенстве — меньший user_id. Две карты с доказанным
+	// переносом одной записи (запись уже перенесена дважды) — разбор у второй, а не тихий выбор.
 	type pick struct {
 		uid          int64
+		rank         int
 		proof, phone string
 	}
 	picks := map[string]pick{}
+	type conflict struct {
+		uid       int64
+		id, phone string
+	}
+	var conflicts []conflict
+	noRecord := 0
 	for _, uid := range uids {
 		c := cards[uid]
 		set, proof := c.proof, proofSourceEvent
 		if len(set) == 0 {
 			set, proof = c.other, proofCandidate
 		}
+		found := false
 		for p := range set {
-			kind := proof
-			if len(ids[p]) != 1 { // несколько записей с историей на телефоне — какую слил Python, не записано
+			kind, rank := proof, 1
+			if len(ids[p]) != 1 || c.state != mergeComplete { // какую из записей слил Python, не записано
 				kind = proofCandidate
 			}
+			switch {
+			case c.state == mergeComplete && kind == proofSourceEvent:
+				rank = 3
+			case c.state == mergeComplete:
+				rank = 2
+			}
 			for _, id := range ids[p] {
-				if cur, ok := picks[id]; !ok || cur.proof == proofCandidate && kind == proofSourceEvent {
-					picks[id] = pick{uid, kind, p}
+				found = true
+				cur, ok := picks[id]
+				switch {
+				case !ok || rank > cur.rank:
+					picks[id] = pick{uid, rank, kind, p}
+				case rank == 3 && cur.rank == 3 && cur.uid != uid:
+					conflicts = append(conflicts, conflict{uid, id, p})
 				}
 			}
+		}
+		if !found && len(set) > 0 {
+			noRecord++
+		}
+	}
+	for _, c := range conflicts {
+		if err := outbox.MergeReview(ctx, tx, c.uid, c.id, outbox.ReviewLegacyConflict,
+			map[string]any{"phone": c.phone}); err != nil {
+			return err
 		}
 	}
 	var (
@@ -138,8 +186,10 @@ func backfillClaims(ctx context.Context, tx pgx.Tx, old *oldb.Repo) error {
 	if nUnmapped > 1000 {
 		unmapped = unmapped[:1000]
 	}
-	marker, err := json.Marshal(map[string]any{"state": "done", "merged_cards": len(cards), "claimed": tag.RowsAffected(),
-		"unmapped_cards": nUnmapped, "unmapped_users": unmapped})
+	// no_record_cards — телефон есть, но записи с историей и ID по нему в экспорте нет (сверка экспорта).
+	marker, err := json.Marshal(map[string]any{"state": "done", "merged_cards": len(uids), "open_cards": len(cards) - len(uids),
+		"claimed": tag.RowsAffected(), "unmapped_cards": nUnmapped, "unmapped_users": unmapped, "no_record_cards": noRecord,
+		"conflicts": len(conflicts), "id_column": old.IDColumn()})
 	if err != nil {
 		return err
 	}
@@ -147,7 +197,8 @@ func backfillClaims(ctx context.Context, tx pgx.Tx, old *oldb.Repo) error {
 		VALUES (0, 'merge_old_db', $1, 'done', $2, now(), now())`, claimsMarker, string(marker)); err != nil {
 		return err
 	}
-	slog.Info("merge_legacy_claims_backfilled", "merged_cards", len(cards), "phones", len(phones), "claimed", tag.RowsAffected())
+	slog.Info("merge_legacy_claims_backfilled", "merged_cards", len(uids), "open_cards", len(cards)-len(uids), "phones", len(phones),
+		"claimed", tag.RowsAffected(), "no_record_cards", noRecord, "conflicts", len(conflicts))
 	if nUnmapped > 0 {
 		slog.Warn("merge_legacy_claims_unmapped", "cards", nUnmapped)
 	}
@@ -168,21 +219,29 @@ func mergedCards(ctx context.Context, tx pgx.Tx) (map[int64]*cardPhones, error) 
 		}
 		return c
 	}
+	// Задача Python: выполнена с бонусом или merge_log, или бонус отправлен (bonus_done) — завершённое;
+	// dead — исход неизвестен; ожидающая — открытая; выполнена без денег и merge_log — не слияние.
 	rows, err := tx.Query(ctx, `WITH merged AS (
-			SELECT user_id, source_event_id FROM merge_log
-			UNION SELECT user_id, source_event_id FROM external_call_outbox
+			SELECT user_id, source_event_id, 2 AS state FROM merge_log
+			UNION SELECT user_id, source_event_id,
+				CASE WHEN coalesce(payload->>'bonus_done', '') = 'true' OR coalesce(payload->>'merge_logged', '') = 'true' THEN 2
+					WHEN status = 'dead' THEN 1 ELSE 0 END
+				FROM external_call_outbox
 				WHERE operation = 'merge_finalize' AND dedupe_key ~ '^merge-finalize:[0-9]+$'
 				AND NOT (status = 'done' AND coalesce(payload->>'bonus_done', '') <> 'true'
 					AND coalesce(payload->>'merge_logged', '') <> 'true')
-			UNION SELECT user_id, NULL FROM bonus_accrual_log WHERE idempotency_key ~ '^merge(_sums)?:[0-9]+$')
-		SELECT m.user_id, i.payload FROM merged m LEFT JOIN webhook_inbox i ON i.source_event_id = m.source_event_id`)
+			UNION SELECT user_id, NULL, CASE coalesce(payload->>'state', '') WHEN 'done' THEN 2 WHEN 'pending' THEN 0 ELSE 1 END
+				FROM bonus_accrual_log WHERE idempotency_key ~ '^merge(_sums)?:[0-9]+$')
+		SELECT m.user_id, m.state, i.payload FROM merged m LEFT JOIN webhook_inbox i ON i.source_event_id = m.source_event_id`)
 	if err != nil {
 		return nil, err
 	}
 	var uid int64
+	var state int32
 	var payload []byte
-	if _, err := pgx.ForEachRow(rows, []any{&uid, &payload}, func() error {
+	if _, err := pgx.ForEachRow(rows, []any{&uid, &state, &payload}, func() error {
 		c := card(uid)
+		c.state = max(c.state, int(state))
 		if p := eventPhone(payload, uid); p != "" {
 			c.proof[p] = true
 		}
@@ -210,7 +269,7 @@ func mergedCards(ctx context.Context, tx pgx.Tx) (map[int64]*cardPhones, error) 
 	var rawUID, rawPhone []byte
 	rows, err = tx.Query(ctx, `SELECT coalesce(payload->'pass', payload->'pass_data')->'user_id',
 			coalesce(payload->'pass', payload->'pass_data')->'phone'
-		FROM webhook_inbox WHERE status = 'done' AND jsonb_typeof(coalesce(payload->'pass', payload->'pass_data')->'phone') IS NOT NULL`)
+		FROM webhook_inbox WHERE status = 'done' AND coalesce(last_error, '') <> 'stale' AND jsonb_typeof(coalesce(payload->'pass', payload->'pass_data')->'phone') IS NOT NULL`)
 	if err != nil {
 		return nil, err
 	}

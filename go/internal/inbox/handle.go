@@ -282,6 +282,9 @@ func (h *Handler) enqueueMerge(ctx context.Context, tx pgx.Tx, ev event, old *ol
 	}
 	details := map[string]any{"old_bonus_value": old.Bonus,
 		"old_sums": map[string]any{"summ": old.Summ, "summ_all": old.SummAll, "visits": old.Visits, "visits_all": old.VisitsAll}}
+	if err := outbox.LockOldRecord(ctx, tx, old.ID); err != nil { // резерв записи задачей Python — по очереди
+		return err
+	}
 	// Строка задачи — с блокировкой: dispatcher освобождает запись в той же строке, и CREATE видит либо
 	// открытую задачу, либо уже освобождённую (Rearm), но не промежуточное состояние.
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM external_call_outbox WHERE dedupe_key = $1 FOR UPDATE`,

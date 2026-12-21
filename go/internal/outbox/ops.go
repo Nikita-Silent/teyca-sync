@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math/big"
 	"strings"
 
@@ -120,20 +119,31 @@ func (d *Dispatcher) mergeFinalize(ctx context.Context, c claim) error {
 	if err != nil {
 		return err
 	}
+	// Любой денежный шаг — только по известной записи старой БД, не занятой другой картой и не на разборе.
+	// У задачи Python записи в задаче нет: она находится и резервируется до первого шага (reserveLegacy).
+	recID := oldID
+	if oldID == "" {
+		recID, err = d.reserveLegacy(ctx, c, src)
+		if recID != "" {
+			reviewID = recID
+		}
+	}
 	// Задача могла простоять в очереди: с постановки у карты сменился телефон, появился разбор или запись
-	// заняла другая карта. Проверка — здесь и ещё раз в транзакции каждого денежного шага (check).
+	// заняла другая карта. Проверка — здесь, в транзакции CAS каждого денежного шага и перед самим запросом.
 	stop := func(ctx context.Context, q queryer) error {
-		why, err := d.mergeStop(ctx, q, c.UserID, oldID, src)
+		why, err := d.mergeStop(ctx, q, c.UserID, recID, src)
 		if err == nil && why != "" {
 			return &mergeStopped{why}
 		}
 		return err
 	}
-	var stopped *mergeStopped
-	err = stop(ctx, d.Pool)
 	if err == nil {
-		err = d.mergeSteps(ctx, c, bonusKey, sumsKey, src, func(ctx context.Context, tx pgx.Tx) error { return stop(ctx, tx) })
+		err = stop(ctx, d.Pool)
 	}
+	if err == nil {
+		err = d.mergeSteps(ctx, c, bonusKey, sumsKey, stop)
+	}
+	var stopped *mergeStopped
 	if !errors.As(err, &stopped) {
 		return err
 	}
@@ -143,6 +153,68 @@ func (d *Dispatcher) mergeFinalize(ctx context.Context, c claim) error {
 	}
 	c.Payload["stopped"] = stopped.why
 	return d.finishMerge(ctx, c, oldID, false, bonusKey, sumsKey)
+}
+
+// reserveLegacy находит запись старой БД задачи Python по телефону её события постановки (тот, по которому
+// читал Python) и резервирует её за картой (merge_claim:old:<ID>, source legacy_task) вместе со снимком
+// сумм — до первого денежного шага, под блокировкой записи (LockOldRecord, как у inbox). Событие не найдено,
+// записи нет или их несколько (Python ставил задачу только по истории — источник не доказать), запись занята
+// другой картой — *mergeStopped: денег нет, разбор. Повтор берёт резерв из задачи (legacy_old_id).
+func (d *Dispatcher) reserveLegacy(ctx context.Context, c claim, src string) (string, error) {
+	if id := payloadString(c.Payload, "legacy_old_id"); id != "" {
+		return id, nil
+	}
+	if src == "" || d.OldDB == nil {
+		return "", &mergeStopped{ReviewLegacySource}
+	}
+	old, err := d.OldDB.Get(ctx, &src)
+	if err != nil {
+		return "", err
+	}
+	if old == nil || old.Ambiguous || !old.HasMergeData() {
+		return "", &mergeStopped{ReviewLegacySource}
+	}
+	b, err := json.Marshal(map[string]any{"summ": old.Summ, "summ_all": old.SummAll, "visits": old.Visits, "visits_all": old.VisitsAll})
+	if err != nil {
+		return "", diag.Safef("old sums encode failed")
+	}
+	var sums map[string]any
+	if err := decodePayload(b, &sums); err != nil {
+		return "", err
+	}
+	err = d.fenced(ctx, c, func(tx pgx.Tx, _ map[string]any) error {
+		if err := LockOldRecord(ctx, tx, old.ID); err != nil {
+			return err
+		}
+		if other, err := MergeClaimedByOther(ctx, tx, c.UserID, old.ID); err != nil || other {
+			if err == nil {
+				err = &mergeStopped{ReviewClaimed}
+			}
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
+			VALUES ($1, 'merge_old_db', $2, 'done', jsonb_build_object('state', 'done', 'source', 'legacy_task', 'proof', 'source_event',
+				'phone', $3::text), now(), now())
+			ON CONFLICT ON CONSTRAINT uq_bonus_accrual_idempotency_key DO NOTHING`, c.UserID, KeyMergeClaim(old.ID), src); err != nil {
+			return err
+		}
+		c.Payload["legacy_old_id"], c.Payload["old_sums"] = old.ID, sums
+		p, err := json.Marshal(c.Payload)
+		if err != nil {
+			return diag.Safef("payload encode failed")
+		}
+		_, err = tx.Exec(ctx, `UPDATE external_call_outbox SET payload = $2, updated_at = now() WHERE id = $1`, c.ID, string(p))
+		return err
+	})
+	if err != nil {
+		delete(c.Payload, "legacy_old_id")
+		var stopped *mergeStopped
+		if errors.As(err, &stopped) {
+			return old.ID, err
+		}
+		return "", err
+	}
+	return old.ID, nil
 }
 
 // mergeStopped — перенос остановлен до денежного шага: why — причина разбора.
@@ -186,7 +258,7 @@ func (d *Dispatcher) mergePhone(ctx context.Context, c claim) (string, error) {
 	return d.EventPhone(ctx, *c.SourceEvent, c.UserID)
 }
 
-func (d *Dispatcher) mergeSteps(ctx context.Context, c claim, bonusKey, sumsKey, src string, check func(context.Context, pgx.Tx) error) error {
+func (d *Dispatcher) mergeSteps(ctx context.Context, c claim, bonusKey, sumsKey string, check func(context.Context, queryer) error) error {
 	bonus, hasBonus, err := payloadNumber(c.Payload, "old_bonus_value")
 	if err != nil {
 		return err // повреждённая задача не закрывается как выполненная
@@ -204,7 +276,7 @@ func (d *Dispatcher) mergeSteps(ctx context.Context, c claim, bonusKey, sumsKey,
 		}
 	}
 
-	old, err := d.oldSums(ctx, c, sumsKey, src)
+	old, err := d.oldSums(c)
 	if err != nil {
 		return err
 	}
@@ -245,34 +317,9 @@ func (d *Dispatcher) mergeSteps(ctx context.Context, c claim, bonusKey, sumsKey,
 // sumFields — накопительные поля, которые складываются при слиянии (Н5). visits* — целые.
 var sumFields = []string{"summ", "summ_all", "visits", "visits_all"}
 
-// oldSums — старые суммы: из old_sums задачи (снимок при постановке). У задачи Python снимка нет: запись
-// старой БД ищется по телефону события постановки (src) — тому, по которому читал Python. Не нашлось
-// события, запись неоднозначна или занята другой картой — шаг сумм на разбор (needs_review), а не тихий
-// пропуск. Найденное сохраняется в задаче: повтор не читает старую БД снова. Значения точные, нули пропускаются.
-func (d *Dispatcher) oldSums(ctx context.Context, c claim, sumsKey, src string) (map[string]*big.Rat, error) {
-	if _, ok := c.Payload["old_sums"].(map[string]any); !ok {
-		snap, why, err := d.legacySums(ctx, c, src)
-		if err != nil {
-			return nil, err
-		}
-		if why != "" {
-			if err := d.reviewStep(ctx, c, sumsKey, "merge_sums", why); err != nil {
-				return nil, err
-			}
-		}
-		b, err := json.Marshal(snap)
-		if err != nil {
-			return nil, diag.Safef("old sums encode failed")
-		}
-		var m map[string]any
-		if err := decodePayload(b, &m); err != nil {
-			return nil, err
-		}
-		c.Payload["old_sums"] = m
-		if err := d.saveProgress(ctx, c); err != nil {
-			return nil, err
-		}
-	}
+// oldSums — старые суммы из old_sums задачи: снимок при постановке (Go) или при резерве записи (Python).
+// Значения точные (big.Rat), нулевые пропускаются.
+func (d *Dispatcher) oldSums(c claim) (map[string]*big.Rat, error) {
 	out := map[string]*big.Rat{}
 	raw, _ := c.Payload["old_sums"].(map[string]any)
 	for _, f := range sumFields {
@@ -285,40 +332,6 @@ func (d *Dispatcher) oldSums(ctx context.Context, c claim, sumsKey, src string) 
 		}
 	}
 	return out, nil
-}
-
-// legacySums — суммы записи старой БД для задачи Python; why — причина разбора (сумм тогда нет).
-func (d *Dispatcher) legacySums(ctx context.Context, c claim, src string) (map[string]any, string, error) {
-	empty := map[string]any{}
-	if src == "" {
-		return empty, "legacy merge: source event not found", nil
-	}
-	if d.OldDB == nil {
-		return empty, "legacy merge: old db not wired", nil
-	}
-	old, err := d.OldDB.Get(ctx, &src)
-	switch {
-	case err != nil:
-		return nil, "", err
-	case old == nil || !old.Ambiguous && !old.HasMergeData():
-		return empty, "", nil // истории по номеру нет — переносить нечего
-	case old.Ambiguous:
-		return empty, "legacy merge: old record ambiguous", nil
-	}
-	if other, err := MergeClaimedByOther(ctx, d.Pool, c.UserID, old.ID); err != nil || other {
-		return empty, "legacy merge: old record claimed by another card", err
-	}
-	c.Payload["legacy_old_id"] = old.ID
-	return map[string]any{"summ": old.Summ, "summ_all": old.SummAll, "visits": old.Visits, "visits_all": old.VisitsAll}, "", nil
-}
-
-// reviewStep ставит денежный шаг на ручной разбор, не выполняя его (/health красный).
-func (d *Dispatcher) reviewStep(ctx context.Context, c claim, key, reason, why string) error {
-	slog.Error("money_step_needs_review", "key", key, "user_id", c.UserID, "reason", why)
-	_, err := d.Pool.Exec(ctx, `INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, error_text, created_at, updated_at)
-		VALUES ($1, $2, $3, 'needs_review', jsonb_build_object('state', 'needs_review', 'why', $4::text), $4, now(), now())
-		ON CONFLICT ON CONSTRAINT uq_bonus_accrual_idempotency_key DO NOTHING`, c.UserID, reason, key, why)
-	return err
 }
 
 // finishMerge закрывает задачу слияния без переноса (карты нет, она уже слита или перенос остановлен).
@@ -342,15 +355,21 @@ func (d *Dispatcher) finishMerge(ctx context.Context, c claim, oldID string, gon
 			keys); err != nil {
 			return err
 		}
-		if oldID == "" {
-			return nil
-		}
 		var paid bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM bonus_accrual_log WHERE idempotency_key = ANY($1))`,
 			keys).Scan(&paid); err != nil {
 			return err
 		}
-		c.Payload["released"] = !paid
+		if oldID != "" {
+			c.Payload["released"] = !paid
+			return nil
+		}
+		// Задача Python: резерв записи снимается, если денег не было (ни строк журнала, ни бонуса Python).
+		if legacy := payloadString(c.Payload, "legacy_old_id"); legacy != "" && !paid && !payloadBool(c.Payload, "bonus_done") {
+			_, err := tx.Exec(ctx, `DELETE FROM bonus_accrual_log WHERE idempotency_key = $1 AND user_id = $2
+				AND payload->>'source' = 'legacy_task'`, KeyMergeClaim(legacy), c.UserID)
+			return err
+		}
 		return nil
 	})
 }

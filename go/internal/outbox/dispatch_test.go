@@ -221,7 +221,8 @@ func (e *env) enqueue(op, key string, payload map[string]any) {
 
 func (e *env) merge(bonus any, sums map[string]any) {
 	e.enqueue(OpMergeFinalize, KeyMergeFinalize(1), map[string]any{"bonus_done": false, "key2_done": false, "merge_logged": false,
-		"old_bonus_value": bonus, "merge_key2_value": "merge 01.12.2026 10:00", "source_event_type": "CREATE", "old_sums": sums})
+		"old_bonus_value": bonus, "merge_key2_value": "merge 01.12.2026 10:00", "source_event_type": "CREATE", "old_sums": sums,
+		"legacy_old_id": "1"}) // запись уже зарезервирована (reserveLegacy): тесты протокола денежного шага
 }
 
 func (e *env) runOnce() {

@@ -62,6 +62,7 @@ type Dispatcher struct {
 	OldDB      *oldb.Repo
 	EventPhone func(ctx context.Context, sourceEventID string, userID int64) (string, error)
 	lastReap   time.Time
+	ownerPID   uint32 // сеанс блокировки владельца (Run); 0 — RunOnce без Run (тесты)
 }
 
 type claim struct {
@@ -102,6 +103,8 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 			return err
 		}
 		if got {
+			d.ownerPID = conn.PgConn().PID()
+			defer func() { d.ownerPID = 0 }()
 			break
 		}
 		if waited%time.Minute == 0 {
@@ -150,7 +153,7 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 // Ожидание и проверка блокировки владельца. lockPoll — var для теста.
 var lockPoll = 5 * time.Second
 
-const lockPing = 5 * time.Second
+const lockPing = 20 * time.Second // короче — лишние перезапуски сервиса при медленном ответе базы
 
 // lockConnConfig — соединение блокировки с keepalive в обе стороны. Обрыв сети без FIN: клиент узнаёт по
 // Ping с таймаутом, а сервер закрывает осиротевший сеанс (и снимает блокировку) примерно за минуту, а не за
@@ -195,7 +198,9 @@ func (d *Dispatcher) reviewInterrupted(ctx context.Context) error {
 		}
 	}
 	tag, err := d.Pool.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'needs_review', updated_at = now(),
-		payload = payload || '{"state":"needs_review"}' WHERE payload->>'state' = 'sending'`)
+		payload = payload || '{"state":"needs_review"}' WHERE payload->>'state' = 'sending'
+		AND coalesce((payload->>'attempt_started_at')::timestamptz, '-infinity') <= now() - make_interval(secs => $1)`,
+		opTimeout.Seconds())
 	if err != nil {
 		return err
 	}

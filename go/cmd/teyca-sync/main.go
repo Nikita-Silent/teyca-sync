@@ -1,6 +1,6 @@
 // Command teyca-sync: migrate — миграции схемы; serve — миграции, затем HTTP и воркеры; replay-dead — вернуть dead-строки
 // webhook_inbox в очередь; takeover — план разового приёма задач у Python (записывает migrate, спека, раздел 5);
-// healthcheck — проверка /live служебного порта для Docker (в образе distroless нет curl).
+// healthcheck — проверка /health служебного порта для Docker (в образе distroless нет curl).
 package main
 
 import (

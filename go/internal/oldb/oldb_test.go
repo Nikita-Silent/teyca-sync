@@ -158,3 +158,14 @@ func TestIDColumnMustBeUnique(t *testing.T) {
 		t.Fatalf("Ready = %v, %v", ok, err)
 	}
 }
+
+// Колонка ID закреплена отметкой: экспорт заменили и user_id стал повторяться — на id не переходим
+// (ключи *:old:<ID> поменяли бы смысл), ID нет — разбор.
+func TestPinnedIDColumn(t *testing.T) {
+	r := oldDB(t, "user_id bigint, phone text, balance bigint",
+		"INSERT INTO users (user_id, phone, balance) VALUES (5, '89001110001', 10000), (5, '89001110002', 20000)")
+	r.Pin("user_id")
+	if d, err := r.Get(context.Background(), ptr("89001110002")); err != nil || d == nil || !d.Ambiguous || r.IDColumn() != "" {
+		t.Fatalf("Get = %+v, %v, column %q", d, err, r.IDColumn())
+	}
+}

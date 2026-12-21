@@ -868,3 +868,30 @@ func TestEventPhone(t *testing.T) {
 		}
 	}
 }
+
+// Открытая задача Python источник при старте не закрепляет (его резервирует dispatcher перед деньгами):
+// запись уходит завершённому слиянию, даже если у открытой задачи меньший user_id. Две карты с доказанным
+// переносом одной записи — разбор у второй. Dead-задача (исход неизвестен) — кандидат, слабее завершённого.
+func TestBackfillCompleteBeatsOpen(t *testing.T) {
+	e := newEnv(t, oldHistory(t, `(801, '89008000001', 10000, 1), (802, '89008000002', 10000, 1), (803, '89008000003', 10000, 1)`))
+	e.exec(`INSERT INTO webhook_inbox (source_event_id, event_type, payload, status, attempts, created_at, updated_at) VALUES
+			('e20', 'CREATE', '{"type":"CREATE","pass":{"user_id":20,"phone":"89008000001"}}', 'done', 1, now(), now()),
+			('e21', 'CREATE', '{"type":"CREATE","pass":{"user_id":21,"phone":"89008000001"}}', 'done', 1, now(), now()),
+			('e22', 'CREATE', '{"type":"CREATE","pass":{"user_id":22,"phone":"89008000002"}}', 'done', 1, now(), now()),
+			('e23', 'CREATE', '{"type":"CREATE","pass":{"user_id":23,"phone":"89008000002"}}', 'done', 1, now(), now()),
+			('e24', 'CREATE', '{"type":"CREATE","pass":{"user_id":24,"phone":"89008000003"}}', 'done', 1, now(), now()),
+			('e25', 'CREATE', '{"type":"CREATE","pass":{"user_id":25,"phone":"89008000003"}}', 'done', 1, now(), now());
+		INSERT INTO merge_log (user_id, source_event_id) VALUES (21, 'e21'), (22, 'e22'), (23, 'e23'), (25, 'e25');
+		INSERT INTO external_call_outbox (operation, dedupe_key, user_id, status, payload, attempts, source_event_id, created_at, updated_at)
+			VALUES ('merge_finalize', 'merge-finalize:20', 20, 'pending', '{"bonus_done":false}', 0, 'e20', now(), now()),
+				('merge_finalize', 'merge-finalize:24', 24, 'dead', '{"bonus_done":false}', 25, 'e24', now(), now())`)
+	e.backfill()
+	if got, rv := e.claims(), e.reviews(); got != "801>21:source_event,802>22:source_event,803>25:source_event" ||
+		rv != "merge_review:23:802=legacy_conflict" {
+		t.Fatalf("claims = %v, reviews = %v", got, rv)
+	}
+	if got := e.val(`SELECT (payload->>'open_cards') || '/' || (payload->>'conflicts') || '/' || (payload->>'id_column')
+		FROM bonus_accrual_log WHERE idempotency_key = 'merge_claim_backfill:v1'`); got != "1/1/user_id" {
+		t.Fatalf("marker = %v", got)
+	}
+}

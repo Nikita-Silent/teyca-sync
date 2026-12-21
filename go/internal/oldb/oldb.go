@@ -78,6 +78,24 @@ type Repo struct {
 	cols map[string]bool
 	// idCol — уникальная колонка ID (idColumns); "" — её нет: все переносы уходят на разбор.
 	idCol string
+	// pin — колонка ID, к которой уже привязаны ключи переноса (отметка закрепления); "" — ещё не выбрана.
+	pin string
+}
+
+// Pin привязывает выбор колонки ID к уже записанной: другая колонка (экспорт заменили, user_id стал
+// повторяться) дала бы ключам *:old:<ID> другой смысл — тогда ID нет и переносы идут на разбор.
+// Вызывать до первого обращения.
+func (r *Repo) Pin(col string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pin = col
+}
+
+// IDColumn — выбранная колонка ID (после Ready).
+func (r *Repo) IDColumn() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.idCol
 }
 
 // New не подключается сразу, как и Python.
@@ -143,7 +161,7 @@ func (r *Repo) Ready(ctx context.Context) (bool, error) {
 	if r.url == "" {
 		return false, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(ctx, bulkTimeout) // при старте: проверка уникальности ID — полный проход экспорта
 	defer cancel()
 	cols, err := r.columns(ctx)
 	return err == nil && cols["phone"] && r.idCol != "", err
@@ -319,7 +337,7 @@ func (r *Repo) columns(ctx context.Context) (map[string]bool, error) {
 	// Уникальность проверяется по данным (ограничения в экспорте может не быть), один раз.
 	r.idCol = ""
 	for _, c := range idColumns {
-		if !cols[c] {
+		if !cols[c] || r.pin != "" && c != r.pin {
 			continue
 		}
 		var unique bool
@@ -334,7 +352,9 @@ func (r *Repo) columns(ctx context.Context) (map[string]bool, error) {
 	}
 	r.cols = cols
 	slog.Info("old_db_columns_loaded", "count", len(names), "id_column", r.idCol)
-	if r.idCol == "" {
+	if r.idCol == "" && r.pin != "" {
+		slog.Error("old_db_pinned_id_column_unusable", "column", r.pin) // экспорт сменился: переносы — на разбор
+	} else if r.idCol == "" {
 		slog.Error("old_db_no_id_column", "want", idColumns) // переносы уходят на разбор: не к чему привязать
 	}
 	return r.cols, nil

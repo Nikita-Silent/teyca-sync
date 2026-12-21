@@ -2,6 +2,8 @@ package outbox
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"testing"
 	"time"
@@ -47,41 +49,98 @@ func (e *env) pythonMerge(uid int64, bonus any, source string) {
 	}
 }
 
-func (e *env) goMerge(oldID, phone string, bonus any, sums map[string]any) {
-	e.enqueue(OpMergeFinalize, KeyMergeFinalizeOld(oldID), map[string]any{"old_id": oldID, "phone": phone, "old_bonus_value": bonus,
+func (e *env) goMerge(oldID string, sums map[string]any) {
+	e.enqueue(OpMergeFinalize, KeyMergeFinalizeOld(oldID), map[string]any{"old_id": oldID, "phone": "9001234567", "old_bonus_value": 100,
 		"old_sums": sums, "merge_key2_value": "merge 01.12.2026 10:00", "source_event_type": "CREATE"})
 }
 
-// Незавершённая задача Python: источник сумм — запись старой БД по телефону её события постановки
-// (не по нынешнему). События нет или запись неоднозначна — шаг сумм на разбор, бонус и merge_log идут.
-func TestPythonTaskSumsFromSourceEvent(t *testing.T) {
+// Незавершённая задача Python: запись старой БД находится по телефону её события постановки (не по нынешнему)
+// и резервируется до первого денежного шага; суммы — из неё. События нет, записи в экспорте нет, записей
+// несколько или запись занята другой картой — ни одного денежного запроса, разбор задачи целиком.
+func TestPythonTaskSourceBeforeMoney(t *testing.T) {
 	e := newEnv(t)
-	e.withOldDB(`(701, '89001234567', 15000, 3000, 4), (702, '89005550000', 100, 1, 1), (703, '89005550000', 100, 1, 1)`)
+	e.withOldDB(`(701, '89001234567', 15000, 3000, 4), (702, '89005550000', 100, 1, 1), (703, '89005550000', 100, 1, 1),
+		(704, '89004444444', 100, 1, 1)`)
 	e.exec(`INSERT INTO users (user_id, phone, created_at, updated_at, version) VALUES (2, '89002222222', now(), now(), 1),
-			(3, '89005550000', now(), now(), 1);
+			(3, '89005550000', now(), now(), 1), (4, '89004444444', now(), now(), 1), (5, '89009999999', now(), now(), 1);
+		INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
+			VALUES (9, 'merge_old_db', 'merge_claim:old:704', 'done', '{"state":"done","source":"legacy_backfill"}', now(), now());
 		INSERT INTO webhook_inbox (source_event_id, event_type, payload, status, attempts, created_at, updated_at) VALUES
 			('ev1', 'UPDATE', '{"type":"UPDATE","pass":{"user_id":1,"phone":"89001234567"}}', 'done', 1, now(), now()),
-			('ev3', 'UPDATE', '{"type":"UPDATE","pass":{"user_id":3,"phone":"89005550000"}}', 'done', 1, now(), now())`)
+			('ev3', 'UPDATE', '{"type":"UPDATE","pass":{"user_id":3,"phone":"89005550000"}}', 'done', 1, now(), now()),
+			('ev4', 'UPDATE', '{"type":"UPDATE","pass":{"user_id":4,"phone":"89004444444"}}', 'done', 1, now(), now()),
+			('ev5', 'UPDATE', '{"type":"UPDATE","pass":{"user_id":5,"phone":"89009999999"}}', 'done', 1, now(), now())`)
 	e.pythonMerge(1, 150, "ev1")
 	e.runOnce()
 	if put := e.s.find("PUT", "summ"); put.body != `{"summ":3000,"summ_all":3000,"visits":4,"visits_all":4}` ||
-		e.state("merge_sums:1") != stateDone || e.val(`SELECT payload->>'legacy_old_id' FROM external_call_outbox`) != "701" {
+		e.state("merge_sums:1") != stateDone || e.val(`SELECT payload->>'legacy_old_id' FROM external_call_outbox`) != "701" ||
+		e.val(`SELECT user_id::text || ':' || (payload->>'source') FROM bonus_accrual_log WHERE idempotency_key = 'merge_claim:old:701'`) != "1:legacy_task" {
 		t.Fatalf("PUT = %q, journal = %q", put.body, e.state("merge_sums:1"))
 	}
 	e.pythonMerge(2, 150, "lost") // события нет в inbox (до webhook_inbox)
 	e.runOnce()
-	e.pythonMerge(3, 0, "ev3") // две записи с историей на номере
+	e.pythonMerge(3, 150, "ev3") // две записи с историей на номере
 	e.runOnce()
-	if e.state("merge_sums:2") != stateNeedsReview || e.state("merge_sums:3") != stateNeedsReview || e.state("merge:2") != stateDone ||
-		countBody(e.s, "summ_all") != 1 || e.val(`SELECT count(*) FROM merge_log`) != int64(3) {
-		t.Fatalf("journal = %q/%q/%q, PUT = %d", e.state("merge_sums:2"), e.state("merge_sums:3"), e.state("merge:2"), countBody(e.s, "summ_all"))
+	e.pythonMerge(4, 150, "ev4") // запись закреплена за другой картой
+	e.runOnce()
+	e.pythonMerge(5, 150, "ev5") // записи в экспорте нет (заменили выгрузку)
+	e.runOnce()
+	if got := e.val(`SELECT string_agg(idempotency_key || '=' || (payload->>'why'), ',' ORDER BY idempotency_key) FROM bonus_accrual_log
+		WHERE idempotency_key LIKE 'merge\_review:%'`); got != "merge_review:2:legacy=legacy_no_source,merge_review:3:legacy=legacy_no_source,"+
+		"merge_review:4:704=old_db_claimed,merge_review:5:legacy=legacy_no_source" || e.s.count("POST", "") != 1 ||
+		countBody(e.s, "summ_all") != 1 || e.val(`SELECT count(*) FROM merge_log`) != int64(1) {
+		t.Fatalf("reviews = %v, POST = %d", got, e.s.count("POST", ""))
 	}
-	e.replay() // повтор: разбор не множится, суммы второй раз не пишутся
-	for range 3 {
-		e.runOnce()
+}
+
+// Карту задачи Python удалили после резерва записи, денег не было: резерв снимается, запись свободна.
+func TestLegacyReservationReleased(t *testing.T) {
+	e := newEnv(t)
+	e.withOldDB(`(701, '89001234567', 15000, 3000, 4)`)
+	e.exec(`INSERT INTO webhook_inbox (source_event_id, event_type, payload, status, attempts, created_at, updated_at) VALUES
+		('ev1', 'UPDATE', '{"type":"UPDATE","pass":{"user_id":1,"phone":"89001234567"}}', 'done', 1, now(), now())`)
+	// Бонус доказанно не ушёл (отказ соединения), карту тем временем удалили.
+	e.d.Teyca.HTTP = &http.Client{Timeout: 5 * time.Second, Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost {
+			_, _ = e.pool.Exec(context.Background(), `DELETE FROM users`)
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	e.pythonMerge(1, 150, "ev1")
+	if _, err := e.d.RunOnce(context.Background()); err != nil {
+		t.Log(err)
 	}
-	if countBody(e.s, "summ_all") != 1 || e.val(`SELECT count(*) FROM bonus_accrual_log WHERE payload->>'state' = 'needs_review'`) != int64(2) {
-		t.Fatalf("after replay: PUT = %d", countBody(e.s, "summ_all"))
+	e.exec(`UPDATE external_call_outbox SET next_retry_at = NULL`)
+	e.runOnce()
+	if got := e.val(`SELECT count(*) FROM bonus_accrual_log`); got != int64(0) {
+		t.Fatalf("journal rows = %v", got)
+	}
+	if got := e.val(`SELECT status FROM external_call_outbox`); got != "done" {
+		t.Fatalf("task = %v", got)
+	}
+}
+
+// Телефон карты сменился сразу после коммита CAS (до запроса) — запрос не уходит, шаг возвращается
+// в pending, перенос остановлен разбором. Сеанс блокировки владельца потерян — запрос тоже не уходит.
+func TestLastCheckBeforeSend(t *testing.T) {
+	e := newEnv(t)
+	e.exec(`CREATE FUNCTION move_phone() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+			IF NEW.payload->>'state' = 'sending' THEN UPDATE users SET phone = '89007777777' WHERE user_id = 1; END IF;
+			RETURN NEW; END $$;
+		CREATE TRIGGER move_phone AFTER UPDATE ON bonus_accrual_log FOR EACH ROW EXECUTE FUNCTION move_phone()`)
+	e.goMerge("501", map[string]any{})
+	e.runOnce()
+	if e.s.count("POST", "") != 0 || e.state("merge_review:1:501") != stateNeedsReview ||
+		e.val(`SELECT count(*) FROM bonus_accrual_log WHERE idempotency_key = 'merge:old:501'`) != int64(0) {
+		t.Fatalf("posts = %d, review = %q", e.s.count("POST", ""), e.state("merge_review:1:501"))
+	}
+
+	e2 := newEnv(t)
+	e2.d.ownerPID = 1 // сеанса с таким pid нет: блокировка владельца не у этого процесса
+	e2.goMerge("502", map[string]any{})
+	if _, err := e2.d.RunOnce(context.Background()); err != nil || e2.s.count("POST", "") != 0 || e2.state("merge:old:502") != statePending {
+		t.Fatalf("lost owner: err = %v, posts = %d, journal = %q", err, e2.s.count("POST", ""), e2.state("merge:old:502"))
 	}
 }
 
@@ -97,7 +156,7 @@ func TestQueuedMergeStops(t *testing.T) {
 			VALUES (2, 'merge_old_db', 'merge_review:2:999', 'done', '{"state":"done","why":"phone_changed","old_id":"999"}', now(), now());
 		INSERT INTO webhook_inbox (source_event_id, event_type, payload, status, attempts, created_at, updated_at) VALUES
 			('ev3', 'UPDATE', '{"type":"UPDATE","pass":{"user_id":3,"phone":"89001234567"}}', 'done', 1, now(), now())`)
-	e.goMerge("501", "9001234567", 100, map[string]any{"summ": 10})
+	e.goMerge("501", map[string]any{"summ": 10})
 	e.runOnce()
 	err := pgx.BeginFunc(context.Background(), e.pool, func(tx pgx.Tx) error {
 		_, err := EnqueueOnce(context.Background(), tx, Task{Operation: OpMergeFinalize, DedupeKey: KeyMergeFinalizeOld("502"), UserID: 2,
@@ -111,7 +170,7 @@ func TestQueuedMergeStops(t *testing.T) {
 	e.pythonMerge(3, 100, "ev3")
 	e.runOnce()
 	if got := e.val(`SELECT string_agg(idempotency_key || '=' || (payload->>'why'), ',' ORDER BY idempotency_key) FROM bonus_accrual_log
-		WHERE payload->>'state' = 'needs_review'`); got != "merge_review:1:501=phone_changed,merge_review:2:502=card_on_review,merge_review:3:legacy=phone_changed" {
+		WHERE payload->>'state' = 'needs_review'`); got != "merge_review:1:501=phone_changed,merge_review:2:502=card_on_review,merge_review:3:701=phone_changed" {
 		t.Fatalf("reviews = %v", got)
 	}
 	if got := e.val(`SELECT string_agg(dedupe_key || '=' || status || ':' || coalesce(payload->>'released', '-'), ',' ORDER BY id)
@@ -130,7 +189,7 @@ func TestMergeStopsBetweenSteps(t *testing.T) {
 		}
 		return false
 	}
-	e.goMerge("501", "9001234567", 100, map[string]any{"summ": 10})
+	e.goMerge("501", map[string]any{"summ": 10})
 	e.runOnce()
 	if e.s.count("POST", "") != 1 || e.s.count("PUT", "") != 0 || e.state("merge:old:501") != stateDone ||
 		e.val(`SELECT count(*) FROM bonus_accrual_log WHERE idempotency_key = 'merge_sums:old:501'`) != int64(0) ||
@@ -143,7 +202,7 @@ func TestMergeStopsBetweenSteps(t *testing.T) {
 // Карту вернули, пока задача закрывалась, — задача не закрывается, перенос пойдёт на повторе.
 func TestMergeReleaseUnsentAndRecreated(t *testing.T) {
 	e := newEnv(t)
-	e.goMerge("501", "9001234567", 100, nil)
+	e.goMerge("501", nil)
 	e.exec(`INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
 		VALUES (1, 'merge_old_db', 'merge:old:501', 'pending', '{"state":"pending"}', now(), now()); DELETE FROM users`)
 	e.runOnce()

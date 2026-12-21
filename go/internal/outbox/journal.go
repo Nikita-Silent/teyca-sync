@@ -50,7 +50,7 @@ type moneyStep struct {
 	// и при лимите окна не меньше 2 (config) свежее окно всегда даёт прогресс. 0 — один вызов.
 	slots int
 	// check — условие отправки, проверяемое в транзакции CAS; ошибка — запрос не уходит, шаг остаётся pending.
-	check func(ctx context.Context, tx pgx.Tx) error
+	check func(ctx context.Context, q queryer) error
 }
 
 // runMoneyStep проводит шаг по протоколу Н1. nil — шаг в done или needs_review (дальше идут
@@ -127,7 +127,9 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 	case !live, !d.Budget.Now().Before(until), d.tooLate(ctx):
 		sendErr = errNotSent
 	default:
-		sendErr = s.send(ctx, amount)
+		if sendErr = d.lastCheck(ctx, s); sendErr == nil {
+			sendErr = s.send(ctx, amount)
+		}
 	}
 	var te *teyca.Error
 	switch {
@@ -145,6 +147,28 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 		slog.Error("money_step_needs_review", "key", s.key, "user_id", c.UserID, "error", diag.String(sendErr))
 		return d.finishAttempt(ctx, s.key, attempt, stateNeedsReview, diag.String(sendErr))
 	}
+}
+
+// lastCheck — непосредственно перед запросом: условие шага ещё выполняется (событие inbox могло сменить карту
+// после коммита CAS) и этот процесс всё ещё владелец цикла (сеанс блокировки не потерян, иначе новый владелец
+// уже мог отправить на разбор нашу попытку). Граница решения — эта проверка; ошибка — запрос не уходит.
+func (d *Dispatcher) lastCheck(ctx context.Context, s moneyStep) error {
+	if d.ownerPID != 0 {
+		var held bool
+		if err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = $1 AND granted)`,
+			int64(d.ownerPID)).Scan(&held); err != nil {
+			return errors.Join(errNotSent, err)
+		}
+		if !held {
+			return errors.Join(errNotSent, diag.Safef("outbox owner lock lost"))
+		}
+	}
+	if s.check != nil {
+		if err := s.check(ctx, d.Pool); err != nil {
+			return errors.Join(errNotSent, err)
+		}
+	}
+	return nil
 }
 
 // tooLate — до срока задачи не хватает таймаута HTTP-клиента Teyca: денежный запрос мог бы
@@ -271,10 +295,12 @@ func Health(ctx context.Context, pool *pgxpool.Pool, maxAge time.Duration) (map[
 
 // Причины ручного разбора переноса истории старой БД (MergeReview).
 const (
-	ReviewAmbiguous    = "old_db_ambiguous" // по телефону несколько записей с историей, больше maxMatches или без ID
-	ReviewClaimed      = "old_db_claimed"   // запись уже перенесена (или на разборе) у другой карты
-	ReviewPhoneChanged = "phone_changed"    // у карты сменился телефон: история могла стать чужой
-	ReviewCardHeld     = "card_on_review"   // у карты уже есть разбор переноса: автоматически не переносим
+	ReviewAmbiguous      = "old_db_ambiguous" // по телефону несколько записей с историей, больше maxMatches или без ID
+	ReviewClaimed        = "old_db_claimed"   // запись уже перенесена (или на разборе) у другой карты
+	ReviewPhoneChanged   = "phone_changed"    // у карты сменился телефон: история могла стать чужой
+	ReviewCardHeld       = "card_on_review"   // у карты уже есть разбор переноса: автоматически не переносим
+	ReviewLegacyConflict = "legacy_conflict"  // запись перенесена до привязки к ID двум картам (закрепление при старте)
+	ReviewLegacySource   = "legacy_no_source" // задача Python: запись старой БД по событию постановки не найти однозначно
 )
 
 // MergeReview ставит перенос истории старой БД на ручной разбор вместо начисления: строка журнала
@@ -307,6 +333,13 @@ func MergeReview(ctx context.Context, q interface {
 
 type queryer interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+// LockOldRecord — блокировка записи старой БД до конца транзакции: постановка переноса (inbox) и резерв
+// записи задачей Python (dispatcher) проверяют чужое занятие и занимают запись по очереди.
+func LockOldRecord(ctx context.Context, tx pgx.Tx, oldID string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('merge_old:' || $1, 0))`, oldID)
+	return err
 }
 
 // KeyMergeClaim — закрепление записи старой БД за картой, слитой до привязки к ID (Python, прежний Go).
