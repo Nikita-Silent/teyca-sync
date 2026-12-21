@@ -11,6 +11,7 @@ import pytest
 
 from app.clients.listmonk import (
     ListmonkClientError,
+    ListmonkHTTPStatusError,
     ListmonkSDKClient,
     SubscriberState,
     _build_subscriber_name,
@@ -28,6 +29,7 @@ from app.clients.listmonk import (
     _normalize_list_ids,
     _normalize_status_for_restore,
     _to_utc,
+    _wrap_http_status_error,
 )
 from app.config import Settings
 
@@ -250,6 +252,125 @@ async def test_ensure_login_and_get_subscriber_state() -> None:
 
 
 @pytest.mark.asyncio
+async def test_ensure_login_injects_timeout_config_from_settings() -> None:
+    import httpx2  # type: ignore
+
+    def real_login(user_name: str, pw: str, timeout_config: httpx2.Timeout | None = None) -> bool:
+        real_login.seen_timeout_config = timeout_config  # type: ignore[attr-defined]
+        return True
+
+    fake = SimpleNamespace()
+    fake.set_url_base = MagicMock()
+    fake.login = real_login
+
+    with (
+        patch.dict("sys.modules", {"listmonk": fake}),
+        patch("app.clients.listmonk.asyncio.to_thread", new=AsyncMock(side_effect=_run_to_thread)),
+    ):
+        client = ListmonkSDKClient(_settings())
+        await client._ensure_login()
+
+    seen = real_login.seen_timeout_config  # type: ignore[attr-defined]
+    assert isinstance(seen, httpx2.Timeout)
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_opens_after_repeated_sdk_failures() -> None:
+    """teyca-sync-cex: repeated Listmonk SDK failures must trip the breaker so
+    further calls fail fast without another thread-dispatched SDK call."""
+    fake = SimpleNamespace()
+    fake.set_url_base = MagicMock()
+    fake.login = MagicMock(return_value=True)
+    call_count = 0
+
+    def failing_subscriber_by_id(subscriber_id: int) -> None:
+        nonlocal call_count
+        call_count += 1
+        raise RuntimeError("boom")
+
+    fake.subscriber_by_id = failing_subscriber_by_id
+
+    settings = cast(
+        Settings,
+        SimpleNamespace(
+            listmonk_url="http://listmonk",
+            listmonk_user="u",
+            listmonk_password="p",
+            listmonk_request_max_retries=0,
+            listmonk_circuit_breaker_failure_threshold=2,
+            listmonk_circuit_breaker_cooldown_seconds=30.0,
+        ),
+    )
+
+    with (
+        patch.dict("sys.modules", {"listmonk": fake}),
+        patch("app.clients.listmonk.asyncio.to_thread", new=AsyncMock(side_effect=_run_to_thread)),
+    ):
+        client = ListmonkSDKClient(settings)
+        with pytest.raises(RuntimeError):
+            await client.get_subscriber_state(subscriber_id=1)
+        with pytest.raises(RuntimeError):
+            await client.get_subscriber_state(subscriber_id=1)
+        assert call_count == 2
+
+        with pytest.raises(ListmonkClientError, match="Circuit breaker"):
+            await client.get_subscriber_state(subscriber_id=1)
+
+    # The breaker rejected the third call before dispatching it to the SDK.
+    assert call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_opens_on_repeated_login_returning_false() -> None:
+    """teyca-sync-q35 drill: listmonk.login() reports a down server by
+    returning False, not by raising (it swallows the connection error
+    internally in test_user_pw_on_server). A naive _sdk_call wrapper would
+    see "no exception" and record a breaker success on every failed login,
+    so the breaker could never open. Each _ensure_login() attempt must count
+    as one real failure."""
+    fake = SimpleNamespace()
+    fake.set_url_base = MagicMock()
+    login_calls = 0
+
+    def failing_login(user_name: str, pw: str) -> bool:
+        nonlocal login_calls
+        login_calls += 1
+        return False
+
+    fake.login = failing_login
+
+    settings = cast(
+        Settings,
+        SimpleNamespace(
+            listmonk_url="http://listmonk",
+            listmonk_user="u",
+            listmonk_password="p",
+            listmonk_request_max_retries=0,
+            listmonk_circuit_breaker_failure_threshold=2,
+            listmonk_circuit_breaker_cooldown_seconds=30.0,
+        ),
+    )
+
+    with (
+        patch.dict("sys.modules", {"listmonk": fake}),
+        patch("app.clients.listmonk.asyncio.to_thread", new=AsyncMock(side_effect=_run_to_thread)),
+    ):
+        client = ListmonkSDKClient(settings)
+        with pytest.raises(ListmonkClientError, match="login failed"):
+            await client._ensure_login()
+        with pytest.raises(ListmonkClientError, match="login failed"):
+            await client._ensure_login()
+        assert login_calls == 2
+        assert client._circuit_breaker.state == "open"
+
+        with pytest.raises(ListmonkClientError, match="Circuit breaker"):
+            await client._ensure_login()
+
+    # The breaker rejected the third attempt before calling login() again.
+    assert login_calls == 2
+
+
+@pytest.mark.asyncio
 async def test_get_subscriber_state_returns_none_for_empty_payload_or_status() -> None:
     fake = SimpleNamespace()
     fake.set_url_base = MagicMock()
@@ -287,6 +408,47 @@ async def test_get_subscriber_state_collects_object_list_ids() -> None:
         state = await client.get_subscriber_state(subscriber_id=3)
     assert state is not None
     assert state.list_ids == [9]
+
+
+@pytest.mark.asyncio
+async def test_get_subscriber_states_by_ids_batches_one_call() -> None:
+    """teyca-sync-odg: one `subscribers()` query covers the whole id batch."""
+    fake = SimpleNamespace()
+    fake.set_url_base = MagicMock()
+    fake.login = MagicMock(return_value=True)
+    fake.subscribers = MagicMock(
+        return_value=[
+            SimpleNamespace(id=1, status="enabled", lists=[{"id": 1}]),
+            SimpleNamespace(id=3, status="", lists=[]),
+        ]
+    )
+
+    with (
+        patch.dict("sys.modules", {"listmonk": fake}),
+        patch("app.clients.listmonk.asyncio.to_thread", new=AsyncMock(side_effect=_run_to_thread)),
+    ):
+        client = ListmonkSDKClient(_settings())
+        states = await client.get_subscriber_states_by_ids(subscriber_ids=[1, 2, 3])
+
+    fake.subscribers.assert_called_once_with("subscribers.id IN (1,2,3)", None)
+    assert set(states.keys()) == {1}
+    assert states[1].status == "enabled"
+    assert states[1].list_ids == [1]
+
+
+@pytest.mark.asyncio
+async def test_get_subscriber_states_by_ids_returns_empty_for_no_ids() -> None:
+    fake = SimpleNamespace()
+    fake.set_url_base = MagicMock()
+    fake.login = MagicMock(return_value=True)
+    fake.subscribers = MagicMock(return_value=[])
+
+    with patch.dict("sys.modules", {"listmonk": fake}):
+        client = ListmonkSDKClient(_settings())
+        states = await client.get_subscriber_states_by_ids(subscriber_ids=[])
+
+    fake.subscribers.assert_not_called()
+    assert states == {}
 
 
 @pytest.mark.asyncio
@@ -748,6 +910,55 @@ async def test_get_updated_subscribers_retries_on_transient_timeout() -> None:
 
 
 @pytest.mark.asyncio
+async def test_upsert_subscriber_retries_on_httpx2_read_timeout() -> None:
+    """The listmonk SDK's HTTP calls go through a separate, vendored httpx2,
+    not the httpx used everywhere else — httpx2 exceptions don't subclass
+    httpx's, so retry logic written only against httpx.TimeoutException/
+    NetworkError/TransportError used to miss them and crash the caller
+    instead of retrying (teyca-sync-90i). This reproduces an httpx2.ReadTimeout
+    during the subscriber_by_id read inside an update and asserts a retry
+    happens rather than an unhandled crash."""
+    import httpx2
+
+    fake = SimpleNamespace()
+    fake.set_url_base = MagicMock()
+    fake.login = MagicMock(return_value=True)
+    fake.subscriber_by_id = MagicMock(return_value=SimpleNamespace(status="enabled", id=77))
+    fake.update_subscriber = MagicMock(return_value={"status": "enabled"})
+
+    subscriber_by_id_calls = 0
+
+    async def flaky_to_thread(
+        func: Callable[..., object], *args: object, **kwargs: object
+    ) -> object:
+        nonlocal subscriber_by_id_calls
+        if func is fake.subscriber_by_id:
+            subscriber_by_id_calls += 1
+            if subscriber_by_id_calls == 1:
+                raise httpx2.ReadTimeout("timed out")
+        return func(*args, **kwargs)
+
+    with (
+        patch.dict("sys.modules", {"listmonk": fake}),
+        patch("app.clients.listmonk.asyncio.to_thread", new=AsyncMock(side_effect=flaky_to_thread)),
+    ):
+        client = ListmonkSDKClient(_settings())
+        state = await client.upsert_subscriber(
+            email="x@y.z",
+            list_ids=[1],
+            attributes={"fio": "X"},
+            subscriber_id=77,
+        )
+
+    assert state.subscriber_id == 77
+    # First subscriber_by_id call hit the httpx2.ReadTimeout and was retried
+    # (subscriber_by_id is called once more afterward, post-update, to build
+    # the returned state — three calls total confirms the retry happened
+    # without the caller ever seeing the raw httpx2 exception).
+    assert subscriber_by_id_calls == 3
+
+
+@pytest.mark.asyncio
 async def test_get_updated_subscribers_wraps_asyncio_timeout_as_client_error() -> None:
     fake = SimpleNamespace()
     fake.set_url_base = MagicMock()
@@ -832,3 +1043,100 @@ async def test_upsert_subscriber_does_not_retry_mutating_call_after_timeout() ->
             )
 
     assert create_attempts == 1
+
+
+def _httpx2_status_error(*, status_code: int, body: str) -> Exception:
+    """A real httpx2.HTTPStatusError as the listmonk SDK's raise_for_status()
+    produces it: the message names only the status, never the body."""
+    import httpx2
+
+    url = "https://listmonk.example/api/subscribers/19295"
+    request = httpx2.Request("PUT", url)
+    response = httpx2.Response(status_code, request=request, text=body)
+    return httpx2.HTTPStatusError(
+        f"Server error '{status_code} Internal Server Error' for url '{url}'",
+        request=request,
+        response=response,
+    )
+
+
+_DUPLICATE_EMAIL_BODY = (
+    '{"message":"error updating subscriber: pq: duplicate key value violates '
+    'unique constraint \\"subscribers_email_key\\""}'
+)
+
+
+def test_is_conflict_error_reads_the_response_body_of_a_500() -> None:
+    """Listmonk answers an update that would duplicate another subscriber's
+    email with a 500 whose body — not its message — carries the unique
+    violation, so a body-blind check missed it and the email fallback never
+    ran."""
+    raw = _httpx2_status_error(status_code=500, body=_DUPLICATE_EMAIL_BODY)
+    assert _is_conflict_error(raw)
+    assert _is_conflict_error(_wrap_http_status_error(raw, action="update_subscriber"))
+
+    unrelated = _httpx2_status_error(status_code=500, body='{"message":"db is down"}')
+    assert not _is_conflict_error(unrelated)
+    assert not _is_conflict_error(_wrap_http_status_error(unrelated, action="update_subscriber"))
+
+
+@pytest.mark.asyncio
+async def test_sdk_call_wraps_http_status_error_as_client_error() -> None:
+    """httpx2.HTTPStatusError doesn't subclass httpx.HTTPError, so it slipped
+    past every `except (ListmonkClientError, httpx.HTTPError)` in the workers
+    and unwound the whole dispatcher run instead of failing one outbox row."""
+    client = ListmonkSDKClient(_settings())
+
+    def always_500() -> None:
+        raise _httpx2_status_error(status_code=500, body='{"message":"db is down"}')
+
+    with pytest.raises(ListmonkHTTPStatusError) as exc_info:
+        await client._sdk_call(always_500, action="update_subscriber", retryable=False)
+
+    assert isinstance(exc_info.value, ListmonkClientError)
+    assert exc_info.value.status_code == 500
+    assert "db is down" in exc_info.value.body
+    assert "action=update_subscriber" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_upsert_subscriber_falls_back_to_email_on_500_duplicate() -> None:
+    """Regression for the outbox row that looped for hours: updating
+    subscriber 19295 with an email another subscriber already owns got a 500,
+    which was neither recognized as a conflict nor caught by the dispatcher —
+    so the job crashed the batch and its attempts never grew. It must take the
+    same by-email fallback a 409 takes."""
+    fake = SimpleNamespace()
+    fake.set_url_base = MagicMock()
+    fake.login = MagicMock(return_value=True)
+    fake.subscriber_by_id = MagicMock(
+        side_effect=[
+            SimpleNamespace(id=19295, status="enabled", email="other@example.com"),
+            SimpleNamespace(id=18426, status="enabled", email="dup@example.com"),
+        ]
+    )
+    fake.subscriber_by_email = MagicMock(
+        return_value=SimpleNamespace(id=18426, status="enabled", email="dup@example.com")
+    )
+    fake.update_subscriber = MagicMock(
+        side_effect=[
+            _httpx2_status_error(status_code=500, body=_DUPLICATE_EMAIL_BODY),
+            {"status": "enabled"},
+        ]
+    )
+
+    with (
+        patch.dict("sys.modules", {"listmonk": fake}),
+        patch("app.clients.listmonk.asyncio.to_thread", new=AsyncMock(side_effect=_run_to_thread)),
+    ):
+        client = ListmonkSDKClient(_settings())
+        state = await client.upsert_subscriber(
+            email="dup@example.com",
+            list_ids=[2],
+            attributes={"fio": "User Name"},
+            subscriber_id=19295,
+        )
+
+    assert state.subscriber_id == 18426
+    assert fake.subscriber_by_email.call_count == 1
+    assert fake.update_subscriber.call_count == 2

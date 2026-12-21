@@ -1,0 +1,47 @@
+# Разработка: teyca-sync и локальный Postgres 18 (основная БД; старая — по EXPORT_DB_URL, можно пусто).
+# Отдельный файл, не override: docker compose -f compose.dev.yaml --env-file .env up -d --build
+# Схема на чистой БД создаётся миграцией при старте app. Порт — только localhost.
+name: teyca-sync-dev
+
+services:
+  postgres:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: teyca
+      POSTGRES_USER: teyca
+      POSTGRES_PASSWORD: teyca
+      TZ: ${TZ:-Europe/Moscow}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U teyca -d teyca"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  app:
+    image: teyca-sync:dev
+    build: { context: ./go }
+    pull_policy: never
+    command: ["serve"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    ports: ["127.0.0.1:8000:8000"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    environment:
+      DATABASE_URL: postgres://teyca:teyca@postgres:5432/teyca?sslmode=disable
+      EXPORT_DB_URL: ${EXPORT_DB_URL:-}
+      WEBHOOK_AUTH_TOKEN: ${WEBHOOK_AUTH_TOKEN:-dev-token}
+      # по умолчанию — заглушка (docs/specs/replay/stub.go), не настоящий Teyca
+      TEYCA_BASE_URL: ${TEYCA_BASE_URL:-http://host.docker.internal:18091}
+      TEYCA_API_KEY: ${TEYCA_API_KEY:-dev}
+      TEYCA_TOKEN: ${TEYCA_TOKEN:-dev}
+      LISTMONK_URL: ${LISTMONK_URL:-}
+      LISTMONK_USER: ${LISTMONK_USER:-}
+      LISTMONK_PASSWORD: ${LISTMONK_PASSWORD:-}
+      LISTMONK_LIST_IDS: ${LISTMONK_LIST_IDS:-}
+      TZ: ${TZ:-Europe/Moscow}
+
+volumes:
+  pgdata: {}

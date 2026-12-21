@@ -25,7 +25,6 @@ htmlcov/
 .nox/
 beads_teyca-sync/*
 config.yaml
-.beads
 .dolt*
 # Env (secrets)
 .env
@@ -42,6 +41,11 @@ config.yaml
 # OS / logs
 .DS_Store
 *.log
+
+# Дампы БД (персональные данные — никогда в git)
+*.dump
+*.sql.gz
+*.backup
 
 # Beads / Dolt files (added by bd init)
 .dolt/

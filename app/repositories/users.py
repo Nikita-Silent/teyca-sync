@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import Select, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
@@ -84,6 +84,35 @@ class UsersRepository:
         result = await self._session.execute(stmt)
         return [int(value) for value in result.scalars().all()]
 
+    async def get_duplicate_email_groups(self) -> list[tuple[str, list[User]]]:
+        """Return users.email duplicate groups keyed by lower(trim(email)).
+
+        Used by the one-time Р5/Р6 cleanup (teyca-sync-y1c): unlike
+        get_other_user_ids_by_email, this scans the whole table for
+        groups of size > 1 rather than checking a single candidate.
+        """
+        normalized_email = func.lower(func.trim(User.email))
+        duplicate_emails = (
+            select(normalized_email.label("normalized_email"))
+            .where(User.email.is_not(None), func.trim(User.email) != "")
+            .group_by(normalized_email)
+            .having(func.count(User.user_id) > 1)
+        ).subquery()
+        stmt: Select[tuple[User]] = (
+            select(User)
+            .where(normalized_email.in_(select(duplicate_emails.c.normalized_email)))
+            .order_by(normalized_email.asc(), User.user_id.asc())
+        )
+        result = await self._session.execute(stmt)
+
+        groups: dict[str, list[User]] = {}
+        for row in result.scalars().all():
+            key = _normalize_email(row.email)
+            if key is None:
+                continue
+            groups.setdefault(key, []).append(row)
+        return list(groups.items())
+
     async def upsert(self, *, user_id: int, profile: dict[str, Any]) -> None:
         """Insert or update user profile by user_id."""
         values: dict[str, Any] = {"user_id": user_id}
@@ -109,6 +138,23 @@ class UsersRepository:
     async def clear_email(self, *, user_id: int) -> None:
         """Clear stored email for a user."""
         stmt = update(User).where(User.user_id == user_id).values(email=None)
+        await self._session.execute(stmt)
+
+    async def get_teyca_key_value(
+        self, *, user_id: int, key: Literal["key1", "key2"]
+    ) -> str | None:
+        """Return the last value we actually sent to Teyca for this pass field."""
+        column = User.teyca_key1_sent if key == "key1" else User.teyca_key2_sent
+        stmt = select(column).where(User.user_id == user_id)
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def set_teyca_key_value(
+        self, *, user_id: int, key: Literal["key1", "key2"], value: str | None
+    ) -> None:
+        """Record the value we just sent to Teyca for this pass field."""
+        column_name = "teyca_key1_sent" if key == "key1" else "teyca_key2_sent"
+        stmt = update(User).where(User.user_id == user_id).values(**{column_name: value})
         await self._session.execute(stmt)
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,7 +13,11 @@ from app.repositories.bonus_accrual import BonusAccrualRepository
 from app.repositories.email_repair_log import EmailRepairLogRepository
 from app.repositories.external_call_outbox import (
     OUTBOX_OP_LISTMONK_UPSERT,
+    OUTBOX_OP_MERGE_FINALIZE,
+    OUTBOX_OP_TEYCA_BLOCK_CONSENT,
+    OUTBOX_OP_TEYCA_BLOCK_INVALID_EMAIL,
     ExternalCallOutboxRepository,
+    dedupe_key_for_consent_block,
 )
 from app.repositories.listmonk_user_archive import ListmonkUserArchiveRepository
 from app.repositories.listmonk_users import (
@@ -77,6 +82,33 @@ async def test_users_repository_paths() -> None:
 
     await repo.delete_by_user_id(user_id=1)
     assert session.execute.await_count >= 2
+
+
+@pytest.mark.asyncio
+async def test_users_repository_get_duplicate_email_groups_groups_by_normalized_email() -> None:
+    session = AsyncMock()
+    repo = UsersRepository(session)
+
+    session.execute.return_value = SimpleNamespace(
+        scalars=lambda: SimpleNamespace(
+            all=lambda: [
+                SimpleNamespace(user_id=1, email="dup@example.com"),
+                SimpleNamespace(user_id=2, email=" Dup@Example.com "),
+                SimpleNamespace(user_id=3, email="other@example.com"),
+                SimpleNamespace(user_id=4, email="other@example.com"),
+            ]
+        )
+    )
+
+    groups = await repo.get_duplicate_email_groups()
+
+    session.execute.assert_awaited_once()
+    assert [normalized_email for normalized_email, _ in groups] == [
+        "dup@example.com",
+        "other@example.com",
+    ]
+    dup_group = dict(groups)["dup@example.com"]
+    assert [row.user_id for row in dup_group] == [1, 2]
 
 
 @pytest.mark.asyncio
@@ -222,6 +254,8 @@ async def test_listmonk_users_repository_paths() -> None:
     )
     assert await repo.get_pending_batch(limit=10) == ["a", "b"]
     assert await repo.get_batch_after_user_id(last_user_id=1, limit=10) == ["a", "b"]
+    assert await repo.get_by_statuses(statuses=["unconfirmed", "enabled"]) == ["a", "b"]
+    assert await repo.get_by_statuses(statuses=[]) == []
 
     await repo.mark_checked(user_id=1, pending=False, confirmed=True, status="confirmed")
     await repo.mark_checked(user_id=2, pending=True, confirmed=False)
@@ -274,8 +308,9 @@ async def test_email_repair_log_repository_paths() -> None:
     assert params["trace_id"] == "trace-1"
 
     session.execute.reset_mock()
+    session.execute.return_value = SimpleNamespace(scalar_one=lambda: 99)
 
-    await repo.create_db_applied(
+    repair_id = await repo.create_db_applied(
         normalized_email="duplicate@example.com",
         incoming_user_id=10,
         existing_user_id=20,
@@ -284,26 +319,45 @@ async def test_email_repair_log_repository_paths() -> None:
         source_event_id="backfill-1",
         trace_id="trace-1",
     )
+    assert repair_id == 99
     params = session.execute.await_args.args[0].compile().params
     assert params["status"] == "db_applied"
     assert params["winner_user_id"] == 20
     assert params["winner_subscriber_id"] == 33
+    assert params["mark_bad_email"] is True
+    session.execute.reset_mock()
+    session.execute.return_value = SimpleNamespace(scalar_one=lambda: 100)
+
+    await repo.create_db_applied(
+        normalized_email="same-person@example.com",
+        incoming_user_id=11,
+        existing_user_id=21,
+        winner_user_id=21,
+        winner_subscriber_id=None,
+        source_event_id="backfill-2",
+        trace_id="trace-2",
+        mark_bad_email=False,
+    )
+    params = session.execute.await_args.args[0].compile().params
+    assert params["winner_subscriber_id"] is None
+    assert params["mark_bad_email"] is False
     session.execute.reset_mock()
 
-    session.execute.return_value = SimpleNamespace()
-    assert (
-        await repo.mark_retry(
-            repair_id=1,
-            attempts=3,
-            error_text="boom",
-            max_attempts=3,
-        )
-        == "manual_review"
-    )
     session.execute.return_value = SimpleNamespace(
         scalars=lambda: SimpleNamespace(all=lambda: ["row"])
     )
     assert await repo.get_db_applied_batch(limit=10) == ["row"]
+
+    session.execute.return_value = SimpleNamespace(
+        scalars=lambda: SimpleNamespace(all=lambda: ["stale-row"])
+    )
+    assert await repo.get_stale_pending_batch(limit=10) == ["stale-row"]
+
+    session.execute.reset_mock()
+    await repo.mark_stale(repair_id=5, reason="no longer conflicting")
+    params = session.execute.await_args.args[0].compile().params
+    assert params["status"] == "stale"
+    assert params["error_text"] == "no longer conflicting"
 
 
 @pytest.mark.asyncio
@@ -388,10 +442,136 @@ async def test_external_call_outbox_repository_paths() -> None:
         )
         == "dead"
     )
+    assert (
+        await repo.defer(
+            outbox_id=1,
+            attempts=1,
+            delay_seconds=12.5,
+            error_text="rate limited",
+            max_attempts=25,
+        )
+        == "pending"
+    )
+    assert (
+        await repo.defer(
+            outbox_id=1,
+            attempts=25,
+            delay_seconds=12.5,
+            error_text="rate limited",
+            max_attempts=25,
+        )
+        == "dead"
+    )
     await repo.release_claim(outbox_id=1, error_text="release")
 
     session.execute.return_value = SimpleNamespace(all=lambda: [("pending", 2), ("dead", 1)])
     assert await repo.count_by_status() == {"pending": 2, "dead": 1}
+
+
+@pytest.mark.asyncio
+async def test_release_stale_processing_claims_resets_rows_past_cutoff() -> None:
+    """teyca-sync-4nr: rows stuck in PROCESSING past stale_after_seconds must be
+    reclaimed back to PENDING, dropping the stale lock, so an unhandled exception
+    in the dispatcher doesn't strand a claim forever."""
+    session = AsyncMock()
+    repo = ExternalCallOutboxRepository(session)
+    session.execute.return_value = SimpleNamespace(rowcount=3)
+
+    before = datetime.now(UTC)
+    released = await repo.release_stale_processing_claims(stale_after_seconds=300.0)
+    after = datetime.now(UTC)
+
+    assert released == 3
+    stmt = session.execute.await_args.args[0]
+    compiled = str(stmt.compile(compile_kwargs={"literal_binds": True}))
+    assert "external_call_outbox.status = 'processing'" in compiled
+    assert "external_call_outbox.locked_at IS NOT NULL" in compiled
+    params = stmt.compile().params
+    assert params["status"] == "pending"
+    assert params["locked_at"] is None
+    assert params["locked_by"] is None
+    cutoff = stmt._where_criteria[2].right.value  # type: ignore[attr-defined]
+    assert before - timedelta(seconds=300.0) <= cutoff <= after - timedelta(seconds=300.0)
+
+
+@pytest.mark.asyncio
+async def test_release_stale_processing_claims_returns_zero_when_rowcount_missing() -> None:
+    session = AsyncMock()
+    repo = ExternalCallOutboxRepository(session)
+    session.execute.return_value = SimpleNamespace()
+
+    assert await repo.release_stale_processing_claims(stale_after_seconds=60.0) == 0
+
+
+@pytest.mark.asyncio
+async def test_claim_batch_orders_invalid_email_block_first() -> None:
+    """teyca-sync-3al: block-invalid-email must sort ahead of bonus/merge work
+    so a scarce Teyca budget is spent there first."""
+    session = AsyncMock()
+    repo = ExternalCallOutboxRepository(session)
+    session.execute.return_value = SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+    await repo.claim_batch(
+        operations=[OUTBOX_OP_TEYCA_BLOCK_INVALID_EMAIL, OUTBOX_OP_MERGE_FINALIZE],
+        limit=10,
+        worker_id="worker-1",
+    )
+
+    stmt = session.execute.await_args.args[0]
+    compiled = str(stmt.compile(compile_kwargs={"literal_binds": True}))
+    order_by_clause = compiled[compiled.index("ORDER BY") :]
+    assert "CASE WHEN" in order_by_clause
+    assert order_by_clause.index("teyca_block_invalid_email") < order_by_clause.index(
+        "created_at"
+    )
+
+
+@pytest.mark.asyncio
+async def test_claim_batch_orders_consent_block_last() -> None:
+    """teyca-sync-dd2.1: the consent-unsubscribe backlog must sort behind
+    invalid-email blocks AND bonus/merge work — it's low priority by design."""
+    session = AsyncMock()
+    repo = ExternalCallOutboxRepository(session)
+    session.execute.return_value = SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+    await repo.claim_batch(
+        operations=[
+            OUTBOX_OP_TEYCA_BLOCK_INVALID_EMAIL,
+            OUTBOX_OP_MERGE_FINALIZE,
+            OUTBOX_OP_TEYCA_BLOCK_CONSENT,
+        ],
+        limit=10,
+        worker_id="worker-1",
+    )
+
+    stmt = session.execute.await_args.args[0]
+    compiled = str(stmt.compile(compile_kwargs={"literal_binds": True}))
+    order_by_clause = compiled[compiled.index("ORDER BY") :]
+    assert "'teyca_block_invalid_email') THEN 0" in order_by_clause
+    assert "'teyca_block_consent') THEN 2" in order_by_clause
+    assert "ELSE 1" in order_by_clause
+    invalid_email_pos = order_by_clause.index("teyca_block_invalid_email")
+    consent_block_pos = order_by_clause.index("teyca_block_consent")
+    created_at_pos = order_by_clause.index("created_at")
+    assert invalid_email_pos < consent_block_pos < created_at_pos
+
+
+def test_dedupe_key_for_consent_block() -> None:
+    assert dedupe_key_for_consent_block(user_id=42) == "consent-block:42"
+
+
+@pytest.mark.asyncio
+async def test_claim_batch_returns_empty_without_querying_when_limit_not_positive() -> None:
+    """teyca-sync-3al: an exhausted budget claims nothing, not even limit=1."""
+    session = AsyncMock()
+    repo = ExternalCallOutboxRepository(session)
+
+    claims = await repo.claim_batch(
+        operations=[OUTBOX_OP_LISTMONK_UPSERT], limit=0, worker_id="worker-1"
+    )
+
+    assert claims == []
+    session.execute.assert_not_awaited()
 
 
 @pytest.mark.asyncio

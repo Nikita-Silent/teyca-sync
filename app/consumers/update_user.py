@@ -6,17 +6,19 @@ from dataclasses import dataclass
 from typing import Any
 
 import structlog
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.consumers.common import (
+    QUEUE_UPDATE,
     build_listmonk_attributes,
     build_merge_key2_value,
     build_profile_from_pass,
-    is_valid_email,
+    is_email_deliverable,
     merge_profile_with_old_data,
 )
-from app.mq.queues import QUEUE_UPDATE
-from app.repositories.email_repair_log import EmailRepairLogRepository
+from app.consumers.email_conflict import is_email_unique_violation, resolve_users_email_conflict
 from app.repositories.external_call_outbox import (
     OUTBOX_OP_LISTMONK_UPSERT,
     OUTBOX_OP_MERGE_FINALIZE,
@@ -43,9 +45,9 @@ class UpdateConsumerDeps:
     """Dependencies for update consumer business logic."""
 
     settings: Settings
+    session: AsyncSession
     users_repo: UsersRepository
     listmonk_repo: ListmonkUsersRepository
-    email_repair_repo: EmailRepairLogRepository
     outbox_repo: ExternalCallOutboxRepository
     merge_repo: MergeLogRepository
     old_db_repo: OldDBRepository
@@ -122,6 +124,10 @@ async def handle(
         wait_for_lock=wait_for_lock,
     )
 
+    current_user = await deps.users_repo.get_by_user_id(user_id=user_id)
+    if "tags" not in event.pass_data.model_fields_set and current_user is not None:
+        profile["tags"] = None if current_user.tags is None else list(current_user.tags)
+
     merged_already = await deps.merge_repo.exists(user_id=user_id)
     if merged_already:
         logger.info(
@@ -154,7 +160,34 @@ async def handle(
         trace_id=trace_id,
         source_event_id=source_event_id,
     )
-    await deps.users_repo.upsert(user_id=user_id, profile=profile)
+    try:
+        async with deps.session.begin_nested():
+            await deps.users_repo.upsert(user_id=user_id, profile=profile)
+    except IntegrityError as exc:
+        if not is_email_unique_violation(exc):
+            raise
+        won = await resolve_users_email_conflict(
+            session=deps.session,
+            user_id=user_id,
+            profile=profile,
+            source_event_type=event.type,
+            source_event_id=source_event_id,
+            trace_id=trace_id,
+        )
+        if not won:
+            _log_step(
+                "update_consumer_email_conflict_lost",
+                user_id=user_id,
+                trace_id=trace_id,
+                source_event_id=source_event_id,
+            )
+            return
+        _log_step(
+            "update_consumer_email_conflict_won",
+            user_id=user_id,
+            trace_id=trace_id,
+            source_event_id=source_event_id,
+        )
     _log_step(
         "update_consumer_users_upsert_done",
         user_id=user_id,
@@ -164,7 +197,7 @@ async def handle(
 
     target_list_ids = parse_list_ids(deps.settings.listmonk_list_ids)
     existing = await deps.listmonk_repo.get_by_user_id(user_id=user_id)
-    if not is_valid_email(event.pass_data.email):
+    if not await is_email_deliverable(event.pass_data.email):
         await deps.outbox_repo.enqueue_latest(
             operation=OUTBOX_OP_TEYCA_BLOCK_INVALID_EMAIL,
             dedupe_key=dedupe_key_for_invalid_email_block(user_id=user_id),
@@ -181,48 +214,6 @@ async def handle(
             source_event_id=source_event_id,
             email=event.pass_data.email,
             had_existing_mapping=existing is not None,
-        )
-        return
-
-    valid_email = event.pass_data.email
-    assert valid_email is not None
-    _log_step(
-        "update_consumer_email_conflict_check_start",
-        user_id=user_id,
-        trace_id=trace_id,
-        source_event_id=source_event_id,
-        email=valid_email.strip().lower(),
-    )
-    conflicting_user_ids = await deps.listmonk_repo.get_other_user_ids_by_email(
-        user_id=user_id,
-        email=valid_email,
-    )
-    _log_step(
-        "update_consumer_email_conflict_check_done",
-        user_id=user_id,
-        trace_id=trace_id,
-        source_event_id=source_event_id,
-        email=valid_email.strip().lower(),
-        conflict_count=len(conflicting_user_ids),
-    )
-    if conflicting_user_ids:
-        normalized_email = valid_email.strip().lower()
-        for existing_user_id in conflicting_user_ids:
-            await deps.email_repair_repo.create_pending(
-                normalized_email=normalized_email,
-                incoming_user_id=user_id,
-                existing_user_id=existing_user_id,
-                source_event_type=event.type,
-                source_event_id=source_event_id,
-                trace_id=trace_id,
-            )
-        logger.error(
-            "update_consumer_duplicate_email_scheduled",
-            user_id=user_id,
-            trace_id=trace_id,
-            source_event_id=source_event_id,
-            email=normalized_email,
-            existing_user_ids=conflicting_user_ids,
         )
         return
 

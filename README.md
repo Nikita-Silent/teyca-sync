@@ -1,34 +1,39 @@
 # teyca-sync
 
-Webhook-to-RabbitMQ sync service for Teyca CRM loyalty. Replaces n8n Current-Loyalty workflow.
+Webhook-to-Postgres sync service for Teyca CRM loyalty. Replaces n8n Current-Loyalty workflow.
 
 See [AGENTS.md](AGENTS.md), [docs/roadmap.md](docs/roadmap.md), and [docs/db-flow.md](docs/db-flow.md).
 
-## Run
+## Запуск
 
-```bash
-make up
-# POST ${WEBHOOK:-/webhook} with Authorization header token and body {"type": "CREATE", "pass": {"user_id": 1}}
-# make up запускает:
-# - rabbitmq
-# - migrate (alembic upgrade head)
-# - app (FastAPI)
-# - consumers
-# - external-dispatcher
-# - consent-sync (периодический worker)
-# - reconcile (периодический worker)
-```
+Сервис — Go (`go/`). Python-код в корне остался для справки и в `compose.yaml` не запускается.
 
-- Для безопасного локального smoke-run можно переопределить env-файл: `COMPOSE_ENV_FILE=.env.safe docker compose up -d --build`.
+`compose.yaml` — один контейнер `app`, базы данных внешние (`DATABASE_URL` — основная, `EXPORT_DB_URL` — старая, только чтение), своего Postgres нет. Образ собирается на машине и никуда не публикуется (`pull_policy: never`). При старте `app` сам применяет миграции, на базе Python при первом запуске — **takeover** (разовый приём его фоновых задач); порт открывается только после них, до этого события не принимаются. Затем `POST ${WEBHOOK:-/webhook}`, `/live`, `/ready`, `/health` и все фоновые задачи.
 
-## Migrations
+### Развёртывание в Arcane
 
-```bash
-make migrate
-```
+1. Projects → Create Project → From Git Repo (Git Sync): этот репозиторий (доступ по SSH-ключу или токену), ветка, compose-файл `compose.yaml`. **Включить Sync Files — синхронизировать весь репозиторий**, а не только compose-файл: по умолчанию Git Sync копирует один `compose.yaml`, а образ собирается из исходников (`build: context: ./go`), без них сборка падает.
+2. Переменные проекта — по `.env.example`. `DATABASE_URL` указывает на целевую базу сервиса; служебная база `postgres` не нужна — миграции и takeover работают только в целевой базе (нужны право подключения к ней и `CREATE` в схеме `public`). Обязательные: `DATABASE_URL`, `TEYCA_TOKEN`, `TEYCA_API_KEY`, `WEBHOOK_AUTH_TOKEN` (или `WEBHOOK_AUTH_ENABLED=false`); без них контейнер выходит с перечнем недостающих и перезапускается. Для слияний нужен `EXPORT_DB_URL`, для Listmonk — `LISTMONK_*`. `TZ` по умолчанию `Europe/Moscow`. Порт: `TEYCA_SYNC_HTTP_BIND` (по умолчанию `0.0.0.0:8000` — Teyca шлёт webhook прямо на порт; за reverse proxy на этом хосте — `127.0.0.1:8000`).
+3. Build & Deploy (сначала сборка образа из синхронизированных файлов, затем запуск). После `git push` — снова Sync, затем Build & Deploy. Проверка: лог контейнера (`migration_applied`, затем `serve_started`), `curl -s <хост>:8000/health`.
 
-- `make migrate` запускает `docker compose run --rm --build app alembic upgrade head`.
-- `--build` обязателен: Alembic работает внутри Docker-образа, и без пересборки контейнер может не увидеть свежие файлы в `migrations/versions`.
+Без Arcane, из корня клона: `cp .env.example .env`, заполнить, `docker compose up -d --build`.
+
+### Первый запуск на базе Python (переключение)
+
+Полный порядок — `docs/specs/switch/README.md`. Коротко:
+
+1. **Остановить старый проект целиком**, первым шагом: `docker compose down` в его каталоге (или Stop в Arcane, если он там). До старта Go webhook не принимаются: доставка этого окна (2–3 мин) зависит от повторов Teyca.
+2. Задеплоить этот проект (выше) на ту же базу. `app` при старте выполняет takeover: ждёт 2 мин тишины Python в базе, отправляет его незавершённые начисления на разбор (кроме `TAKEOVER_NOT_SENT`) и ставит барьер — Python больше не сможет взять задачу. Лог: `takeover_candidate`, `takeover_plan`, `migration_applied`.
+3. `/health` красный, пока есть записи на разборе: закрыть их по разделу «Ручной разбор» в `docs/specs/switch/README.md`.
+4. **Сменить `TEYCA_TOKEN`**: новый токен в кабинете Teyca → переменная проекта в Arcane (или `.env`) → Redeploy (`docker compose up -d`). Проверить: нет 401/403 в логе, `/health` зелёный, новых `dead` нет.
+
+Если takeover отказал (`python worker is still running`, ошибка в `TAKEOVER_NOT_SENT`), миграция откатывается целиком, контейнер выходит и перезапускается, повторяя попытку; порт закрыт. Исправить причину — следующий перезапуск пройдёт.
+
+- Логи — stdout контейнера: `docker compose logs app` или логи в Arcane.
+- Разработка с локальным Postgres: `docker compose -f compose.dev.yaml up -d --build` (отдельный файл, не override).
+- Подробности Go-версии — `go/README.md`.
+
+Ниже — описание прежней Python-версии (справка).
 
 ## Test
 
@@ -43,6 +48,14 @@ make test
 ./.venv/bin/basedpyright
 ./.venv/bin/basedpyright --project pyrightconfig.tests.json
 make test
+make coverage
+make complexity
+make deadcode
+make deps-audit
+make security
+make docs-coverage
+make refurb-check
+make quality-report
 ```
 
 Перед любым коммитом обязательны как минимум:
@@ -57,31 +70,58 @@ make test
 - `basedpyright` — основной type check в режиме `basic` по `app/` и `migrations/`.
 - `basedpyright --project pyrightconfig.tests.json` — отдельный rollout для типизации `tests/`; это не основной gate runtime-кода.
 - `make test` — полный unit/integration набор, доступный в текущем репозитории.
+- `make coverage` — pytest с `pytest-cov` и порогом `COVERAGE_FAIL_UNDER` (по умолчанию `80`).
+- `make complexity` — CCN/branch/statement checks через `ruff`, `radon`, `xenon`.
+- `make deadcode` — поиск потенциально мёртвого кода через `vulture`.
+- `make deps-audit` — проверка зависимостей через `deptry`.
+- `make security` — статический security scan через `bandit`.
+- `make docs-coverage` — покрытие docstring'ами через `interrogate`.
+- `make refurb-check` — дополнительные modernization/refactor замечания через `refurb`.
+- `make quality-report` — запускает все quality checks подряд и собирает общий список падений.
+- `lefthook` — pre-commit запускает `ruff`, pre-push запускает `make quality-report`.
 
 ## Env
 
-- `CONSENT_BONUS_AMOUNT` — количество бонусов за подтверждённый consent в sync-worker.
+Полный список полей и дефолтов — `app/config.py`. Ключевые группы:
+
+- `DATABASE_URL` — внешняя Postgres БД (в compose локальная postgres не поднимается). `DATABASE_POOL_SIZE`, `DATABASE_POOL_MAX_OVERFLOW`, `DATABASE_POOL_TIMEOUT_SECONDS`.
 - `WEBHOOK_AUTH_ENABLED` — включает/выключает проверку `Authorization` для webhook (`true`/`false`).
+- `WEBHOOK_AUTH_TOKEN` — статический токен, который присылает Teyca в `Authorization`.
 - `WEBHOOK` — HTTP path входящего webhook (по умолчанию `/webhook`).
-- `DATABASE_URL` — внешняя Postgres БД (в compose локальная postgres больше не поднимается).
-- `LOKI_URL` — URL Loki (обязателен, логирование только в Loki).
-- `LOKI_USERNAME` / `LOKI_PASSWORD` — Basic Auth для Loki.
-- `LOG_COMPONENT` — label `component` для Loki (`app`, `consumers`, `external-dispatcher`, `reconcile`, `consent-sync`).
-- `EXTERNAL_DISPATCHER_BATCH_SIZE` / `EXTERNAL_DISPATCHER_*` — размер пачки и backoff durable-dispatcher для внешних вызовов Listmonk/Teyca.
+- `WEBHOOK_INBOX_*` — очередь входящих webhook-событий в Postgres (`webhook_inbox`, заменяет RabbitMQ): `WEBHOOK_INBOX_BATCH_SIZE`, `WEBHOOK_INBOX_POLL_INTERVAL_SECONDS`, `WEBHOOK_INBOX_MAX_CONCURRENCY`, `WEBHOOK_INBOX_STALE_CLAIM_SECONDS`, `WEBHOOK_INBOX_RETRY_*`, `WEBHOOK_INBOX_LOCK_BUSY_RETRY_*`, `WEBHOOK_INBOX_TEYCA_RATE_LIMIT_RETRY_*`.
+- `EXTERNAL_DISPATCHER_*` — размер пачки, backoff и poll-интервал (`EXTERNAL_DISPATCHER_POLL_INTERVAL_SECONDS`) durable-dispatcher'ов для внешних вызовов Listmonk/Teyca; `EXTERNAL_DISPATCHER_TEYCA_RATE_LIMIT_MAX_WAIT_SECONDS` — сколько dispatcher готов ждать слот Teyca limiter перед deferred retry (по умолчанию `0`, то есть без inline wait).
+- `CONSENT_SYNC_INTERVAL_SECONDS` (по умолчанию `3600`) / `LISTMONK_RECONCILE_INTERVAL_SECONDS` (по умолчанию `300`) — периодичность соответствующих фоновых задач внутри `worker`.
+- `WORKER_SHUTDOWN_DRAIN_TIMEOUT_SECONDS` — сколько `worker` ждёт завершения текущих итераций всех задач при `SIGTERM`, прежде чем выйти всё равно с предупреждением в логах.
+- `TEYCA_BASE_URL` / `TEYCA_API_KEY` / `TEYCA_TOKEN` — доступ к Teyca API; `TEYCA_RATE_LIMIT_PER_*` — исходящие лимиты (см. «Teyca API limits» ниже); `TEYCA_CIRCUIT_BREAKER_FAILURE_THRESHOLD` / `TEYCA_CIRCUIT_BREAKER_COOLDOWN_SECONDS` — см. «Circuit breaker» ниже.
+- `LISTMONK_URL` / `LISTMONK_USER` / `LISTMONK_PASSWORD` / `LISTMONK_LIST_IDS` — доступ к Listmonk; `LISTMONK_CIRCUIT_BREAKER_FAILURE_THRESHOLD` / `LISTMONK_CIRCUIT_BREAKER_COOLDOWN_SECONDS` — см. «Circuit breaker».
+- `CONSENT_BONUS_AMOUNT` — количество бонусов за подтверждённый consent в sync-worker; `CONSENT_BONUS_TTL_DAYS`, `CONSENT_SYNC_BATCH_SIZE`.
+- `EXPORT_DB_URL` — старая read-only БД для merge при первом `CREATE`.
+- `LOKI_URL` — URL Loki (обязателен, логирование только в Loki). `LOKI_USERNAME` / `LOKI_PASSWORD` — Basic Auth. `LOKI_REQUEST_TIMEOUT_SECONDS` — timeout на отправку одного batched log push в Loki, чтобы worker не зависал на shutdown.
+- `LOG_COMPONENT` — label `component` для Loki (`app` или `worker`, соответствуют сервисам в `compose.yaml`).
 - Все operational logs для диагностики нужно смотреть в Loki; `docker compose logs` не считать источником истины.
 
 ## Process Flow
 
-- Teyca шлёт `CREATE` / `UPDATE` / `DELETE` webhook в FastAPI.
-- FastAPI валидирует `Authorization`, добавляет `trace_id` / `source_event_id` и публикует сообщение в RabbitMQ.
-- `queue-consumers` читают сообщение, обновляют локальную БД и пишут durable outbox для внешних side effect'ов.
-- `external-dispatcher` читает outbox, выполняет вызовы Listmonk/Teyca и фиксирует локальный прогресс после успешного внешнего шага.
-- `consent-sync` периодически читает изменившихся подписчиков из Listmonk, подтверждает consent в Teyca и начисляет бонусы.
-- `listmonk-reconcile` восстанавливает потерянные связи `subscriber_id -> user_id`.
+- Teyca шлёт `CREATE` / `UPDATE` / `DELETE` webhook в FastAPI (`app` сервис).
+- FastAPI валидирует `Authorization`, добавляет `trace_id` / `source_event_id` и пишет событие в Postgres-таблицу `webhook_inbox` (идемпотентно по `source_event_id` — повторная доставка того же события не создаёт вторую строку).
+- Все фоновые задачи выполняются в одном процессе `worker` (`app/workers/run_worker.py`), каждая — периодическая `ScheduledTask` (`app/workers/scheduled_task.py`), опрашивающая свою Postgres-таблицу:
+  - вычитывает `webhook_inbox`, обновляет локальную БД и пишет durable outbox (`external_call_outbox`) для внешних side effect'ов;
+  - читает Listmonk-операции outbox и фиксирует локальный прогресс после успешного внешнего шага;
+  - читает `merge_finalize` из outbox отдельным потоком, не деля FIFO с Listmonk-операциями;
+  - читает `teyca_block_invalid_email` из outbox отдельно от Listmonk-операций;
+  - периодически читает изменившихся подписчиков из Listmonk, подтверждает consent в Teyca и начисляет бонусы (`consent-sync`);
+  - периодически восстанавливает потерянные связи `subscriber_id -> user_id` (`reconcile`).
+- Каждая задача пишет heartbeat в `/var/run/teyca-sync/<task>.json` (смонтировано как volume, читаемо с хоста без `docker exec`); healthcheck `worker`-сервиса агрегирует свежесть всех задач через `app.service_health.all_worker_heartbeats_fresh()`.
+
+## Circuit breaker
+
+- Исходящие вызовы к Teyca и Listmonk защищены общим `CircuitBreaker` (`app/circuit_breaker.py`): closed → open после `N` подряд неудач → half-open (один пробный вызов) → closed или снова open.
+- Пороги по умолчанию: `TEYCA_CIRCUIT_BREAKER_FAILURE_THRESHOLD=5` / `TEYCA_CIRCUIT_BREAKER_COOLDOWN_SECONDS=30`, `LISTMONK_CIRCUIT_BREAKER_FAILURE_THRESHOLD=5` / `LISTMONK_CIRCUIT_BREAKER_COOLDOWN_SECONDS=30`.
+- Пока breaker открыт, вызовы отклоняются без реального обращения к сети (`TeycaAPIError`/`ListmonkClientError` с текстом `"Circuit breaker"`), что не тратит retry-бюджет и не блокирует остальную обработку.
+- Поведение проверено интеграционными тестами: `tests/integration/test_teyca_fault_injection.py`, `tests/integration/test_listmonk_fault_injection.py`.
 
 ## Rollout
 
-- Пошаговый rollout/checklist для включения `external-dispatcher` и перехода на outbox-flow: `docs/external-dispatcher-rollout.md`.
 - `email-repair` разбирает duplicate email кейсы через `email_repair_log`, определяет winner по Listmonk и очищает loser'ов локально и в Teyca.
 - `listmonk-duplicate-subscriber` запускается вручную как repair-flow для duplicate `subscriber_id` в `listmonk_users`: выбирает winner по `Listmonk attributes.user_id`, loser'ов архивирует и удаляет.
 
@@ -91,38 +131,38 @@ make test
 
 ## Teyca API limits
 
-- Исходящие вызовы в Teyca ограничиваются в клиенте скользящими окнами:
+- Исходящие вызовы в Teyca ограничиваются скользящими окнами, посчитанными через Postgres-таблицу `teyca_call_budget` (общий для всех процессов бюджет, без Redis):
   - `5` запросов в секунду
-  - `150` запросов в минуту
-  - `1000` запросов в час
+  - `50` запросов в минуту
+  - `500` запросов в час
   - `5000` запросов в день
-- При достижении лимита запрос не падает, а ждёт до освобождения окна и отправляется позже.
+- При достижении лимита запрос не падает, а откладывается до освобождения окна (`external_dispatcher_teyca_rate_limit_max_wait_seconds`/deferred retry).
 
 ## Ошибки Teyca API
 
 - Если Teyca вернул `4xx/5xx`, `TeycaClient` бросает `TeycaAPIError`.
-- В queue-consumers (`CREATE/UPDATE/DELETE`):
+- При обработке `CREATE/UPDATE/DELETE` из `webhook_inbox`:
   - DB транзакция откатывается,
-  - сообщение `reject(requeue=true)` и будет обработано повторно.
+  - строка возвращается в `pending` с экспоненциальным backoff (`webhook_inbox.mark_retry`, счётчик `attempts`), после исчерпания `WEBHOOK_INBOX_MAX_RETRIES` — переходит в `dead`.
 - Исключение: duplicate email в `listmonk_users` не считается transient-ошибкой обработки.
-  - consumer пишет запись в `email_repair_log`,
+  - обработчик пишет запись в `email_repair_log`,
   - логирует `*_consumer_duplicate_email_scheduled`,
-  - завершает обработку без `requeue`, чтобы не клинить очередь.
+  - помечает событие `webhook_inbox` обработанным без повторов.
 - В `consent-sync`:
   - ошибка логируется,
   - пользователь остаётся `consent_pending=true`,
   - обработка повторяется в следующих запусках.
 - В `email-repair`:
-  - ошибка resolution/Teyca cleanup не возвращает исходный webhook в очередь,
+  - ошибка resolution/Teyca cleanup не возвращает исходный webhook в обработку заново,
   - запись в `email_repair_log` переводится в `failed` или `manual_review` с bounded retry.
 
 ## Tracing
 
 - Для входящего webhook можно передать:
   - `X-Trace-Id` — сквозной trace идентификатор.
-  - `X-Event-Id` — идентификатор исходного события.
+  - `X-Event-Id` — идентификатор исходного события (используется как `source_event_id`, ключ идемпотентности `webhook_inbox`).
 - Если заголовки не переданы, сервис сгенерирует их автоматически.
-- Эти поля прокидываются в RabbitMQ (`correlation_id`, `message_id`) и в payload (`trace_id`, `source_event_id`), затем попадают в логи consumers и в `merge_log`.
+- Эти поля сохраняются в `webhook_inbox.trace_id`/строке payload (`trace_id`, `source_event_id`), затем попадают в логи и в `merge_log`.
 
 ## Email Validation
 
@@ -135,7 +175,7 @@ make test
 
 ## Duplicate Email Remediation
 
-- Если `CREATE/UPDATE` упирается в локальный duplicate email в `listmonk_users`, consumer не делает бесконечный retry.
+- Если `CREATE/UPDATE` упирается в локальный duplicate email в `listmonk_users`, обработчик не делает бесконечный retry.
 - Вместо этого создаётся `email_repair_log` со статусом `pending`.
 - Local duplicate pre-check выполняется до mutating вызова в Listmonk, поэтому в этом сценарии сам Listmonk не успевает обновиться.
 - Отдельный `email-repair` worker:
@@ -145,14 +185,14 @@ make test
   - winner'у отправляет в Teyca `PUT /passes/{user_id}` с `key6="bugs"`,
   - loser'у отправляет в Teyca `PUT /passes/{user_id}` с `email=null`, `key1="bad email"`, `key6="bugs"`,
   - помечает repair как `teyca_synced`, `failed` или `manual_review`.
-- Это нужно, чтобы очередь `queue-update`/`queue-create` не зацикливалась на одном конфликте и данные могли актуализироваться дальше.
+- Это нужно, чтобы обработка одного и того же `CREATE`/`UPDATE`-конфликта не зацикливалась и данные могли актуализироваться дальше.
 
 ## Duplicate Subscriber Remediation
 
 - `listmonk_users.subscriber_id` теперь защищён unique constraint на уровне БД.
-- До финального constraint rollout текущие дубли очищаются отдельным repair-worker:
+- До финального constraint rollout текущие дубли очищались отдельным repair-worker Python (историческая команда, в Go-контейнере не работает):
   ```bash
-  docker compose run --rm app python -m app.workers.run_listmonk_duplicate_subscriber
+  python -m service_workers.run_listmonk_duplicate_subscriber
   ```
 - Worker:
   - находит `subscriber_id` с несколькими строками в `listmonk_users`,

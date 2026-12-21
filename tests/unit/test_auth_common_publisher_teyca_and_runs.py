@@ -3,19 +3,21 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
 from app.api.auth import verify_webhook_token
 from app.clients.teyca import (
     BonusOperation,
-    RedisSlidingWindowRateLimiter,
-    SlidingWindowRateLimiter,
+    PostgresCallBudgetLimiter,
     TeycaAPIError,
     TeycaClient,
+    TeycaRateLimitBusyError,
+    _build_budget_limits,
+    _extract_operation_items,
     build_teyca_client,
     build_teyca_rate_limiter,
 )
@@ -31,57 +33,9 @@ from app.consumers.common import (
     is_valid_email,
     merge_profile_with_old_data,
 )
-from app.mq.publisher import MQPublisher
 from app.repositories.old_db import OldUserData
 from app.schemas.webhook import PassData
 from app.workers import run_consent_sync, run_listmonk_reconcile
-
-
-class FakeRedisEvalClient:
-    def __init__(self) -> None:
-        self._requests_by_key: dict[str, list[tuple[str, int]]] = {}
-        self.now_ms = 0
-
-    async def eval(self, script: str, numkeys: int, *args: object) -> list[int]:
-        del script
-        keys = [str(item) for item in args[:numkeys]]
-        argv = [str(item) for item in args[numkeys:]]
-        request_id = argv[0]
-        pair_count = int(argv[1])
-
-        wait_ms = 0
-        for index in range(pair_count):
-            key = keys[index]
-            window_ms = int(argv[2 + (index * 2)])
-            max_requests = int(argv[3 + (index * 2)])
-            requests = [
-                item
-                for item in self._requests_by_key.get(key, [])
-                if item[1] > self.now_ms - window_ms
-            ]
-            self._requests_by_key[key] = requests
-            if len(requests) >= max_requests:
-                candidate_wait_ms = (requests[0][1] + window_ms) - self.now_ms
-                wait_ms = max(wait_ms, candidate_wait_ms)
-
-        if wait_ms > 0:
-            return [0, wait_ms]
-
-        for index in range(pair_count):
-            key = keys[index]
-            requests = self._requests_by_key.setdefault(key, [])
-            requests.append((request_id, self.now_ms))
-        return [1, 0]
-
-
-class FakeRedisFactory:
-    def __init__(self) -> None:
-        self.client = object()
-        self.calls: list[str] = []
-
-    def from_url(self, redis_url: str) -> object:
-        self.calls.append(redis_url)
-        return self.client
 
 
 @pytest.mark.asyncio
@@ -121,64 +75,6 @@ async def test_verify_webhook_token_all_branches() -> None:
         return_value=SimpleNamespace(webhook_auth_enabled=True, webhook_auth_token="secret"),
     ):
         assert await verify_webhook_token("Bearer secret") is None
-
-
-@pytest.mark.asyncio
-async def test_mq_publisher_publish_and_route() -> None:
-    connection = AsyncMock()
-    channel = AsyncMock()
-    channel.is_closed = False
-    channel.default_exchange = AsyncMock()
-    connection.channel.return_value = channel
-
-    publisher = MQPublisher(connection)
-    await publisher.publish("queue-x", {"x": 1})
-
-    channel.declare_queue.assert_awaited_once_with("queue-x", durable=True)
-    channel.default_exchange.publish.assert_awaited_once()
-
-    with patch.object(publisher, "publish", new_callable=AsyncMock) as publish_mock:
-        await publisher.publish_webhook("CREATE", {"a": 1})
-        await publisher.publish_webhook("UPDATE", {"a": 1})
-        await publisher.publish_webhook("DELETE", {"a": 1})
-        with pytest.raises(ValueError):
-            await publisher.publish_webhook("OTHER", {"a": 1})
-
-    assert publish_mock.await_count == 3
-
-
-@pytest.mark.asyncio
-async def test_mq_publisher_reopens_closed_channel() -> None:
-    connection = AsyncMock()
-    closed_channel = AsyncMock()
-    closed_channel.is_closed = True
-    open_channel = AsyncMock()
-    open_channel.is_closed = False
-    open_channel.default_exchange = AsyncMock()
-    connection.channel.side_effect = [closed_channel, open_channel]
-
-    publisher = MQPublisher(connection)
-    publisher._channel = closed_channel
-
-    await publisher.publish("queue-x", {"x": 1})
-
-    assert connection.channel.await_count == 1
-
-
-@pytest.mark.asyncio
-async def test_mq_publisher_declares_queue_once_per_channel() -> None:
-    connection = AsyncMock()
-    channel = AsyncMock()
-    channel.is_closed = False
-    channel.default_exchange = AsyncMock()
-    connection.channel.return_value = channel
-
-    publisher = MQPublisher(connection)
-    await publisher.publish("queue-x", {"x": 1})
-    await publisher.publish("queue-x", {"x": 2})
-
-    channel.declare_queue.assert_awaited_once_with("queue-x", durable=True)
-    assert channel.default_exchange.publish.await_count == 2
 
 
 def test_common_helpers_cover_numeric_and_merge_paths() -> None:
@@ -272,12 +168,118 @@ async def test_teyca_client_all_branches_with_injected_http_client() -> None:
     assert rate_limiter.acquire.await_count == 4
 
 
+@pytest.mark.asyncio
+async def test_teyca_client_list_operations_returns_items_and_respects_budget() -> None:
+    settings = SimpleNamespace(
+        teyca_base_url="https://api.example.com/",
+        teyca_api_key="api-key",
+        teyca_token="token-1",
+    )
+    http_client = AsyncMock()
+    http_client.post.return_value = SimpleNamespace(
+        status_code=200,
+        text="ok",
+        json=lambda: [{"user_id": 10, "value": "100.0"}],
+    )
+    rate_limiter = AsyncMock()
+    client = TeycaClient(
+        settings=cast(Settings, settings),
+        http_client=http_client,
+        rate_limiter=rate_limiter,
+    )
+
+    items = await client.list_operations(user_ids=[10, 11])
+
+    assert items == [{"user_id": 10, "value": "100.0"}]
+    rate_limiter.acquire.assert_awaited_once()
+    call_kwargs = http_client.post.await_args.kwargs
+    assert call_kwargs["json"] == {"filters": {"user_ids": [10, 11]}, "order": "desc"}
+
+
+@pytest.mark.asyncio
+async def test_teyca_client_list_operations_empty_user_ids_skips_request() -> None:
+    client = TeycaClient(
+        settings=cast(
+            Settings,
+            SimpleNamespace(
+                teyca_base_url="https://api.example.com/",
+                teyca_api_key="api-key",
+                teyca_token="token-1",
+            ),
+        ),
+        http_client=AsyncMock(),
+        rate_limiter=AsyncMock(),
+    )
+    assert await client.list_operations(user_ids=[]) == []
+
+
+@pytest.mark.asyncio
+async def test_teyca_client_list_operations_raises_on_error_status() -> None:
+    http_client = AsyncMock()
+    http_client.post.return_value = SimpleNamespace(status_code=500, text="boom")
+    client = TeycaClient(
+        settings=cast(
+            Settings,
+            SimpleNamespace(
+                teyca_base_url="https://api.example.com/",
+                teyca_api_key="api-key",
+                teyca_token="token-1",
+            ),
+        ),
+        http_client=http_client,
+        rate_limiter=AsyncMock(),
+    )
+    with pytest.raises(TeycaAPIError):
+        await client.list_operations(user_ids=[1])
+
+
+@pytest.mark.asyncio
+async def test_teyca_client_circuit_breaker_opens_after_repeated_5xx() -> None:
+    """teyca-sync-cex: repeated upstream 5xx must trip the breaker so further
+    calls fail fast without another real HTTP round-trip to a struggling Teyca."""
+    settings = SimpleNamespace(
+        teyca_base_url="https://api.example.com/",
+        teyca_api_key="api-key",
+        teyca_token="token-1",
+        teyca_request_max_retries=0,
+        teyca_circuit_breaker_failure_threshold=2,
+        teyca_circuit_breaker_cooldown_seconds=30.0,
+    )
+    http_client = AsyncMock()
+    http_client.post.return_value = SimpleNamespace(status_code=500, text="boom")
+    client = TeycaClient(
+        settings=cast(Settings, settings),
+        http_client=http_client,
+        rate_limiter=AsyncMock(),
+    )
+    op = BonusOperation.one_shot(value="1")
+
+    with pytest.raises(TeycaAPIError):
+        await client.accrue_bonuses(user_id=1, bonuses=[op])
+    with pytest.raises(TeycaAPIError):
+        await client.accrue_bonuses(user_id=1, bonuses=[op])
+    assert http_client.post.await_count == 2
+
+    with pytest.raises(TeycaAPIError, match="Circuit breaker"):
+        await client.accrue_bonuses(user_id=1, bonuses=[op])
+
+    # The breaker rejected the third call before attempting it — no new HTTP call.
+    assert http_client.post.await_count == 2
+
+
+def test_extract_operation_items_handles_wrapped_and_plain_shapes() -> None:
+    assert _extract_operation_items([{"user_id": 1}, "bad"]) == [{"user_id": 1}]
+    assert _extract_operation_items({"items": [{"user_id": 2}]}) == [{"user_id": 2}]
+    assert _extract_operation_items({"data": [{"user_id": 3}]}) == [{"user_id": 3}]
+    assert _extract_operation_items({"unexpected": "shape"}) == []
+    assert _extract_operation_items("not a container") == []
+
+
 def test_teyca_client_settings_validation() -> None:
     settings = SimpleNamespace(
         teyca_base_url="https://api.example.com",
         teyca_api_key="",
         teyca_token="",
-        teyca_allow_local_rate_limiter=True,
     )
     client = TeycaClient(
         settings=cast(Settings, settings),
@@ -293,7 +295,6 @@ async def test_teyca_client_uses_internal_httpx_client_when_not_injected() -> No
         teyca_base_url="https://api.example.com/",
         teyca_api_key="api-key",
         teyca_token="token-1",
-        teyca_allow_local_rate_limiter=True,
     )
     client = TeycaClient(
         settings=cast(Settings, settings),
@@ -304,112 +305,109 @@ async def test_teyca_client_uses_internal_httpx_client_when_not_injected() -> No
     httpx_client = AsyncMock()
     httpx_client.post.return_value = SimpleNamespace(status_code=200, text="ok")
     httpx_client.put.return_value = SimpleNamespace(status_code=200, text="ok")
-    cm = AsyncMock()
-    cm.__aenter__.return_value = httpx_client
-    cm.__aexit__.return_value = False
 
-    with patch("app.clients.teyca.httpx.AsyncClient", return_value=cm):
+    with patch(
+        "app.clients.teyca.httpx.AsyncClient", return_value=httpx_client
+    ) as async_client_cls:
         await client.accrue_bonuses(user_id=1, bonuses=[BonusOperation.one_shot(value="1")])
         await client.update_pass_fields(user_id=1, fields={"key1": "confirmed"})
 
     assert httpx_client.post.await_count == 1
     assert httpx_client.put.await_count == 1
+    # The client is created once and reused across calls, not per-request.
+    assert async_client_cls.call_count == 1
+    timeout = async_client_cls.call_args.kwargs["timeout"]
+    assert isinstance(timeout, httpx.Timeout)
 
 
 @pytest.mark.asyncio
-async def test_teyca_sliding_window_rate_limiter_waits_when_limit_is_reached() -> None:
-    now = 0.0
-    sleep_calls: list[float] = []
+async def test_build_budget_limits_uses_real_teyca_defaults() -> None:
+    settings = SimpleNamespace()
 
-    async def fake_sleep(seconds: float) -> None:
-        nonlocal now
-        sleep_calls.append(seconds)
-        now += seconds
+    limits = _build_budget_limits(cast(Settings, settings))
 
-    limiter = SlidingWindowRateLimiter(
-        limits=((1.0, 2),),
-        clock=lambda: now,
+    assert limits == (
+        ("second", 1, 5),
+        ("minute", 60, 50),
+        ("hour", 3600, 500),
+        ("day", 86400, 5000),
     )
 
-    with patch("app.clients.teyca.asyncio.sleep", side_effect=fake_sleep):
-        await limiter.acquire()
-        await limiter.acquire()
-        await limiter.acquire()
 
-    assert len(sleep_calls) == 1
-    assert sleep_calls[0] == pytest.approx(1.0)
+def test_build_budget_limits_reads_configured_values() -> None:
+    settings = SimpleNamespace(
+        teyca_rate_limit_per_second=1,
+        teyca_rate_limit_per_minute=2,
+        teyca_rate_limit_per_hour=3,
+        teyca_rate_limit_per_day=4,
+    )
+
+    limits = _build_budget_limits(cast(Settings, settings))
+
+    assert limits == (("second", 1, 1), ("minute", 60, 2), ("hour", 3600, 3), ("day", 86400, 4))
 
 
 @pytest.mark.asyncio
-async def test_teyca_redis_sliding_window_rate_limiter_waits_when_limit_is_reached() -> None:
-    redis_client = FakeRedisEvalClient()
-    sleep_calls: list[float] = []
+async def test_postgres_call_budget_limiter_reserves_when_allowed() -> None:
+    session = AsyncMock()
+    session.__aenter__.return_value = session
+    session.__aexit__.return_value = False
+    session_factory = MagicMock(return_value=session)
 
-    async def fake_sleep(seconds: float) -> None:
-        sleep_calls.append(seconds)
-        redis_client.now_ms += int(seconds * 1000)
+    with patch(
+        "app.clients.teyca.TeycaCallBudgetRepository.try_reserve",
+        new=AsyncMock(return_value=SimpleNamespace(allowed=True, retry_after_seconds=0.0)),
+    ):
+        limiter = PostgresCallBudgetLimiter(
+            session_factory=session_factory,
+            limits=(("minute", 60, 50),),
+        )
+        await limiter.acquire()
 
-    limiter = RedisSlidingWindowRateLimiter(
-        redis_client=cast(object, redis_client),
-        limits=((1.0, 2),),
-        key_prefix="teyca:test",
-        sleep=fake_sleep,
-        request_id_factory=lambda: uuid4().hex,
-    )
-
-    await limiter.acquire()
-    await limiter.acquire()
-    await limiter.acquire()
-
-    assert len(sleep_calls) == 1
-    assert sleep_calls[0] == pytest.approx(1.0)
+    session.commit.assert_awaited_once()
+    session.rollback.assert_not_awaited()
 
 
-def test_build_teyca_rate_limiter_uses_redis_when_configured() -> None:
+@pytest.mark.asyncio
+async def test_postgres_call_budget_limiter_raises_without_sleeping_when_exhausted() -> None:
+    """teyca-sync-3al: an exhausted budget must fail fast, never block/sleep."""
+    session = AsyncMock()
+    session.__aenter__.return_value = session
+    session.__aexit__.return_value = False
+    session_factory = MagicMock(return_value=session)
+
+    with (
+        patch(
+            "app.clients.teyca.TeycaCallBudgetRepository.try_reserve",
+            new=AsyncMock(return_value=SimpleNamespace(allowed=False, retry_after_seconds=12.0)),
+        ),
+        patch("app.clients.teyca.asyncio.sleep", new=AsyncMock()) as sleep_mock,
+    ):
+        limiter = PostgresCallBudgetLimiter(
+            session_factory=session_factory,
+            limits=(("minute", 60, 50),),
+        )
+        with pytest.raises(TeycaRateLimitBusyError) as exc_info:
+            await limiter.acquire(max_wait_seconds=5.0)
+
+    sleep_mock.assert_not_awaited()
+    session.commit.assert_awaited_once()
+    assert exc_info.value.backend == "postgres"
+    assert exc_info.value.wait_seconds == pytest.approx(12.0)
+    assert exc_info.value.max_wait_seconds == pytest.approx(5.0)
+
+
+def test_build_teyca_rate_limiter_builds_postgres_limiter() -> None:
     settings = SimpleNamespace(
         teyca_base_url="https://api.example.com/",
         teyca_api_key="api-key",
         teyca_token="token-1",
-        teyca_rate_limit_redis_url="redis://redis:6379/0",
-        teyca_rate_limit_redis_prefix="teyca-rate-limit",
-        teyca_allow_local_rate_limiter=False,
     )
-    factory = FakeRedisFactory()
+    session_factory = MagicMock()
 
-    with patch("app.clients.teyca.Redis", factory):
-        limiter = build_teyca_rate_limiter(cast(Settings, settings))
+    limiter = build_teyca_rate_limiter(cast(Settings, settings), session_factory=session_factory)
 
-    assert isinstance(limiter, RedisSlidingWindowRateLimiter)
-    assert factory.calls == ["redis://redis:6379/0"]
-
-
-def test_build_teyca_rate_limiter_falls_back_to_local_when_explicitly_allowed() -> None:
-    settings = SimpleNamespace(
-        teyca_base_url="https://api.example.com/",
-        teyca_api_key="api-key",
-        teyca_token="token-1",
-        teyca_rate_limit_redis_url="",
-        teyca_rate_limit_redis_prefix="teyca-rate-limit",
-        teyca_allow_local_rate_limiter=True,
-    )
-
-    limiter = build_teyca_rate_limiter(cast(Settings, settings))
-
-    assert isinstance(limiter, SlidingWindowRateLimiter)
-
-
-def test_build_teyca_rate_limiter_requires_redis_in_production() -> None:
-    settings = SimpleNamespace(
-        teyca_base_url="https://api.example.com/",
-        teyca_api_key="api-key",
-        teyca_token="token-1",
-        teyca_rate_limit_redis_url="",
-        teyca_rate_limit_redis_prefix="teyca-rate-limit",
-        teyca_allow_local_rate_limiter=False,
-    )
-
-    with pytest.raises(TeycaAPIError):
-        build_teyca_rate_limiter(cast(Settings, settings))
+    assert isinstance(limiter, PostgresCallBudgetLimiter)
 
 
 def test_build_teyca_client_passes_explicit_limiter() -> None:
@@ -417,18 +415,17 @@ def test_build_teyca_client_passes_explicit_limiter() -> None:
         teyca_base_url="https://api.example.com/",
         teyca_api_key="api-key",
         teyca_token="token-1",
-        teyca_rate_limit_redis_url="",
-        teyca_rate_limit_redis_prefix="teyca-rate-limit",
-        teyca_allow_local_rate_limiter=True,
     )
+    session_factory = MagicMock()
 
     with patch(
         "app.clients.teyca.build_teyca_rate_limiter", return_value=AsyncMock()
     ) as limiter_mock:
-        client = build_teyca_client(cast(Settings, settings))
+        client = build_teyca_client(cast(Settings, settings), session_factory=session_factory)
 
     assert isinstance(client, TeycaClient)
-    limiter_mock.assert_called_once()
+    limiter_mock.assert_called_once_with(cast(Settings, settings), session_factory=session_factory)
+
 
 
 def test_run_entrypoints_call_asyncio_run() -> None:

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
+from app.clients.dns_mx import has_valid_mx
 from app.repositories.old_db import OldUserData
 from app.schemas.webhook import PassData
 
@@ -14,6 +15,12 @@ SUM_FIELDS: tuple[str, ...] = ("summ", "summ_all", "summ_last", "check_summ")
 INT_FIELDS: tuple[str, ...] = ("visits", "visits_all")
 EMAIL_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
 MERGE_TZ = timezone(timedelta(hours=7))
+
+# Labels stored in external_call_outbox.queue_name for tracing which webhook
+# event type produced the outbox row (formerly the RabbitMQ queue name).
+QUEUE_CREATE = "queue-create"
+QUEUE_UPDATE = "queue-update"
+QUEUE_DELETE = "queue-delete"
 
 
 @dataclass(slots=True)
@@ -120,6 +127,21 @@ def is_valid_email(email: str | None) -> bool:
     if len(local_part) > 64:
         return False
     return EMAIL_RE.fullmatch(normalized) is not None
+
+
+async def is_email_deliverable(email: str | None) -> bool:
+    """Level 1 (syntax) + level 3 (domain MX record) email validation.
+
+    Level 3 catches syntactically valid junk like 123@mail.ru that
+    level 1 alone lets through (docs/reverse-engineering-plan.md,
+    section 5). Only checks MX once syntax already passed, so a bad
+    address never costs a DNS lookup.
+    """
+    if not is_valid_email(email):
+        return False
+    assert email is not None
+    domain = email.strip().rsplit("@", maxsplit=1)[1]
+    return await has_valid_mx(domain)
 
 
 def _to_optional_float(raw: object) -> float | None:

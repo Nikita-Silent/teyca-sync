@@ -128,13 +128,6 @@ class ListmonkUsersRepository:
         result = await self._session.execute(stmt)
         return [int(value) for value in result.scalars().all()]
 
-    async def get_other_user_ids_by_email(self, *, user_id: int, email: str) -> list[int]:
-        """Return other user ids already mapped to the same normalized email."""
-        normalized_email = _normalize_email(email)
-        if normalized_email is None:
-            return []
-        return await self._find_other_user_ids_by_email(user_id=user_id, email=normalized_email)
-
     async def upsert(
         self,
         *,
@@ -213,6 +206,18 @@ class ListmonkUsersRepository:
                 subscriber_id=subscriber_id,
                 rows=_to_duplicate_mapping_rows(duplicate_rows),
             ) from exc
+
+    async def get_by_statuses(self, *, statuses: list[str]) -> list[ListmonkUser]:
+        """Return rows whose current status matches one of the given values."""
+        if not statuses:
+            return []
+        stmt: Select[tuple[ListmonkUser]] = (
+            select(ListmonkUser)
+            .where(ListmonkUser.status.in_(statuses))
+            .order_by(ListmonkUser.user_id.asc())
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
 
     async def get_pending_batch(self, *, limit: int) -> list[ListmonkUser]:
         """Return batch of pending users ordered by user_id."""

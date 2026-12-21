@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -11,14 +12,111 @@ from typing import Any, TypeVar
 import httpx
 import structlog
 
+from app.circuit_breaker import CircuitBreaker, CircuitBreakerOpenError
 from app.config import Settings
 
 logger = structlog.get_logger()
 T = TypeVar("T")
 
+_TIMEOUT_PARAM_SUPPORTED: dict[Callable[..., Any], bool] = {}
+_HTTPX2_NETWORK_EXCEPTIONS: tuple[type[BaseException], ...] | None = None
+_HTTPX2_STATUS_EXCEPTIONS: tuple[type[BaseException], ...] | None = None
+
+# Listmonk error bodies are small JSON objects; cap what we copy into the
+# exception message so a stray HTML error page can't flood the logs.
+_RESPONSE_BODY_LIMIT = 500
+
+
+def _supports_timeout_config(func: Callable[..., Any]) -> bool:
+    """Check (and cache) whether an SDK function accepts a timeout_config kwarg."""
+    supported = _TIMEOUT_PARAM_SUPPORTED.get(func)
+    if supported is None:
+        supported = "timeout_config" in inspect.signature(func).parameters
+        _TIMEOUT_PARAM_SUPPORTED[func] = supported
+    return supported
+
+
+def httpx2_network_exceptions() -> tuple[type[BaseException], ...]:
+    """The listmonk SDK makes its HTTP calls through a separate, vendored
+    httpx2 rather than the httpx used everywhere else in this codebase, and
+    httpx2's exceptions don't subclass httpx's — so retry/error-handling
+    written against httpx.TimeoutException/NetworkError/TransportError misses
+    them entirely and an httpx2.ReadTimeout crashes the caller instead of
+    retrying (teyca-sync-90i). Cached like _TIMEOUT_PARAM_SUPPORTED; empty
+    tuple if httpx2 isn't installed, so the except clause degrades to a no-op."""
+    global _HTTPX2_NETWORK_EXCEPTIONS
+    if _HTTPX2_NETWORK_EXCEPTIONS is None:
+        try:
+            import httpx2  # type: ignore
+
+            _HTTPX2_NETWORK_EXCEPTIONS = (
+                httpx2.TimeoutException,
+                httpx2.NetworkError,
+                httpx2.TransportError,
+            )
+        except ModuleNotFoundError:
+            _HTTPX2_NETWORK_EXCEPTIONS = ()
+    return _HTTPX2_NETWORK_EXCEPTIONS
+
+
+def httpx2_status_exceptions() -> tuple[type[BaseException], ...]:
+    """httpx2.HTTPStatusError, for the same reason httpx2_network_exceptions()
+    exists: it doesn't subclass httpx.HTTPError, so an error status from
+    Listmonk slipped past every `except (ListmonkClientError, httpx.HTTPError)`
+    in the workers and crashed the whole dispatcher batch instead of failing
+    just its own outbox row. Cached; empty tuple if httpx2 isn't installed."""
+    global _HTTPX2_STATUS_EXCEPTIONS
+    if _HTTPX2_STATUS_EXCEPTIONS is None:
+        try:
+            import httpx2  # type: ignore
+
+            _HTTPX2_STATUS_EXCEPTIONS = (httpx2.HTTPStatusError,)
+        except ModuleNotFoundError:
+            _HTTPX2_STATUS_EXCEPTIONS = ()
+    return _HTTPX2_STATUS_EXCEPTIONS
+
 
 class ListmonkClientError(Exception):
     """Raised when listmonk SDK is unavailable or returns unexpected payload."""
+
+
+class ListmonkHTTPStatusError(ListmonkClientError):
+    """An error status from Listmonk, normalized into ListmonkClientError.
+
+    Carries the response body because that is the only place some failures are
+    visible: Listmonk answers an update that would duplicate another
+    subscriber's email with a 500 whose body holds the unique violation, while
+    the exception message says nothing but "Server error '500 ...'".
+    """
+
+    def __init__(self, message: str, *, status_code: int | None, body: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.body = body
+
+
+def _response_body_text(response: object) -> str:
+    """Best-effort read of an httpx/httpx2 response body, never raising."""
+    if response is None:
+        return ""
+    try:
+        text = getattr(response, "text", "")
+    except Exception:
+        return ""
+    if not isinstance(text, str):
+        return ""
+    return text.strip()[:_RESPONSE_BODY_LIMIT]
+
+
+def _wrap_http_status_error(exc: BaseException, *, action: str) -> ListmonkHTTPStatusError:
+    response = getattr(exc, "response", None)
+    raw_status_code = getattr(response, "status_code", None)
+    status_code = raw_status_code if isinstance(raw_status_code, int) else None
+    body = _response_body_text(response)
+    message = f"Listmonk returned HTTP {status_code} for action={action}: {exc}"
+    if body:
+        message = f"{message} body={body}"
+    return ListmonkHTTPStatusError(message, status_code=status_code, body=body)
 
 
 def _safe_info(event: str, **kwargs: object) -> None:
@@ -116,8 +214,56 @@ class ListmonkSDKClient:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._logged_in = False
+        self._circuit_breaker = CircuitBreaker(
+            name="listmonk",
+            failure_threshold=max(
+                1, int(getattr(settings, "listmonk_circuit_breaker_failure_threshold", 5))
+            ),
+            cooldown_seconds=max(
+                0.0, float(getattr(settings, "listmonk_circuit_breaker_cooldown_seconds", 30.0))
+            ),
+        )
+
+    def _build_timeout_config(self) -> object | None:
+        """Build an httpx2.Timeout from settings, or None if httpx2 is unavailable."""
+        try:
+            import httpx2  # type: ignore
+        except ModuleNotFoundError:
+            return None
+        return httpx2.Timeout(
+            connect=float(getattr(self._settings, "listmonk_connect_timeout_seconds", 5.0)),
+            read=float(getattr(self._settings, "listmonk_read_timeout_seconds", 15.0)),
+            write=float(getattr(self._settings, "listmonk_write_timeout_seconds", 15.0)),
+            pool=float(getattr(self._settings, "listmonk_pool_timeout_seconds", 5.0)),
+        )
 
     async def _sdk_call(
+        self,
+        func: Callable[..., T],
+        *args: object,
+        action: str,
+        retryable: bool = True,
+        **kwargs: object,
+    ) -> T:
+        """Guard _sdk_call_with_retries with a circuit breaker so a persistently
+        failing Listmonk doesn't keep taking real calls per invocation."""
+        try:
+            await self._circuit_breaker.before_call()
+        except CircuitBreakerOpenError as exc:
+            logger.warning("listmonk_circuit_breaker_open", action=action, error=str(exc))
+            raise ListmonkClientError(str(exc)) from exc
+
+        try:
+            result = await self._sdk_call_with_retries(
+                func, *args, action=action, retryable=retryable, **kwargs
+            )
+        except Exception:
+            await self._circuit_breaker.record_failure()
+            raise
+        await self._circuit_breaker.record_success()
+        return result
+
+    async def _sdk_call_with_retries(
         self,
         func: Callable[..., T],
         *args: object,
@@ -134,6 +280,10 @@ class ListmonkSDKClient:
             0.0,
             float(getattr(self._settings, "listmonk_request_retry_backoff_seconds", 0.5)),
         )
+        if "timeout_config" not in kwargs and _supports_timeout_config(func):
+            timeout_config = self._build_timeout_config()
+            if timeout_config is not None:
+                kwargs["timeout_config"] = timeout_config
 
         attempt = 0
         while True:
@@ -156,7 +306,12 @@ class ListmonkSDKClient:
                     error_type="TimeoutError",
                     timeout_seconds=timeout_seconds,
                 )
-            except (httpx.TimeoutException, httpx.NetworkError, httpx.TransportError) as exc:
+            except (
+                httpx.TimeoutException,
+                httpx.NetworkError,
+                httpx.TransportError,
+                *httpx2_network_exceptions(),
+            ) as exc:
                 if not retryable or attempt >= max_retries:
                     raise
                 logger.warning(
@@ -167,6 +322,13 @@ class ListmonkSDKClient:
                     error=str(exc),
                     error_type=type(exc).__name__,
                 )
+            except (httpx.HTTPStatusError, *httpx2_status_exceptions()) as exc:
+                # Not retried here: the write calls that hit this are the
+                # non-idempotent ones (create/update_subscriber). Normalizing
+                # into ListmonkClientError is what matters — it puts an error
+                # status back on the outbox retry path instead of unwinding
+                # the whole dispatcher run.
+                raise _wrap_http_status_error(exc, action=action) from exc
             attempt += 1
             if retry_backoff_seconds > 0:
                 await asyncio.sleep(retry_backoff_seconds * attempt)
@@ -179,19 +341,42 @@ class ListmonkSDKClient:
         except ModuleNotFoundError as exc:
             raise ListmonkClientError("listmonk package is not installed") from exc
 
-        await self._sdk_call(
-            listmonk.set_url_base,
-            self._settings.listmonk_url,
-            action="set_url_base",
-        )
-        ok = await self._sdk_call(
-            listmonk.login,
-            self._settings.listmonk_user,
-            self._settings.listmonk_password,
-            action="login",
-        )
+        # set_url_base is a pure in-process global assignment, no network I/O.
+        # Routing it through _sdk_call would make it "succeed" on every
+        # _ensure_login() attempt and reset the circuit breaker's consecutive-
+        # failure count right before the real network call (login) increments
+        # it — the breaker could then never open on a persistently failing
+        # login (found via the teyca-sync-q35 drill against a Postgres backup
+        # with Listmonk pointed at a down mock).
+        listmonk.set_url_base(self._settings.listmonk_url)
+
+        # login() reports an unreachable server by returning False, not by
+        # raising — it catches the connection error itself internally
+        # (test_user_pw_on_server). So it's handled outside the generic
+        # _sdk_call wrapper here: that wrapper only records a breaker failure
+        # on a raised exception, and would otherwise record a "success" on
+        # every call regardless of what `ok` comes back as, so the breaker
+        # could never open on a persistently failing login (found via the
+        # teyca-sync-q35 drill against a Postgres backup with Listmonk
+        # pointed at a down mock).
+        try:
+            await self._circuit_breaker.before_call()
+        except CircuitBreakerOpenError as exc:
+            raise ListmonkClientError(str(exc)) from exc
+        try:
+            ok = await self._sdk_call_with_retries(
+                listmonk.login,
+                self._settings.listmonk_user,
+                self._settings.listmonk_password,
+                action="login",
+            )
+        except Exception:
+            await self._circuit_breaker.record_failure()
+            raise
         if not ok:
+            await self._circuit_breaker.record_failure()
             raise ListmonkClientError("Listmonk SDK login failed")
+        await self._circuit_breaker.record_success()
         self._logged_in = True
 
     async def get_subscriber_state(self, *, subscriber_id: int) -> SubscriberState | None:
@@ -219,47 +404,61 @@ class ListmonkSDKClient:
             )
             return None
 
-        status_raw = str(getattr(payload, "status", "") or "")
-        normalized_status = _normalize_user_status(status_raw)
-        lists_raw = getattr(payload, "lists", [])
-        list_ids: list[int] = []
-        if isinstance(lists_raw, (list, set, tuple)):
-            for item in lists_raw:
-                if isinstance(item, int):
-                    list_ids.append(item)
-                    continue
-                if isinstance(item, dict) and "id" in item:
-                    try:
-                        list_ids.append(int(item["id"]))
-                    except TypeError, ValueError:
-                        continue
-                    continue
-                value = getattr(item, "id", None)
-                if isinstance(value, int):
-                    list_ids.append(value)
-
-        if normalized_status is None:
-            _safe_info(
-                "listmonk_get_subscriber_state_done",
-                subscriber_id=subscriber_id,
-                found=False,
-                reason="empty_status",
-            )
-            return None
-        state = SubscriberState(
-            subscriber_id=subscriber_id,
-            status=normalized_status,
-            list_ids=list_ids,
-            list_statuses=_extract_list_statuses(payload),
-        )
+        state = _build_subscriber_state(subscriber_id=subscriber_id, payload=payload)
         _safe_info(
             "listmonk_get_subscriber_state_done",
             subscriber_id=subscriber_id,
-            found=True,
-            status=state.status,
-            list_ids=state.list_ids,
+            found=state is not None,
+            status=state.status if state else None,
+            list_ids=state.list_ids if state else None,
+            reason=None if state is not None else "empty_status",
         )
         return state
+
+    async def get_subscriber_states_by_ids(
+        self, *, subscriber_ids: list[int]
+    ) -> dict[int, SubscriberState]:
+        """Batch-fetch live states for many subscriber ids in one Listmonk query.
+
+        Used by the consistency scan (teyca-sync-odg) to check a whole batch of
+        rows with one HTTP round trip instead of one `subscriber_by_id` call per
+        row — the previous approach issued up to `consent_sync_batch_size`
+        sequential requests every scan tick.
+        """
+        if not subscriber_ids:
+            return {}
+        try:
+            import listmonk  # type: ignore
+        except ModuleNotFoundError as exc:
+            raise ListmonkClientError("listmonk package is not installed") from exc
+
+        await self._ensure_login()
+        unique_ids = sorted({int(subscriber_id) for subscriber_id in subscriber_ids})
+        query_text = f"subscribers.id IN ({','.join(str(value) for value in unique_ids)})"
+        _safe_info(
+            "listmonk_get_subscriber_states_by_ids_request",
+            count=len(unique_ids),
+        )
+        payloads = await self._sdk_call(
+            listmonk.subscribers,
+            query_text,
+            None,
+            action="subscribers_by_ids",
+        )
+        states: dict[int, SubscriberState] = {}
+        for payload in payloads:
+            subscriber_id = _extract_subscriber_id(payload)
+            if subscriber_id is None:
+                continue
+            state = _build_subscriber_state(subscriber_id=subscriber_id, payload=payload)
+            if state is not None:
+                states[subscriber_id] = state
+        _safe_info(
+            "listmonk_get_subscriber_states_by_ids_done",
+            requested=len(unique_ids),
+            found=len(states),
+        )
+        return states
 
     async def get_subscriber_profile(self, *, subscriber_id: int) -> SubscriberProfile | None:
         """Fetch full subscriber snapshot from Listmonk SDK."""
@@ -334,6 +533,61 @@ class ListmonkSDKClient:
             list_ids=state.list_ids,
         )
         return state
+
+    async def get_subscriber_profile_by_email(self, *, email: str) -> SubscriberProfile | None:
+        """Fetch full subscriber snapshot from Listmonk by normalized email."""
+        try:
+            import listmonk  # type: ignore
+        except ModuleNotFoundError as exc:
+            raise ListmonkClientError("listmonk package is not installed") from exc
+
+        await self._ensure_login()
+        normalized_email = _normalize_email(email)
+        if not normalized_email:
+            raise ListmonkClientError("Subscriber email is required")
+        _safe_info(
+            "listmonk_get_subscriber_profile_by_email_request",
+            email=normalized_email,
+        )
+        payload = await self._sdk_call(
+            listmonk.subscriber_by_email,
+            normalized_email,
+            action="subscriber_by_email",
+        )
+        subscriber_id = _extract_subscriber_id(payload)
+        if payload is None or subscriber_id is None:
+            _safe_info(
+                "listmonk_get_subscriber_profile_by_email_done",
+                email=normalized_email,
+                found=False,
+            )
+            return None
+        state = await self.get_subscriber_state(subscriber_id=subscriber_id)
+        if state is None:
+            _safe_info(
+                "listmonk_get_subscriber_profile_by_email_done",
+                email=normalized_email,
+                found=False,
+                subscriber_id=subscriber_id,
+            )
+            return None
+        profile = SubscriberProfile(
+            subscriber_id=state.subscriber_id,
+            email=_extract_email(payload),
+            status=state.status,
+            list_ids=state.list_ids,
+            attributes=_extract_attributes(payload),
+            list_statuses=state.list_statuses,
+        )
+        _safe_info(
+            "listmonk_get_subscriber_profile_by_email_done",
+            email=normalized_email,
+            found=True,
+            subscriber_id=profile.subscriber_id,
+            status=profile.status,
+            list_ids=profile.list_ids,
+        )
+        return profile
 
     async def upsert_subscriber(
         self,
@@ -787,6 +1041,40 @@ def _extract_list_ids(payload: object) -> list[int]:
     return list_ids
 
 
+def _build_subscriber_state(*, subscriber_id: int, payload: object) -> SubscriberState | None:
+    """Parse one Listmonk subscriber payload into a `SubscriberState`, or None
+    when the status is empty (treated as "not found", matching the single-fetch
+    behavior of `get_subscriber_state`)."""
+    status_raw = str(getattr(payload, "status", "") or "")
+    normalized_status = _normalize_user_status(status_raw)
+    if normalized_status is None:
+        return None
+
+    lists_raw = getattr(payload, "lists", [])
+    list_ids: list[int] = []
+    if isinstance(lists_raw, (list, set, tuple)):
+        for item in lists_raw:
+            if isinstance(item, int):
+                list_ids.append(item)
+                continue
+            if isinstance(item, dict) and "id" in item:
+                try:
+                    list_ids.append(int(item["id"]))
+                except (TypeError, ValueError):
+                    continue
+                continue
+            value = getattr(item, "id", None)
+            if isinstance(value, int):
+                list_ids.append(value)
+
+    return SubscriberState(
+        subscriber_id=subscriber_id,
+        status=normalized_status,
+        list_ids=list_ids,
+        list_statuses=_extract_list_statuses(payload),
+    )
+
+
 def _extract_list_statuses(payload: object) -> dict[int, str]:
     lists_raw = getattr(payload, "lists", [])
     statuses: dict[int, str] = {}
@@ -872,18 +1160,31 @@ def _is_after_watermark(
     return subscriber_id > (watermark_subscriber_id or 0)
 
 
+_EMAIL_CONFLICT_MARKERS = (
+    "duplicate key value violates unique constraint",
+    "subscribers_email_key",
+    "e-mail already exists",
+    "email already exists",
+)
+
+
 def _is_conflict_error(exc: Exception) -> bool:
+    """Whether `exc` means "this email already belongs to another subscriber".
+
+    Listmonk is not consistent about how it reports that: an update whose email
+    collides comes back as a 500 whose *body* carries the Postgres unique
+    violation, so the body is matched too, not just the status and the
+    exception message (teyca-sync: subscriber 19295 looped on this for hours).
+    """
     response = getattr(exc, "response", None)
     if response is not None and getattr(response, "status_code", None) == httpx.codes.CONFLICT:
         return True
-    text = str(exc).lower()
+    if isinstance(exc, ListmonkHTTPStatusError) and exc.status_code == httpx.codes.CONFLICT:
+        return True
+    text = f"{exc} {_response_body_text(response)}".lower()
     if "409" in text and "conflict" in text:
         return True
-    if "duplicate key value violates unique constraint" in text:
-        return True
-    if "subscribers_email_key" in text:
-        return True
-    return False
+    return any(marker in text for marker in _EMAIL_CONFLICT_MARKERS)
 
 
 def _normalize_status_for_restore(status: str | None) -> str | None:

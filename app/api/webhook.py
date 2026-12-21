@@ -1,4 +1,4 @@
-"""Webhook endpoint: static token auth, parse body, publish to RabbitMQ by type."""
+"""Webhook endpoint: static token auth, parse body, persist to the Postgres inbox."""
 
 import json
 from datetime import UTC, datetime
@@ -6,30 +6,24 @@ from json import JSONDecodeError
 from typing import Any
 from uuid import uuid4
 
-import aio_pika
 import structlog
-from aio_pika.exceptions import CONNECTION_EXCEPTIONS
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
+from starlette.requests import ClientDisconnect
 
 from app.api.auth import verify_webhook_token
 from app.config import get_settings
 from app.db.session import SessionLocal
-from app.mq.publisher import MQPublisher
-from app.schemas.webhook import WebhookPayload
+from app.repositories.webhook_inbox import WebhookInboxRepository
+from app.schemas.webhook import WebhookEnvelope
 from app.service_health import heartbeat_status
 
 logger = structlog.get_logger()
 
 router = APIRouter(prefix="", tags=["webhook"])
 health_router = APIRouter(prefix="", tags=["health"])
-
-
-def get_mq_publisher(request: Request) -> MQPublisher:
-    return request.app.state.mq_publisher
 
 
 @health_router.get("/live")
@@ -53,15 +47,12 @@ async def live() -> JSONResponse:
 
 @health_router.get("/ready")
 async def ready() -> JSONResponse:
-    settings = get_settings()
     database_error = await _check_database_health()
-    rabbitmq_error = await _check_rabbitmq_health(settings.rabbitmq_url)
 
     checks: dict[str, dict[str, Any]] = {
         "database": _build_check_payload("database", database_error),
-        "rabbitmq": _build_check_payload("rabbitmq", rabbitmq_error),
     }
-    is_healthy = database_error is None and rabbitmq_error is None
+    is_healthy = database_error is None
 
     return JSONResponse(
         status_code=200 if is_healthy else 503,
@@ -97,14 +88,55 @@ async def health() -> JSONResponse:
 @router.post("")
 async def webhook(
     request: Request,
-    publisher: MQPublisher = Depends(get_mq_publisher),
     _auth: None = Depends(verify_webhook_token),
 ) -> dict:
-    """Accept webhook, validate body, and route event payload to the proper queue."""
+    """Accept webhook, check it's routable, and persist the raw payload to the inbox.
+
+    Only `type` and `pass.user_id` are validated here (teyca-sync-iil.4): that's
+    the minimum the inbox needs to route/dedupe the event, and a rejection at
+    this stage is a genuine dead end — Teyca doesn't retry a 422, so anything
+    more here means a lost event, not a caught mistake. Everything else in
+    `pass` is stored as-is; `WebhookPayload` validates it downstream in the
+    consumer, where a failure is a retryable/inspectable `dead` row instead.
+    """
     trace_id = _extract_trace_id(request)
     source_event_id = _extract_source_event_id(request)
+
+    settings = get_settings()
+    content_length = request.headers.get("content-length")
+    if content_length is not None and content_length.isdigit():
+        if int(content_length) > settings.webhook_max_body_bytes:
+            logger.warning(
+                "webhook_body_too_large",
+                trace_id=trace_id,
+                source_event_id=source_event_id,
+                content_length=int(content_length),
+                limit=settings.webhook_max_body_bytes,
+            )
+            raise HTTPException(status_code=413, detail="Payload too large")
+
     try:
-        body = await request.json()
+        raw_body = await request.body()
+    except ClientDisconnect:
+        logger.debug(
+            "webhook_client_disconnected",
+            trace_id=trace_id,
+            source_event_id=source_event_id,
+        )
+        return {"ok": True}
+
+    if len(raw_body) > settings.webhook_max_body_bytes:
+        logger.warning(
+            "webhook_body_too_large",
+            trace_id=trace_id,
+            source_event_id=source_event_id,
+            content_length=len(raw_body),
+            limit=settings.webhook_max_body_bytes,
+        )
+        raise HTTPException(status_code=413, detail="Payload too large")
+
+    try:
+        body = json.loads(raw_body)
     except JSONDecodeError as exc:
         logger.warning(
             "webhook_invalid_json",
@@ -115,7 +147,7 @@ async def webhook(
         raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
 
     try:
-        payload = WebhookPayload.model_validate(body)
+        envelope = WebhookEnvelope.model_validate(body)
     except ValidationError as exc:
         logger.error(
             "webhook_validation_failed",
@@ -128,7 +160,7 @@ async def webhook(
         )
         raise HTTPException(status_code=422, detail="Invalid webhook payload") from exc
 
-    message = payload.model_dump(by_alias=True)
+    message = dict(body)
     message["trace_id"] = trace_id
     message["source_event_id"] = source_event_id
     message["received_at"] = datetime.now(UTC).isoformat()
@@ -136,10 +168,24 @@ async def webhook(
         "webhook_received",
         trace_id=trace_id,
         source_event_id=source_event_id,
-        type=payload.type,
-        user_id=payload.pass_data.user_id,
+        type=envelope.type,
+        user_id=envelope.pass_data.user_id,
     )
-    await publisher.publish_webhook(payload.type, message)
+    async with SessionLocal() as session:
+        repo = WebhookInboxRepository(session)
+        inserted = await repo.enqueue(
+            source_event_id=source_event_id,
+            event_type=envelope.type,
+            payload=message,
+            trace_id=trace_id,
+        )
+        await session.commit()
+    if not inserted:
+        logger.info(
+            "webhook_duplicate_event",
+            trace_id=trace_id,
+            source_event_id=source_event_id,
+        )
     return {"ok": True}
 
 
@@ -183,18 +229,8 @@ async def _check_database_health() -> str | None:
     try:
         async with SessionLocal() as session:
             await session.execute(text("SELECT 1"))
-    except SQLAlchemyError as exc:
+    except Exception as exc:
         return str(exc)
-    return None
-
-
-async def _check_rabbitmq_health(rabbitmq_url: str) -> str | None:
-    try:
-        connection = await aio_pika.connect_robust(rabbitmq_url, timeout=5.0)
-    except CONNECTION_EXCEPTIONS as exc:
-        return str(exc)
-
-    await connection.close()
     return None
 
 

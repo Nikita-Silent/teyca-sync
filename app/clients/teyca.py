@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
-from hashlib import sha1
-from time import monotonic
-from typing import Any, Protocol, cast
+from datetime import UTC, datetime
+from typing import Any, Protocol
 from uuid import uuid4
 
 import httpx
 import structlog
-from redis.asyncio import Redis
 
+from app.circuit_breaker import CircuitBreaker, CircuitBreakerOpenError
 from app.config import Settings
+from app.repositories.teyca_call_budget import BudgetLimits, TeycaCallBudgetRepository
 
 logger = structlog.get_logger()
 
@@ -31,6 +30,28 @@ class TeycaAPIError(Exception):
     def is_rate_limited(self) -> bool:
         """Return True when Teyca rejected the request with HTTP 429."""
         return self.status_code == 429
+
+
+class TeycaRateLimitBusyError(TeycaAPIError):
+    """Raised when a caller refuses to wait for the shared Teyca limiter."""
+
+    def __init__(
+        self,
+        *,
+        wait_seconds: float,
+        max_wait_seconds: float,
+        backend: str,
+    ) -> None:
+        super().__init__(
+            
+                "Teyca rate limiter is busy: "
+                f"backend={backend}, wait_seconds={wait_seconds:.3f}, "
+                f"max_wait_seconds={max_wait_seconds:.3f}"
+            
+        )
+        self.wait_seconds = wait_seconds
+        self.max_wait_seconds = max_wait_seconds
+        self.backend = backend
 
 
 @dataclass(slots=True)
@@ -49,164 +70,82 @@ class BonusOperation:
 
 
 class RateLimiter(Protocol):
-    """Minimal async contract shared by local and Redis limiters."""
+    """Minimal async contract for the Teyca call limiter."""
 
-    async def acquire(self) -> None:
-        """Wait until a request slot becomes available."""
-
-
-class AsyncRedisEvalClient(Protocol):
-    """Minimal Redis contract required by the distributed limiter."""
-
-    async def eval(self, script: str, numkeys: int, *keys_and_args: str) -> Any:
-        """Execute the limiter Lua script."""
+    async def acquire(self, *, max_wait_seconds: float | None = None) -> None:
+        """Reserve one call slot, or raise TeycaRateLimitBusyError immediately."""
 
 
-class SlidingWindowRateLimiter:
-    """Async sliding-window rate limiter for multiple windows."""
+class AsyncSessionFactory(Protocol):
+    """Minimal contract for an async_sessionmaker-like session factory."""
 
-    def __init__(
-        self,
-        *,
-        limits: tuple[tuple[float, int], ...],
-        clock: Callable[[], float] = monotonic,
-    ) -> None:
-        self._limits = limits
-        self._clock = clock
-        self._lock = asyncio.Lock()
-        self._requests_by_window: dict[float, deque[float]] = {
-            window_seconds: deque() for window_seconds, _ in limits
-        }
-
-    async def acquire(self) -> None:
-        """Wait until request can be executed for all configured windows."""
-        while True:
-            wait_seconds: float = 0.0
-            async with self._lock:
-                now = self._clock()
-                for window_seconds, max_requests in self._limits:
-                    requests = self._requests_by_window[window_seconds]
-                    cutoff = now - window_seconds
-                    while requests and requests[0] <= cutoff:
-                        requests.popleft()
-
-                    if len(requests) >= max_requests:
-                        wait_seconds = max(wait_seconds, (requests[0] + window_seconds) - now)
-
-                if wait_seconds <= 0:
-                    for requests in self._requests_by_window.values():
-                        requests.append(now)
-                    return
-
-            logger.info("teyca_rate_limited", wait_seconds=round(wait_seconds, 3))
-            await asyncio.sleep(wait_seconds)
+    def __call__(self) -> Any:
+        """Open a new async session as a context manager."""
 
 
-class RedisSlidingWindowRateLimiter:
-    """Distributed sliding-window limiter backed by Redis sorted sets."""
+class PostgresCallBudgetLimiter:
+    """Non-blocking budget limiter backed by Postgres (teyca-sync-3al).
 
-    _ACQUIRE_SCRIPT = """
-local request_id = ARGV[1]
-local pair_count = tonumber(ARGV[2])
-local time_result = redis.call("TIME")
-local now_ms = (tonumber(time_result[1]) * 1000) + math.floor(tonumber(time_result[2]) / 1000)
-local wait_ms = 0
-
-for index = 1, pair_count do
-    local key = KEYS[index]
-    local arg_offset = 2 + ((index - 1) * 2)
-    local window_ms = tonumber(ARGV[arg_offset + 1])
-    local max_requests = tonumber(ARGV[arg_offset + 2])
-    local cutoff = now_ms - window_ms
-    redis.call("ZREMRANGEBYSCORE", key, 0, cutoff)
-
-    local current = redis.call("ZCARD", key)
-    if current >= max_requests then
-        local oldest = redis.call("ZRANGE", key, 0, 0, "WITHSCORES")
-        if oldest[2] ~= nil then
-            local candidate_wait_ms = math.ceil((tonumber(oldest[2]) + window_ms) - now_ms)
-            if candidate_wait_ms > wait_ms then
-                wait_ms = candidate_wait_ms
-            end
-        end
-    end
-end
-
-if wait_ms > 0 then
-    return {0, wait_ms}
-end
-
-for index = 1, pair_count do
-    local key = KEYS[index]
-    local arg_offset = 2 + ((index - 1) * 2)
-    local window_ms = tonumber(ARGV[arg_offset + 1])
-    redis.call("ZADD", key, now_ms, request_id)
-    redis.call("PEXPIRE", key, window_ms + 60000)
-end
-
-return {1, 0}
-"""
+    Replaces the old Redis/local sliding-window limiters, which turned an
+    exhausted window into a blocking wait (`wait_seconds=70839` was observed
+    for a stuck daily-window task). This limiter never sleeps: exhausting any
+    configured window raises `TeycaRateLimitBusyError` right away so the
+    caller can defer and move on. The budget lives in `teyca_call_budget`, so
+    it survives restarts, is shared across worker processes, and is visible
+    with a plain SQL query.
+    """
 
     def __init__(
         self,
         *,
-        redis_client: AsyncRedisEvalClient,
-        limits: tuple[tuple[float, int], ...],
-        key_prefix: str,
-        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
-        min_sleep_seconds: float = 0.05,
-        request_id_factory: Callable[[], str] | None = None,
+        session_factory: AsyncSessionFactory,
+        limits: BudgetLimits,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
-        self._redis = redis_client
+        self._session_factory = session_factory
         self._limits = limits
-        self._key_prefix = key_prefix
-        self._sleep = sleep
-        self._min_sleep_seconds = min_sleep_seconds
-        self._request_id_factory = request_id_factory or (lambda: uuid4().hex)
+        self._clock = clock or (lambda: datetime.now(UTC))
 
-    async def acquire(self) -> None:
-        """Wait until a shared request slot becomes available in Redis."""
-        keys = [
-            f"{self._key_prefix}:window:{int(window_seconds * 1000)}"
-            for window_seconds, _ in self._limits
-        ]
-        args: list[str] = [self._request_id_factory(), str(len(self._limits))]
-        for window_seconds, max_requests in self._limits:
-            args.extend((str(int(window_seconds * 1000)), str(max_requests)))
-
-        while True:
+    async def acquire(self, *, max_wait_seconds: float | None = None) -> None:
+        """Reserve one call slot across every configured window, or fail fast."""
+        now = self._clock()
+        async with self._session_factory() as session:
+            repo = TeycaCallBudgetRepository(session)
             try:
-                result = await self._redis.eval(self._ACQUIRE_SCRIPT, len(keys), *keys, *args)
+                reservation = await repo.try_reserve(limits=self._limits, now=now)
             except Exception:
-                logger.exception(
-                    "teyca_rate_limiter_redis_failed",
-                    key_prefix=self._key_prefix,
-                )
+                await session.rollback()
                 raise
+            await session.commit()
 
-            allowed = int(result[0])
-            wait_ms = max(0, int(result[1]))
-            if allowed == 1:
-                return
+        if reservation.allowed:
+            return
 
-            wait_seconds = max(wait_ms / 1000.0, self._min_sleep_seconds)
-            logger.info(
-                "teyca_rate_limited",
-                backend="redis",
-                wait_seconds=round(wait_seconds, 3),
-            )
-            await self._sleep(wait_seconds)
+        logger.info(
+            "teyca_rate_limiter_busy",
+            backend="postgres",
+            wait_seconds=round(reservation.retry_after_seconds, 3),
+            max_wait_seconds=round(max_wait_seconds or 0.0, 3),
+        )
+        raise TeycaRateLimitBusyError(
+            wait_seconds=reservation.retry_after_seconds,
+            max_wait_seconds=max_wait_seconds or 0.0,
+            backend="postgres",
+        )
+
+
+def _build_budget_limits(settings: Settings) -> BudgetLimits:
+    """Read configured Teyca limits (defaults: 5/s, 50/min, 500/hour, 5000/day)."""
+    return (
+        ("second", 1, int(getattr(settings, "teyca_rate_limit_per_second", 5))),
+        ("minute", 60, int(getattr(settings, "teyca_rate_limit_per_minute", 50))),
+        ("hour", 3600, int(getattr(settings, "teyca_rate_limit_per_hour", 500))),
+        ("day", 86400, int(getattr(settings, "teyca_rate_limit_per_day", 5000))),
+    )
 
 
 class TeycaClient:
     """HTTP client for Teyca bonuses endpoints."""
-
-    _DEFAULT_LIMITS: tuple[tuple[float, int], ...] = (
-        (1.0, 5),
-        (60.0, 150),
-        (3600.0, 1000),
-        (86400.0, 5000),
-    )
 
     def __init__(
         self,
@@ -216,9 +155,127 @@ class TeycaClient:
     ) -> None:
         self._settings = settings
         self._client = http_client
+        self._owns_client = http_client is None
         self._rate_limiter = rate_limiter
+        self._circuit_breaker = CircuitBreaker(
+            name="teyca",
+            failure_threshold=max(
+                1, int(getattr(settings, "teyca_circuit_breaker_failure_threshold", 5))
+            ),
+            cooldown_seconds=max(
+                0.0, float(getattr(settings, "teyca_circuit_breaker_cooldown_seconds", 30.0))
+            ),
+        )
 
-    async def accrue_bonuses(self, *, user_id: int, bonuses: list[BonusOperation]) -> None:
+    def _get_client(self) -> httpx.AsyncClient:
+        """Lazily create and reuse a client with connect/read/write/pool timeouts."""
+        if self._client is None:
+            timeout = httpx.Timeout(
+                connect=float(getattr(self._settings, "teyca_connect_timeout_seconds", 5.0)),
+                read=float(getattr(self._settings, "teyca_read_timeout_seconds", 15.0)),
+                write=float(getattr(self._settings, "teyca_write_timeout_seconds", 15.0)),
+                pool=float(getattr(self._settings, "teyca_pool_timeout_seconds", 5.0)),
+            )
+            self._client = httpx.AsyncClient(timeout=timeout)
+        return self._client
+
+    async def close(self) -> None:
+        """Close the underlying HTTP client if this instance created it."""
+        if self._owns_client and self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    async def _execute(
+        self,
+        method: str,
+        url: str,
+        *,
+        json: dict[str, Any],
+        headers: dict[str, str],
+        action: str,
+    ) -> httpx.Response:
+        """Guard _execute_with_retries with a circuit breaker so a persistently
+        failing Teyca doesn't keep taking real HTTP round-trips per call."""
+        try:
+            await self._circuit_breaker.before_call()
+        except CircuitBreakerOpenError as exc:
+            logger.warning("teyca_circuit_breaker_open", action=action, url=url, error=str(exc))
+            raise TeycaAPIError(str(exc)) from exc
+
+        try:
+            response = await self._execute_with_retries(
+                method, url, json=json, headers=headers, action=action
+            )
+        except Exception:
+            await self._circuit_breaker.record_failure()
+            raise
+
+        if response.status_code >= 500:
+            await self._circuit_breaker.record_failure()
+        else:
+            await self._circuit_breaker.record_success()
+        return response
+
+    async def _execute_with_retries(
+        self,
+        method: str,
+        url: str,
+        *,
+        json: dict[str, Any],
+        headers: dict[str, str],
+        action: str,
+    ) -> httpx.Response:
+        """Execute an HTTP request with retry for transient errors and 5xx responses."""
+        max_retries = max(0, int(getattr(self._settings, "teyca_request_max_retries", 2)))
+        backoff = max(
+            0.0,
+            float(getattr(self._settings, "teyca_request_retry_backoff_seconds", 1.0)),
+        )
+        attempt = 0
+        while True:
+            try:
+                client = self._get_client()
+                response = await getattr(client, method)(url, json=json, headers=headers)
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.TransportError) as exc:
+                if attempt >= max_retries:
+                    raise
+                logger.warning(
+                    "teyca_request_retry",
+                    action=action,
+                    url=url,
+                    attempt=attempt + 1,
+                    max_retries=max_retries,
+                    error=str(exc),
+                    error_type=type(exc).__name__,
+                )
+                attempt += 1
+                if backoff > 0:
+                    await asyncio.sleep(backoff * attempt)
+                continue
+
+            if response.status_code >= 500 and attempt < max_retries:
+                logger.warning(
+                    "teyca_request_retry",
+                    action=action,
+                    url=url,
+                    attempt=attempt + 1,
+                    max_retries=max_retries,
+                    status_code=response.status_code,
+                )
+                attempt += 1
+                if backoff > 0:
+                    await asyncio.sleep(backoff * attempt)
+                continue
+
+            return response
+
+    async def accrue_bonuses(
+        self,
+        *,
+        user_id: int,
+        bonuses: list[BonusOperation],
+        rate_limit_max_wait_seconds: float | None = None,
+    ) -> None:
         """Call POST /v1/{token}/passes/{user_id}/bonuses."""
         headers = self._get_headers()
         url = f"{self._get_pass_url(user_id=user_id)}/bonuses"
@@ -232,13 +289,14 @@ class TeycaClient:
             operation_count=len(bonuses),
             payload=payload,
         )
-        await self._rate_limiter.acquire()
-
-        if self._client is None:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                response = await client.post(url, json=payload, headers=headers)
-        else:
-            response = await self._client.post(url, json=payload, headers=headers)
+        await self._rate_limiter.acquire(max_wait_seconds=rate_limit_max_wait_seconds)
+        response = await self._execute(
+            "post",
+            url,
+            json=payload,
+            headers=headers,
+            action="accrue_bonuses",
+        )
 
         if response.status_code >= 400:
             logger.error(
@@ -266,7 +324,13 @@ class TeycaClient:
             status_code=response.status_code,
         )
 
-    async def update_pass_fields(self, *, user_id: int, fields: dict[str, object]) -> None:
+    async def update_pass_fields(
+        self,
+        *,
+        user_id: int,
+        fields: dict[str, object],
+        rate_limit_max_wait_seconds: float | None = None,
+    ) -> None:
         """Call PUT /v1/{token}/passes/{user_id} with partial fields."""
         headers = self._get_headers()
         url = self._get_pass_url(user_id=user_id)
@@ -280,13 +344,14 @@ class TeycaClient:
             field_names=sorted(str(key) for key in fields.keys()),
             fields=fields,
         )
-        await self._rate_limiter.acquire()
-
-        if self._client is None:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                response = await client.put(url, json=fields, headers=headers)
-        else:
-            response = await self._client.put(url, json=fields, headers=headers)
+        await self._rate_limiter.acquire(max_wait_seconds=rate_limit_max_wait_seconds)
+        response = await self._execute(
+            "put",
+            url,
+            json=fields,
+            headers=headers,
+            action="update_pass_fields",
+        )
 
         if response.status_code >= 400:
             logger.error(
@@ -315,6 +380,70 @@ class TeycaClient:
             status_code=response.status_code,
         )
 
+    async def list_operations(
+        self,
+        *,
+        user_ids: list[int],
+        limit: int = 100,
+        offset: int = 0,
+        rate_limit_max_wait_seconds: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Call POST /v1/{token}/operations filtered by user_ids[] (batch history read).
+
+        Used before one-off backdated accruals (teyca-sync-io3) to cross-check that
+        Teyca does not already show a matching operation our own bonus_accrual_log
+        missed — the log is the authoritative idempotency guard, this is a secondary
+        sanity check against out-of-band grants.
+        """
+        if not user_ids:
+            return []
+        headers = self._get_headers()
+        url = (
+            f"{self._settings.teyca_base_url.rstrip('/')}"
+            f"/v1/{self._settings.teyca_token}/operations?limit={limit}&offset={offset}"
+        )
+        payload: dict[str, Any] = {"filters": {"user_ids": list(user_ids)}, "order": "desc"}
+        request_id = str(uuid4())
+        logger.info(
+            "teyca_list_operations_request",
+            request_id=request_id,
+            url=url,
+            user_id_count=len(user_ids),
+        )
+        await self._rate_limiter.acquire(max_wait_seconds=rate_limit_max_wait_seconds)
+        response = await self._execute(
+            "post",
+            url,
+            json=payload,
+            headers=headers,
+            action="list_operations",
+        )
+
+        if response.status_code >= 400:
+            logger.error(
+                "teyca_list_operations_failed",
+                request_id=request_id,
+                url=url,
+                status_code=response.status_code,
+                response_body=response.text,
+            )
+            raise TeycaAPIError(
+                (
+                    "Teyca operations request failed: "
+                    f"status={response.status_code}, body={response.text}"
+                ),
+                status_code=response.status_code,
+            )
+        items = _extract_operation_items(response.json())
+        logger.info(
+            "teyca_list_operations_done",
+            request_id=request_id,
+            url=url,
+            status_code=response.status_code,
+            item_count=len(items),
+        )
+        return items
+
     def _get_headers(self) -> dict[str, str]:
         if not self._settings.teyca_token or not self._settings.teyca_api_key:
             raise TeycaAPIError("TEYCA_TOKEN/TEYCA_API_KEY are not configured")
@@ -327,45 +456,30 @@ class TeycaClient:
         )
 
 
-def build_teyca_rate_limiter(settings: Settings) -> RateLimiter:
-    """Create a shared Redis-backed limiter or an explicitly allowed local one."""
-    redis_url = str(getattr(settings, "teyca_rate_limit_redis_url", "") or "").strip()
-    if redis_url:
-        redis_client = cast(AsyncRedisEvalClient, Redis.from_url(redis_url))
-        return RedisSlidingWindowRateLimiter(
-            redis_client=redis_client,
-            limits=TeycaClient._DEFAULT_LIMITS,
-            key_prefix=_build_redis_key_prefix(settings),
-        )
-
-    allow_local = bool(getattr(settings, "teyca_allow_local_rate_limiter", False))
-    if not allow_local:
-        raise TeycaAPIError(
-            "TEYCA_RATE_LIMIT_REDIS_URL must be configured unless "
-            "TEYCA_ALLOW_LOCAL_RATE_LIMITER=true is set explicitly"
-        )
-
-    logger.warning("teyca_rate_limiter_local_fallback_enabled")
-    return SlidingWindowRateLimiter(limits=TeycaClient._DEFAULT_LIMITS)
+def _extract_operation_items(data: object) -> list[dict[str, Any]]:
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if isinstance(data, dict):
+        for key in ("items", "data", "results", "operations"):
+            value = data.get(key)
+            if isinstance(value, list):
+                return [item for item in value if isinstance(item, dict)]
+    return []
 
 
-def build_teyca_client(settings: Settings) -> TeycaClient:
-    """Build Teyca client with an explicit limiter selection."""
+def build_teyca_rate_limiter(
+    settings: Settings, *, session_factory: AsyncSessionFactory
+) -> RateLimiter:
+    """Create the shared Postgres-backed call budget limiter (teyca-sync-3al)."""
+    return PostgresCallBudgetLimiter(
+        session_factory=session_factory,
+        limits=_build_budget_limits(settings),
+    )
+
+
+def build_teyca_client(settings: Settings, *, session_factory: AsyncSessionFactory) -> TeycaClient:
+    """Build Teyca client with the Postgres-backed rate limiter."""
     return TeycaClient(
         settings=settings,
-        rate_limiter=build_teyca_rate_limiter(settings),
+        rate_limiter=build_teyca_rate_limiter(settings, session_factory=session_factory),
     )
-
-
-def _build_redis_key_prefix(settings: Settings) -> str:
-    """Scope limiter keys to one configured Teyca account."""
-    configured_prefix = (
-        str(getattr(settings, "teyca_rate_limit_redis_prefix", "teyca-rate-limit") or "").strip()
-        or "teyca-rate-limit"
-    )
-    raw_namespace = (
-        f"{str(getattr(settings, 'teyca_base_url', '')).rstrip('/')}"
-        f"|{str(getattr(settings, 'teyca_token', ''))}"
-    )
-    namespace_hash = sha1(raw_namespace.encode("utf-8")).hexdigest()[:12]
-    return f"{configured_prefix}:{namespace_hash}"
