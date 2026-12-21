@@ -4,6 +4,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path"
 	"regexp"
@@ -18,8 +20,8 @@ import (
 type Config struct {
 	DatabaseURL       string
 	Webhook           string // путь приёма, WEBHOOK
-	AuthEnabled       bool
-	AuthToken         string
+	AuthToken         string // WEBHOOK_AUTH_TOKEN, не короче minTokenLen; выключить проверку нельзя
+	ServiceAddr       string // SERVICE_ADDR: служебный порт /health, /ready, /live
 	MaxBodyBytes      int64
 	InboxConcurrency  int
 	ExportDBURL       string
@@ -66,8 +68,20 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	// Тексты ошибок — имя параметра и причина, без значения (в нём может оказаться секрет).
-	if c.AuthEnabled, err = parseBool(env("WEBHOOK_AUTH_ENABLED", "true")); err != nil {
-		return Config{}, errors.New("WEBHOOK_AUTH_ENABLED: not a boolean")
+	// Выключать проверку webhook больше нельзя: оставшееся в окружении false — ошибка, а не тихий обход.
+	if v := os.Getenv("WEBHOOK_AUTH_ENABLED"); v != "" {
+		if on, err := parseBool(v); err != nil || !on {
+			return Config{}, errors.New("WEBHOOK_AUTH_ENABLED: removed, webhook auth is always on; unset it")
+		}
+	}
+	c.ServiceAddr = ServiceAddr()
+	if _, _, err := net.SplitHostPort(c.ServiceAddr); err != nil {
+		return Config{}, errors.New("SERVICE_ADDR: must be host:port")
+	}
+	for _, u := range []struct{ name, val string }{{"TEYCA_BASE_URL", c.TeycaBaseURL}, {"LISTMONK_URL", c.ListmonkURL}} {
+		if err := checkURL(u.val); err != nil {
+			return Config{}, fmt.Errorf("%s: %w", u.name, err)
+		}
 	}
 	if c.MaxBodyBytes, err = strconv.ParseInt(env("WEBHOOK_MAX_BODY_BYTES", "1000000"), 10, 64); err != nil {
 		return Config{}, errors.New("WEBHOOK_MAX_BODY_BYTES: not an integer")
@@ -111,11 +125,14 @@ func Load() (Config, error) {
 			missing = append(missing, kv[0])
 		}
 	}
-	if c.AuthEnabled && strings.TrimSpace(c.AuthToken) == "" {
-		missing = append(missing, "WEBHOOK_AUTH_TOKEN (or WEBHOOK_AUTH_ENABLED=false)")
+	if strings.TrimSpace(c.AuthToken) == "" {
+		missing = append(missing, "WEBHOOK_AUTH_TOKEN")
 	}
 	if len(missing) > 0 {
 		return Config{}, fmt.Errorf("required: %s", strings.Join(missing, ", "))
+	}
+	if len(c.AuthToken) < minTokenLen {
+		return Config{}, fmt.Errorf("WEBHOOK_AUTH_TOKEN: must be at least %d characters (e.g. openssl rand -hex 32)", minTokenLen)
 	}
 	// Как parse_list_ids: нечисловые куски молча пропускаются.
 	for _, part := range strings.Split(os.Getenv("LISTMONK_LIST_IDS"), ",") {
@@ -124,6 +141,36 @@ func Load() (Config, error) {
 		}
 	}
 	return c, nil
+}
+
+// minTokenLen — минимальная длина токена webhook: случайный токен, не пароль из словаря.
+const minTokenLen = 32
+
+// ServiceAddr — адрес служебного порта (SERVICE_ADDR). По умолчанию loopback внутри контейнера: его видит
+// только healthcheck контейнера; для Uptime Kuma — 0.0.0.0:8001 и публикация на LAN-IP (README).
+func ServiceAddr() string { return env("SERVICE_ADDR", "127.0.0.1:8001") }
+
+// checkURL — адрес внешнего API: только https://. http:// — лишь loopback, имя сервиса той же Docker-сети
+// (одно слово без точек) или host.docker.internal (заглушка Teyca в compose.dev.yaml): трафик не выходит
+// с хоста. Пусто — не задан.
+func checkURL(v string) error {
+	if v == "" {
+		return nil
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Host == "" || u.User != nil {
+		return errors.New("must be an absolute URL without credentials")
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	h := u.Hostname()
+	ip := net.ParseIP(h)
+	local := h == "localhost" || h == "host.docker.internal" || ip != nil && ip.IsLoopback() || ip == nil && !strings.Contains(h, ".")
+	if u.Scheme != "http" || !local {
+		return errors.New("must be https:// (http:// only for loopback or a Docker service name)")
+	}
+	return nil
 }
 
 // DatabaseURL — единственная настройка migrate: HTTP и старая БД ему не нужны.

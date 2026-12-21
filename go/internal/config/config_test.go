@@ -109,23 +109,61 @@ func TestListmonkAndHealthSettings(t *testing.T) {
 func required(t *testing.T) {
 	t.Setenv("TEYCA_TOKEN", "tok")
 	t.Setenv("TEYCA_API_KEY", "key")
-	t.Setenv("WEBHOOK_AUTH_TOKEN", "auth")
+	t.Setenv("WEBHOOK_AUTH_TOKEN", token)
 }
+
+const token = "0123456789abcdef0123456789abcdef"
 
 // Обязательные — одним списком без значений; пустая строка (compose ${VAR:-}) — как не задано: умолчание.
 func TestRequiredAndEmptyMeansDefault(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://localhost/db")
 	t.Setenv("TEYCA_TOKEN", "")
 	t.Setenv("WEBHOOK_AUTH_ENABLED", "")
-	if _, err := Load(); err == nil || err.Error() != "required: TEYCA_TOKEN, TEYCA_API_KEY, WEBHOOK_AUTH_TOKEN (or WEBHOOK_AUTH_ENABLED=false)" {
+	if _, err := Load(); err == nil || err.Error() != "required: TEYCA_TOKEN, TEYCA_API_KEY, WEBHOOK_AUTH_TOKEN" {
 		t.Fatalf("err = %v", err)
 	}
-	t.Setenv("WEBHOOK_AUTH_ENABLED", "false")
-	t.Setenv("TEYCA_TOKEN", "tok")
-	t.Setenv("TEYCA_API_KEY", "key")
+	required(t)
 	t.Setenv("CONSENT_BONUS_AMOUNT", "")
 	t.Setenv("TEYCA_RATE_LIMIT_PER_SECOND", "")
-	if c, err := Load(); err != nil || c.AuthEnabled || c.ConsentBonus != "100.0" || c.TeycaLimits[0] != 5 {
+	if c, err := Load(); err != nil || c.ConsentBonus != "100.0" || c.TeycaLimits[0] != 5 || c.ServiceAddr != "127.0.0.1:8001" {
 		t.Fatalf("c = %+v, %v", c, err)
+	}
+}
+
+// Проверку webhook не выключить, короткий токен не принимается.
+func TestWebhookAuthAlwaysOn(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	required(t)
+	for _, v := range []string{"false", "0", "nope"} {
+		t.Setenv("WEBHOOK_AUTH_ENABLED", v)
+		if _, err := Load(); err == nil || !strings.HasPrefix(err.Error(), "WEBHOOK_AUTH_ENABLED") {
+			t.Errorf("WEBHOOK_AUTH_ENABLED=%s: %v", v, err)
+		}
+	}
+	t.Setenv("WEBHOOK_AUTH_ENABLED", "true")
+	if _, err := Load(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WEBHOOK_AUTH_TOKEN", token[:31])
+	if _, err := Load(); err == nil || strings.Contains(err.Error(), token[:31]) || !strings.HasPrefix(err.Error(), "WEBHOOK_AUTH_TOKEN") {
+		t.Fatalf("short token: %v", err)
+	}
+}
+
+// Внешние API — только https; http — loopback и имя сервиса Docker-сети.
+func TestExternalURLs(t *testing.T) {
+	for in, ok := range map[string]bool{"": true, "https://api.teyca.ru": true, "https://lm.example.com/": true,
+		"http://listmonk:9000": true, "http://127.0.0.1:9000": true, "http://localhost": true, "http://host.docker.internal:18091": true, "http://[::1]:9000": true,
+		"http://lm.example.com": false, "http://10.0.0.5:9000": false, "ftp://x": false, "https://u:p@lm.example.com": false,
+		"lm.example.com": false, "https://": false} {
+		if err := checkURL(in); (err == nil) != ok {
+			t.Errorf("%q: err = %v, want ok=%v", in, err, ok)
+		}
+	}
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	required(t)
+	t.Setenv("LISTMONK_URL", "http://lm.example.com")
+	if _, err := Load(); err == nil || !strings.HasPrefix(err.Error(), "LISTMONK_URL:") {
+		t.Fatalf("err = %v", err)
 	}
 }

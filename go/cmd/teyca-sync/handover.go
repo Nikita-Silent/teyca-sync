@@ -13,14 +13,17 @@ import (
 	"github.com/Nikita-Silent/teyca-sync/go/internal/handover"
 )
 
-// healthcheck — GET /live своего serve; код выхода — для HEALTHCHECK Docker.
+// healthcheck — GET /live служебного порта своего serve (SERVICE_ADDR); код выхода — для HEALTHCHECK Docker.
 func healthcheck(addr string) error {
-	_, port, err := net.SplitHostPort(addr)
+	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return diag.Safef("healthcheck: bad address")
 	}
+	if ip := net.ParseIP(host); host == "" || ip != nil && ip.IsUnspecified() {
+		host = "127.0.0.1"
+	}
 	c := &http.Client{Timeout: 5 * time.Second}
-	resp, err := c.Get("http://127.0.0.1:" + port + "/live")
+	resp, err := c.Get("http://" + net.JoinHostPort(host, port) + "/live")
 	if err != nil {
 		return diag.Safef("healthcheck: no answer")
 	}

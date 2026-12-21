@@ -28,15 +28,16 @@ func TestHealthcheck(t *testing.T) {
 		w.WriteHeader(status)
 	}))
 	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
-	if err := run([]string{"healthcheck"}, ":"+port); err != nil {
+	t.Setenv("SERVICE_ADDR", "0.0.0.0:"+port) // адрес привязки: проверка идёт на 127.0.0.1
+	if err := run([]string{"healthcheck"}, ":1"); err != nil {
 		t.Fatal(err)
 	}
 	status = http.StatusServiceUnavailable
-	if err := run([]string{"healthcheck"}, ":"+port); err == nil {
+	if err := run([]string{"healthcheck"}, ":1"); err == nil {
 		t.Fatal("503 accepted")
 	}
 	srv.Close()
-	if err := run([]string{"healthcheck"}, ":"+port); err == nil {
+	if err := run([]string{"healthcheck"}, ":1"); err == nil {
 		t.Fatal("no server accepted")
 	}
 }

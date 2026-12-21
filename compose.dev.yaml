@@ -27,12 +27,13 @@ services:
     command: ["serve"]
     depends_on:
       postgres: { condition: service_healthy }
-    ports: ["127.0.0.1:8000:8000"]
+    ports: ["127.0.0.1:8000:8000", "127.0.0.1:8001:8001"] # webhook; служебный /health, /ready
     extra_hosts: ["host.docker.internal:host-gateway"]
     environment:
       DATABASE_URL: postgres://teyca:teyca@postgres:5432/teyca?sslmode=disable
       EXPORT_DB_URL: ${EXPORT_DB_URL:-}
-      WEBHOOK_AUTH_TOKEN: ${WEBHOOK_AUTH_TOKEN:-dev-token}
+      SERVICE_ADDR: 0.0.0.0:8001
+      WEBHOOK_AUTH_TOKEN: ${WEBHOOK_AUTH_TOKEN:-dev-token-dev-token-dev-token-dev}
       # по умолчанию — заглушка (docs/specs/replay/stub.go), не настоящий Teyca
       TEYCA_BASE_URL: ${TEYCA_BASE_URL:-http://host.docker.internal:18091}
       TEYCA_API_KEY: ${TEYCA_API_KEY:-dev}

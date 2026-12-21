@@ -17,13 +17,20 @@ services:
     restart: unless-stopped
     command: ["serve"]
     stop_grace_period: 150s # больше срока задачи outbox (2 мин)
-    # Teyca шлёт webhook на этот порт; адрес привязки — TEYCA_SYNC_HTTP_BIND (за reverse proxy — 127.0.0.1:8000)
-    ports: ["${TEYCA_SYNC_HTTP_BIND:-0.0.0.0:8000}:8000"]
+    # 8000 — публичный порт: только POST $WEBHOOK и /live. TLS терминирует reverse proxy на другой машине LAN,
+    # он и ходит сюда: TEYCA_SYNC_HTTP_BIND — LAN-IP этого хоста (192.168.1.10:8000), не 0.0.0.0 (порт виден из
+    # интернета) и не 127.0.0.1 (прокси не достучится). По умолчанию 127.0.0.1 — пока не задан, снаружи закрыто.
+    # 8001 — служебный порт /health, /ready, /live (SERVICE_ADDR внутри контейнера, по умолчанию 127.0.0.1:8001 —
+    # только healthcheck). Для Uptime Kuma: SERVICE_ADDR=0.0.0.0:8001 и TEYCA_SYNC_SERVICE_BIND=<LAN-IP>:8001.
+    # На прокси служебный порт не публикуется. Подробно — README, «Сеть и reverse proxy».
+    ports:
+      - "${TEYCA_SYNC_HTTP_BIND:-127.0.0.1:8000}:8000"
+      - "${TEYCA_SYNC_SERVICE_BIND:-127.0.0.1:8001}:8001"
     environment:
       DATABASE_URL: ${DATABASE_URL:-}
       EXPORT_DB_URL: ${EXPORT_DB_URL:-}
       WEBHOOK: ${WEBHOOK:-}
-      WEBHOOK_AUTH_ENABLED: ${WEBHOOK_AUTH_ENABLED:-}
+      SERVICE_ADDR: ${SERVICE_ADDR:-}
       WEBHOOK_AUTH_TOKEN: ${WEBHOOK_AUTH_TOKEN:-}
       WEBHOOK_MAX_BODY_BYTES: ${WEBHOOK_MAX_BODY_BYTES:-}
       WEBHOOK_INBOX_MAX_CONCURRENCY: ${WEBHOOK_INBOX_MAX_CONCURRENCY:-}
@@ -53,7 +60,7 @@ services:
       options:
         max-size: "50m"
         max-file: "5"
-    healthcheck:
+    healthcheck: # GET /live служебного порта (SERVICE_ADDR)
       test: ["CMD", "/teyca-sync", "healthcheck"]
       interval: 30s
       timeout: 10s
