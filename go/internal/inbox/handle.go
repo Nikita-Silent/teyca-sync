@@ -220,11 +220,13 @@ func (h *Handler) handleUpsert(ctx context.Context, tx pgx.Tx, ev event, old *ol
 	mergeNeeded := !merged && old != nil && (old.Ambiguous || old.HasMergeData() &&
 		(old.Summ != nil || old.SummAll != nil || old.SummLast != nil || old.CheckSumm != nil || old.Visits != nil || old.VisitsAll != nil))
 	var prevPhone *string // телефон карты до события; hadRow — карта уже была
-	hadRow := true
-	if err := tx.QueryRow(ctx, `SELECT phone FROM users WHERE user_id = $1`, ev.userID).Scan(&prevPhone); errors.Is(err, pgx.ErrNoRows) {
-		hadRow = false
-	} else if err != nil {
-		return err
+	hadRow := mergeNeeded
+	if mergeNeeded {
+		if err := tx.QueryRow(ctx, `SELECT phone FROM users WHERE user_id = $1`, ev.userID).Scan(&prevPhone); errors.Is(err, pgx.ErrNoRows) {
+			hadRow = false
+		} else if err != nil {
+			return err
+		}
 	}
 
 	won, err := h.upsertResolvingEmail(ctx, tx, ev, prof)
