@@ -49,6 +49,8 @@ type moneyStep struct {
 	// prepare (суммы: GET карты и PUT — 2). Вместе — значит в одном окне: GET не отбирает слот у PUT,
 	// и при лимите окна не меньше 2 (config) свежее окно всегда даёт прогресс. 0 — один вызов.
 	slots int
+	// check — условие отправки, проверяемое в транзакции CAS; ошибка — запрос не уходит, шаг остаётся pending.
+	check func(ctx context.Context, tx pgx.Tx) error
 }
 
 // runMoneyStep проводит шаг по протоколу Н1. nil — шаг в done или needs_review (дальше идут
@@ -91,6 +93,11 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 		}
 		if !exists {
 			return diag.Safef("journal %s: user deleted", s.reason)
+		}
+		if s.check != nil { // под блокировкой строки карты: событие inbox не сменит её до коммита CAS
+			if err := s.check(ctx, tx); err != nil {
+				return err
+			}
 		}
 		tag, err := tx.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'sending', updated_at = now(),
 			payload = payload || jsonb_build_object('state', 'sending', 'amount', $2::jsonb,

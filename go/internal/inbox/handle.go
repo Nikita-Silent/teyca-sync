@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -31,9 +30,6 @@ type Handler struct {
 	OldDB   *oldb.Repo
 	MX      *MXChecker
 	ListIDs []int64
-
-	claimsMu   sync.Mutex // ensureLegacyClaims
-	claimsDone bool
 }
 
 // Claim — захваченная строка webhook_inbox.
@@ -96,11 +92,6 @@ func (h *Handler) Process(ctx context.Context, c Claim) error {
 		if !merged {
 			if old, err = h.OldDB.Get(ctx, p.Str("phone")); err != nil {
 				return diag.Stage("old_db", err)
-			}
-			if old != nil && (old.Ambiguous || old.HasMergeData()) {
-				if err := h.ensureLegacyClaims(ctx); err != nil {
-					return diag.Stage("legacy_claims", err)
-				}
 			}
 		}
 	}
@@ -291,6 +282,12 @@ func (h *Handler) enqueueMerge(ctx context.Context, tx pgx.Tx, ev event, old *ol
 	}
 	details := map[string]any{"old_bonus_value": old.Bonus,
 		"old_sums": map[string]any{"summ": old.Summ, "summ_all": old.SummAll, "visits": old.Visits, "visits_all": old.VisitsAll}}
+	// Строка задачи — с блокировкой: dispatcher освобождает запись в той же строке, и CREATE видит либо
+	// открытую задачу, либо уже освобождённую (Rearm), но не промежуточное состояние.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM external_call_outbox WHERE dedupe_key = $1 FOR UPDATE`,
+		outbox.KeyMergeFinalizeOld(old.ID)); err != nil {
+		return err
+	}
 	// Запись уже за этой картой: своя задача (повтор, DELETE и повторный CREATE) или закрепление прежнего
 	// слияния — ставить нечего.
 	var own bool
@@ -320,6 +317,7 @@ func (h *Handler) enqueueMerge(ctx context.Context, tx pgx.Tx, ev event, old *ol
 	payload := map[string]any{
 		"bonus_done": false, "key2_done": false, "merge_logged": false,
 		"old_id":            old.ID,
+		"phone":             oldb.PhoneLast10(ev.Pass.Str("phone")), // по нему прочитана запись: dispatcher сверяет с картой
 		"merge_key2_value":  "merge " + time.Now().In(mergeTZ).Format("02.01.2006 15:04"),
 		"source_event_type": ev.Type,
 	}

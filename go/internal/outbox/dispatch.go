@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"math/big"
+	"net"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/listmonk"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/pynum"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/teyca"
 )
@@ -55,7 +57,11 @@ type Dispatcher struct {
 	// ConsentBonus — CONSENT_BONUS_AMOUNT, строкой как str(Decimal) в Python.
 	ConsentBonus string
 	Beat         func() // отметка для watchdog и /health; nil — без отметок
-	lastReap     time.Time
+	// OldDB и EventPhone — для задач слияния Python без снимка сумм: телефон их события постановки
+	// (webhook_inbox) и запись старой БД по нему. nil — источник не ищется, суммы уходят на разбор.
+	OldDB      *oldb.Repo
+	EventPhone func(ctx context.Context, sourceEventID string, userID int64) (string, error)
+	lastReap   time.Time
 }
 
 type claim struct {
@@ -74,8 +80,9 @@ type claim struct {
 func (d *Dispatcher) Run(ctx context.Context) error {
 	// Один цикл outbox на базу (Н2): при перекрывающемся деплое новый процесс ждёт, пока прежний не выйдет,
 	// иначе reviewInterrupted отправил бы на разбор живые попытки прежнего. Блокировка сессионная, на отдельном
-	// соединении вне пула (пул не теряет соединение): закрыли соединение — блокировка снята.
-	conn, err := pgx.ConnectConfig(ctx, d.Pool.Config().ConnConfig.Copy())
+	// соединении вне пула (пул не теряет соединение): закрыли соединение — блокировка снята. Нужно прямое
+	// соединение с Postgres: через PgBouncer в режиме transaction сессионная блокировка не работает (README).
+	conn, err := pgx.ConnectConfig(ctx, lockConnConfig(d.Pool.Config().ConnConfig))
 	if err != nil {
 		return err
 	}
@@ -84,21 +91,45 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		defer cancel()
 		_ = conn.Close(cctx)
 	}()
-	slog.Info("outbox_owner_lock_waiting")
-	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, ownerLock); err != nil {
+	// Ждём без блокирующего pg_advisory_lock: цикл отмечается (watchdog не перезапускает сервис, пока
+	// прежний владелец жив) и видит отмену.
+	for waited := time.Duration(0); ; waited += lockPoll {
+		var got bool
+		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, ownerLock).Scan(&got); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		if got {
+			break
+		}
+		if waited%time.Minute == 0 {
+			slog.Info("outbox_owner_lock_waiting", "waited_seconds", int64(waited.Seconds()))
+		}
+		if d.Beat != nil {
+			d.Beat()
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(lockPoll):
+		}
+	}
+	if err := d.reviewInterrupted(ctx); err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
-		return err
-	}
-	if err := d.reviewInterrupted(ctx); err != nil {
 		return err
 	}
 	for ctx.Err() == nil {
 		if d.Beat != nil {
 			d.Beat()
 		}
-		if err := conn.Ping(ctx); err != nil && ctx.Err() == nil {
+		pctx, cancel := context.WithTimeout(ctx, lockPing)
+		err := conn.Ping(pctx)
+		cancel()
+		if err != nil && ctx.Err() == nil {
 			return diag.Stage("owner_lock_lost", err) // сеанс с блокировкой оборвался — выходим, Docker перезапустит
 		}
 		worked, err := d.RunOnce(ctx)
@@ -116,8 +147,53 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 	return nil
 }
 
+// Ожидание и проверка блокировки владельца. lockPoll — var для теста.
+var lockPoll = 5 * time.Second
+
+const lockPing = 5 * time.Second
+
+// lockConnConfig — соединение блокировки с keepalive в обе стороны. Обрыв сети без FIN: клиент узнаёт по
+// Ping с таймаутом, а сервер закрывает осиротевший сеанс (и снимает блокировку) примерно за минуту, а не за
+// системные ~2 ч TCP keepalive, на которые иначе встал бы outbox нового процесса.
+func lockConnConfig(base *pgx.ConnConfig) *pgx.ConnConfig {
+	cfg := base.Copy()
+	if cfg.RuntimeParams == nil {
+		cfg.RuntimeParams = map[string]string{}
+	}
+	for k, v := range map[string]string{"tcp_keepalives_idle": "30", "tcp_keepalives_interval": "10",
+		"tcp_keepalives_count": "3", "tcp_user_timeout": "60000"} {
+		cfg.RuntimeParams[k] = v
+	}
+	dialer := &net.Dialer{Timeout: 30 * time.Second,
+		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 30 * time.Second, Interval: 10 * time.Second, Count: 3}}
+	cfg.DialFunc = dialer.DialContext
+	return cfg
+}
+
 // reviewInterrupted отправляет на разбор записи журнала в sending: их POST прервал прошлый процесс.
+// Попытка моложе opTimeout может ещё идти у прежнего владельца, потерявшего сеанс блокировки (обрыв только
+// этого соединения): её ждём, пока она не закончится или не выйдет её срок, — иначе успешный ответ прежнего
+// нельзя было бы записать.
 func (d *Dispatcher) reviewInterrupted(ctx context.Context) error {
+	for {
+		var young bool
+		if err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM bonus_accrual_log WHERE payload->>'state' = 'sending'
+			AND (payload->>'attempt_started_at')::timestamptz > now() - make_interval(secs => $1))`,
+			opTimeout.Seconds()).Scan(&young); err != nil {
+			return err
+		}
+		if !young {
+			break
+		}
+		if d.Beat != nil {
+			d.Beat()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(lockPoll):
+		}
+	}
 	tag, err := d.Pool.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'needs_review', updated_at = now(),
 		payload = payload || '{"state":"needs_review"}' WHERE payload->>'state' = 'sending'`)
 	if err != nil {
@@ -274,20 +350,21 @@ func (d *Dispatcher) fenced(ctx context.Context, c claim, fn func(tx pgx.Tx, pay
 }
 
 // complete — побочные записи и закрытие задачи одной транзакцией под захватом; payload nil — не менять.
+// side может менять payload: он кодируется после неё.
 func (d *Dispatcher) complete(ctx context.Context, c claim, payload map[string]any, side func(tx pgx.Tx) error) error {
-	var enc any
-	if payload != nil {
-		b, err := json.Marshal(payload)
-		if err != nil {
-			return diag.Safef("payload encode failed")
-		}
-		enc = string(b)
-	}
 	return d.fenced(ctx, c, func(tx pgx.Tx, _ map[string]any) error {
 		if side != nil {
 			if err := side(tx); err != nil {
 				return err
 			}
+		}
+		var enc any
+		if payload != nil {
+			b, err := json.Marshal(payload)
+			if err != nil {
+				return diag.Safef("payload encode failed")
+			}
+			enc = string(b)
 		}
 		_, err := tx.Exec(ctx, `UPDATE external_call_outbox SET status = 'done', locked_at = NULL, locked_by = NULL,
 			last_error = NULL, next_retry_at = NULL, processed_at = now(), updated_at = now(), payload = coalesce($2::jsonb, payload)
@@ -296,8 +373,8 @@ func (d *Dispatcher) complete(ctx context.Context, c claim, payload map[string]a
 	})
 }
 
-func (d *Dispatcher) finish(ctx context.Context, c claim, payload map[string]any) error {
-	return d.complete(ctx, c, payload, nil)
+func (d *Dispatcher) finish(ctx context.Context, c claim) error {
+	return d.complete(ctx, c, nil, nil)
 }
 
 // saveProgress сохраняет флаги шагов в payload задачи: повтор продолжает с несделанного шага.

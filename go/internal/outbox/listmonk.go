@@ -28,7 +28,7 @@ func (d *Dispatcher) listmonkUpsert(ctx context.Context, c claim) error {
 		if err != nil {
 			return err
 		}
-		return d.finish(ctx, c, nil)
+		return d.finish(ctx, c)
 	}
 	email := strings.ToLower(strings.TrimSpace(payloadString(c.Payload, "email")))
 	attribs, _ := c.Payload["attributes"].(map[string]any)
@@ -160,7 +160,7 @@ func (d *Dispatcher) listmonkUpsert(ctx context.Context, c claim) error {
 			return err
 		}
 	}
-	return d.finish(ctx, c, nil)
+	return d.finish(ctx, c)
 }
 
 // holdClaim в транзакции tx блокирует users, строку задачи по токену захвата и (id != 0) подписчика и
@@ -238,7 +238,7 @@ func (d *Dispatcher) listmonkDelete(ctx context.Context, c claim) error {
 			return err
 		}
 	}
-	return d.finish(ctx, c, nil)
+	return d.finish(ctx, c)
 }
 
 // payloadIntList — _payload_int_list: целые JSON-числа и строки из цифр, прочее пропускается.

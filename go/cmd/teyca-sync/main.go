@@ -109,6 +109,14 @@ func run(args []string, addr string) error {
 		return tool(ctx, pool)
 	}
 
+	old := oldb.New(cfg.ExportDBURL)
+	defer old.Close()
+	// Закрепление записей старой БД за прежними слияниями — до приёма событий: без него перенос по такой
+	// записи мог бы уйти новой карте. Один раз на базу, ошибка — выход, как у миграций.
+	if err := inbox.BackfillLegacyClaims(ctx, pool, old); err != nil {
+		return diag.Stage("legacy_claims", err)
+	}
+
 	// Пороги молчания: самый долгий прогон цикла плюс пауза между прогонами.
 	beats := watch.New()
 	// Маршруты и порт — до запуска воркеров: при ошибке события не обрабатываются без HTTP.
@@ -132,8 +140,6 @@ func run(args []string, addr string) error {
 		_ = ln.Close()
 		return diag.Safef("listen service %s: %w", cfg.ServiceAddr, err)
 	}
-	old := oldb.New(cfg.ExportDBURL)
-	defer old.Close()
 	worker := &inbox.Worker{
 		H:           &inbox.Handler{Pool: pool, OldDB: old, MX: inbox.NewMXChecker(), ListIDs: cfg.ListmonkListIDs},
 		Concurrency: cfg.InboxConcurrency,
@@ -150,6 +156,10 @@ func run(args []string, addr string) error {
 			HTTP: tlsClient(cfg.ListmonkTimeout)},
 		ConsentBonus: cfg.ConsentBonus,
 		Beat:         beats.Add("outbox", 10*time.Minute),
+		OldDB:        old,
+		EventPhone: func(ctx context.Context, sourceEventID string, userID int64) (string, error) {
+			return inbox.EventPhone(ctx, pool, sourceEventID, userID)
+		},
 	}
 	syncer := &lmsync.Runner{Pool: pool, Listmonk: dispatcher.Listmonk, ListIDs: cfg.ListmonkListIDs, BatchSize: cfg.SyncBatchSize}
 	wctx, stopWorkers := context.WithCancel(ctx)

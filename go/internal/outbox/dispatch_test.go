@@ -126,6 +126,32 @@ func (c *fakeClock) Advance(d time.Duration) {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
+	pool, _ := tempDB(t)
+	ctx := context.Background()
+	if err := db.Migrate(ctx, stdlib.OpenDBFromPool(pool)); err != nil {
+		t.Fatal(err)
+	}
+	s := &stub{card: `{"summ":0,"summ_all":0,"visits":0,"visits_all":0}`}
+	srv := httptest.NewServer(s)
+	t.Cleanup(srv.Close)
+	lm := &lmStub{subs: map[int64]string{}, next: 500}
+	lsrv := httptest.NewServer(lm)
+	t.Cleanup(lsrv.Close)
+	clk := &fakeClock{t: time.Now()}
+	e := &env{t: t, pool: pool, s: s, lm: lm, clk: clk, d: &Dispatcher{
+		Pool:         pool,
+		Teyca:        &teyca.Client{BaseURL: srv.URL, Token: "tok", APIKey: "key", HTTP: &http.Client{Timeout: 5 * time.Second}},
+		Budget:       &teyca.Budget{Pool: pool, Limits: teyca.Limits{100, 100, 100, 100}, Clock: clk.Now},
+		Listmonk:     &listmonk.Client{BaseURL: lsrv.URL, User: "u", Password: "p", HTTP: &http.Client{Timeout: 5 * time.Second}},
+		ConsentBonus: "100.0",
+	}}
+	e.exec(`INSERT INTO users (user_id, phone, created_at, updated_at, version) VALUES (1, '89001234567', now(), now(), 1)`)
+	return e
+}
+
+// tempDB — пустая база на сервере TEST_DATABASE_URL, удаляется после теста.
+func tempDB(t *testing.T) (*pgxpool.Pool, string) {
+	t.Helper()
 	admin := os.Getenv("TEST_DATABASE_URL")
 	if admin == "" {
 		t.Skip("TEST_DATABASE_URL not set")
@@ -150,25 +176,7 @@ func newEnv(t *testing.T) *env {
 		pool.Close()
 		_, _ = ap.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)")
 	})
-	if err := db.Migrate(ctx, stdlib.OpenDBFromPool(pool)); err != nil {
-		t.Fatal(err)
-	}
-	s := &stub{card: `{"summ":0,"summ_all":0,"visits":0,"visits_all":0}`}
-	srv := httptest.NewServer(s)
-	t.Cleanup(srv.Close)
-	lm := &lmStub{subs: map[int64]string{}, next: 500}
-	lsrv := httptest.NewServer(lm)
-	t.Cleanup(lsrv.Close)
-	clk := &fakeClock{t: time.Now()}
-	e := &env{t: t, pool: pool, s: s, lm: lm, clk: clk, d: &Dispatcher{
-		Pool:         pool,
-		Teyca:        &teyca.Client{BaseURL: srv.URL, Token: "tok", APIKey: "key", HTTP: &http.Client{Timeout: 5 * time.Second}},
-		Budget:       &teyca.Budget{Pool: pool, Limits: teyca.Limits{100, 100, 100, 100}, Clock: clk.Now},
-		Listmonk:     &listmonk.Client{BaseURL: lsrv.URL, User: "u", Password: "p", HTTP: &http.Client{Timeout: 5 * time.Second}},
-		ConsentBonus: "100.0",
-	}}
-	e.exec(`INSERT INTO users (user_id, phone, created_at, updated_at, version) VALUES (1, '89001234567', now(), now(), 1)`)
-	return e
+	return pool, u.String()
 }
 
 // waitLockWait ждёт, пока какой-нибудь сеанс тестовой БД не встанет в ожидание блокировки строки.
@@ -863,20 +871,6 @@ func TestBudgetWindowPassedWhileWaitingForLock(t *testing.T) {
 	}
 	if e.s.find("PUT", "visits").body != `{"visits":4}` || e.s.count("PUT", "") != 2 || e.val(`SELECT status FROM external_call_outbox`) != "done" {
 		t.Fatalf("calls = %+v", e.s.calls)
-	}
-}
-
-// Задача Python без old_sums: суммы берутся из старой БД со схемой владельца — check_sum прибавляется
-// к summ и summ_all, check_count к visits и visits_all, average_check не переносится (решение владельца).
-// Задача Python без old_sums: источник сумм не записан (телефон карты мог смениться) — сумм нет, разбора нет.
-func TestPythonTaskSkipsSums(t *testing.T) {
-	e := newEnv(t)
-	e.enqueue(OpMergeFinalize, KeyMergeFinalize(1), map[string]any{"bonus_done": false, "key2_done": false,
-		"merge_logged": false, "old_bonus_value": 0, "merge_key2_value": "merge 01.12.2026 10:00"})
-	e.runOnce()
-	if e.s.count("PUT", "summ") != 0 || e.val(`SELECT count(*) FROM bonus_accrual_log`) != int64(0) ||
-		e.val(`SELECT count(*) FROM merge_log WHERE user_id = 1`) != int64(1) {
-		t.Fatalf("PUT sums = %d, journal = %v", e.s.count("PUT", "summ"), e.val(`SELECT count(*) FROM bonus_accrual_log`))
 	}
 }
 

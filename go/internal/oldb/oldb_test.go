@@ -138,3 +138,23 @@ func TestOwnerSchema(t *testing.T) {
 		t.Fatalf("all-NULL row: %+v %v", d, err)
 	}
 }
+
+// Ключ переноса — уникальная колонка ID: повторяющийся user_id не годится, берётся id; повторяется и он —
+// ID нет, перенос только через разбор.
+func TestIDColumnMustBeUnique(t *testing.T) {
+	r := oldDB(t, "user_id bigint, phone text, balance bigint",
+		"INSERT INTO users (user_id, phone, balance) VALUES (5, '89001110001', 10000), (5, '89001110002', 20000)")
+	d, err := r.Get(context.Background(), ptr("89001110002"))
+	if err != nil || d == nil || d.ID != "2" {
+		t.Fatalf("Get = %+v, %v", d, err)
+	}
+	r = oldDB(t, "user_id bigint, phone text, balance bigint",
+		"INSERT INTO users (user_id, phone, balance) VALUES (5, '89001110001', 10000), (5, '89001110002', 20000)",
+		"UPDATE users SET id = 1")
+	if d, err := r.Get(context.Background(), ptr("89001110002")); err != nil || d == nil || !d.Ambiguous {
+		t.Fatalf("no unique id: Get = %+v, %v", d, err)
+	}
+	if ok, err := r.Ready(context.Background()); err != nil || ok {
+		t.Fatalf("Ready = %v, %v", ok, err)
+	}
+}
