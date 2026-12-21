@@ -264,15 +264,16 @@ func Health(ctx context.Context, pool *pgxpool.Pool, maxAge time.Duration) (map[
 
 // Причины ручного разбора переноса истории старой БД (MergeReview).
 const (
-	ReviewAmbiguous    = "old_db_ambiguous"       // по телефону несколько записей с историей или запись без ID
-	ReviewClaimed      = "old_db_claimed"         // запись уже перенесена на другую карту
-	ReviewPhoneChanged = "phone_changed"          // у карты сменился телефон: история могла стать чужой
-	ReviewPhoneMerged  = "phone_merged_elsewhere" // другая карта с тем же телефоном уже слита (до привязки к ID)
+	ReviewAmbiguous    = "old_db_ambiguous" // по телефону несколько записей с историей, больше maxMatches или без ID
+	ReviewClaimed      = "old_db_claimed"   // запись уже перенесена (или на разборе) у другой карты
+	ReviewPhoneChanged = "phone_changed"    // у карты сменился телефон: история могла стать чужой
+	ReviewCardHeld     = "card_on_review"   // у карты уже есть разбор переноса: автоматически не переносим
 )
 
 // MergeReview ставит перенос истории старой БД на ручной разбор вместо начисления: строка журнала
-// needs_review (/health красный). Ключ — карта и запись старой БД: повторные события строку не множат,
-// закрытая вручную строка не открывается заново.
+// needs_review (/health красный). Ключ — карта и запись старой БД: повторные события строку не множат.
+// Строка разбора — окончательное решение: пока она есть (в любом состоянии), автоматического переноса
+// этой записи (любой карте) и этой карте (любой записи) нет; снять — только удалить строку (README).
 func MergeReview(ctx context.Context, q interface {
 	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
 }, userID int64, oldID, why string, details map[string]any) error {
@@ -297,13 +298,36 @@ func MergeReview(ctx context.Context, q interface {
 	return err
 }
 
-// MergeClaimedByOther — запись старой БД oldID уже привязана к другой карте: задачей слияния или строкой журнала.
-func MergeClaimedByOther(ctx context.Context, q interface {
+type queryer interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
-}, userID int64, oldID string) (bool, error) {
+}
+
+// KeyMergeClaim — закрепление записи старой БД за картой, слитой до привязки к ID (Python, прежний Go).
+func KeyMergeClaim(oldID string) string { return "merge_claim:old:" + oldID }
+
+// MergeClaimedByOther — запись старой БД oldID занята другой картой: задачей слияния (освобождённая без денег —
+// не в счёт), журналом, закреплением прежних слияний или строкой разбора, по которой оператор мог начислить
+// вручную (кроме old_db_claimed: такая карта записи не получала, владелец — другая).
+func MergeClaimedByOther(ctx context.Context, q queryer, userID int64, oldID string) (bool, error) {
 	var other bool
-	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM external_call_outbox WHERE dedupe_key = $2 AND user_id <> $1)
-		OR EXISTS(SELECT 1 FROM bonus_accrual_log WHERE idempotency_key IN ($3, $4) AND user_id <> $1)`,
-		userID, KeyMergeFinalizeOld(oldID), "merge:old:"+oldID, "merge_sums:old:"+oldID).Scan(&other)
+	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM external_call_outbox WHERE dedupe_key = $2 AND user_id <> $1
+			AND coalesce(payload->>'released', '') <> 'true')
+		OR EXISTS(SELECT 1 FROM bonus_accrual_log WHERE idempotency_key IN ($3, $4, $5) AND user_id <> $1)
+		OR EXISTS(SELECT 1 FROM bonus_accrual_log WHERE idempotency_key LIKE 'merge\_review:%' AND payload->>'old_id' = $6
+			AND user_id <> $1 AND payload->>'why' <> 'old_db_claimed')`,
+		userID, KeyMergeFinalizeOld(oldID), "merge:old:"+oldID, "merge_sums:old:"+oldID, KeyMergeClaim(oldID), oldID).Scan(&other)
 	return other, err
+}
+
+// mergeReviewed — у карты есть строка разбора по записи oldID ("" — по любой записи).
+func mergeReviewed(ctx context.Context, q queryer, userID int64, oldID string) (bool, error) {
+	var held bool
+	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM bonus_accrual_log WHERE idempotency_key LIKE 'merge\_review:' || $1::bigint || ':%'
+		AND ($2 = '' OR payload->>'old_id' = $2))`, userID, oldID).Scan(&held)
+	return held, err
+}
+
+// MergeHeld — у карты есть разбор переноса: следующие события не ставят перенос автоматически (разбор липкий).
+func MergeHeld(ctx context.Context, q queryer, userID int64) (bool, error) {
+	return mergeReviewed(ctx, q, userID, "")
 }

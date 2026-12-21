@@ -134,6 +134,16 @@ func Load() (Config, error) {
 	if len(c.AuthToken) < minTokenLen {
 		return Config{}, fmt.Errorf("WEBHOOK_AUTH_TOKEN: must be at least %d characters (e.g. openssl rand -hex 32)", minTokenLen)
 	}
+	// Адрес публикации публичного порта на хосте (compose): LAN-IP, на который ходит reverse proxy.
+	// Обязателен и конкретен: 0.0.0.0 открыл бы webhook без TLS всему, что видит хост.
+	if err := checkBind(os.Getenv("TEYCA_SYNC_HTTP_BIND")); err != nil {
+		return Config{}, fmt.Errorf("TEYCA_SYNC_HTTP_BIND: %w", err)
+	}
+	if v := os.Getenv("TEYCA_SYNC_SERVICE_BIND"); v != "" { // compose.monitor.yaml: публикация служебного порта
+		if err := checkBind(v); err != nil {
+			return Config{}, fmt.Errorf("TEYCA_SYNC_SERVICE_BIND: %w", err)
+		}
+	}
 	// Как parse_list_ids: нечисловые куски молча пропускаются.
 	for _, part := range strings.Split(os.Getenv("LISTMONK_LIST_IDS"), ",") {
 		if id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil {
@@ -149,6 +159,19 @@ const minTokenLen = 32
 // ServiceAddr — адрес служебного порта (SERVICE_ADDR). По умолчанию loopback внутри контейнера: его видит
 // только healthcheck контейнера; для Uptime Kuma — 0.0.0.0:8001 и публикация на LAN-IP (README).
 func ServiceAddr() string { return env("SERVICE_ADDR", "127.0.0.1:8001") }
+
+// checkBind — IP:port хоста для публичного порта: обязателен, IP конкретный (не 0.0.0.0 и не ::).
+func checkBind(v string) error {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(v))
+	ip := net.ParseIP(host)
+	if err != nil || port == "" || ip == nil {
+		return errors.New("required: LAN-IP:port of this host, e.g. 192.168.1.10:8000")
+	}
+	if ip.IsUnspecified() {
+		return errors.New("0.0.0.0 and :: are not allowed: set the LAN-IP the reverse proxy connects to")
+	}
+	return nil
+}
 
 // checkURL — адрес внешнего API: только https://. http:// — лишь loopback, имя сервиса той же Docker-сети
 // (одно слово без точек) или host.docker.internal (заглушка Teyca в compose.dev.yaml): трафик не выходит

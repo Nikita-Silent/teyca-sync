@@ -44,6 +44,7 @@ func TestServeBusyPortStartsNoWorkers(t *testing.T) {
 	t.Setenv("TEYCA_TOKEN", "tok")
 	t.Setenv("TEYCA_API_KEY", "key")
 	t.Setenv("WEBHOOK_AUTH_TOKEN", "0123456789abcdef0123456789abcdef")
+	t.Setenv("TEYCA_SYNC_HTTP_BIND", "127.0.0.1:8000")
 	t.Setenv("WEBHOOK", "/a//b")
 	t.Setenv("EXPORT_DB_URL", "postgresql://u:p@h:notaport/db")
 	if err := run([]string{"serve"}, "127.0.0.1:0"); err == nil || !strings.Contains(err.Error(), "EXPORT_DB_URL") {

@@ -16,7 +16,6 @@ import (
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/listmonk"
-	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/pynum"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/teyca"
 )
@@ -44,12 +43,14 @@ var opTimeout = 2 * time.Minute
 // errClaimLost — токен захвата сменился (enqueue_latest, reaper): результат не пишем, вызовов не делаем (Н2).
 var errClaimLost = errors.New("outbox claim lost")
 
+// ownerLock — ключ pg_advisory_lock владельца цикла outbox.
+const ownerLock = 0x7465796361_01 // "teyca" + 01
+
 // Dispatcher — один последовательный цикл outbox (Н2).
 type Dispatcher struct {
 	Pool     *pgxpool.Pool
 	Teyca    *teyca.Client
 	Budget   *teyca.Budget
-	OldDB    *oldb.Repo
 	Listmonk *listmonk.Client
 	// ConsentBonus — CONSENT_BONUS_AMOUNT, строкой как str(Decimal) в Python.
 	ConsentBonus string
@@ -71,12 +72,34 @@ type claim struct {
 // Run работает до отмены ctx. Записи журнала в sending остались от прерванного процесса —
 // исход их POST неизвестен, поэтому они уходят на разбор (Н1).
 func (d *Dispatcher) Run(ctx context.Context) error {
+	// Один цикл outbox на базу (Н2): при перекрывающемся деплое новый процесс ждёт, пока прежний не выйдет,
+	// иначе reviewInterrupted отправил бы на разбор живые попытки прежнего. Блокировка сессионная, на отдельном
+	// соединении вне пула (пул не теряет соединение): закрыли соединение — блокировка снята.
+	conn, err := pgx.ConnectConfig(ctx, d.Pool.Config().ConnConfig.Copy())
+	if err != nil {
+		return err
+	}
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markTimeout)
+		defer cancel()
+		_ = conn.Close(cctx)
+	}()
+	slog.Info("outbox_owner_lock_waiting")
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, ownerLock); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
 	if err := d.reviewInterrupted(ctx); err != nil {
 		return err
 	}
 	for ctx.Err() == nil {
 		if d.Beat != nil {
 			d.Beat()
+		}
+		if err := conn.Ping(ctx); err != nil && ctx.Err() == nil {
+			return diag.Stage("owner_lock_lost", err) // сеанс с блокировкой оборвался — выходим, Docker перезапустит
 		}
 		worked, err := d.RunOnce(ctx)
 		if err != nil && ctx.Err() == nil {

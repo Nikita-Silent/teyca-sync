@@ -71,6 +71,21 @@ func EnqueueOnce(ctx context.Context, tx pgx.Tx, t Task) (bool, error) {
 	return tag.RowsAffected() > 0, err
 }
 
+// Rearm занимает заново задачу, закрытую без денежных шагов (payload.released): новый получатель и payload,
+// pending. false — задача не освобождена. Условие на released в UPDATE: из двух претендентов занимает один.
+func Rearm(ctx context.Context, tx pgx.Tx, t Task) (bool, error) {
+	payload, err := encode(t)
+	if err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE external_call_outbox SET user_id = $2, status = 'pending', payload = $3, attempts = 0,
+		next_retry_at = NULL, locked_at = NULL, locked_by = NULL, last_error = NULL, trace_id = $4, source_event_id = $5,
+		queue_name = $6, processed_at = NULL, created_at = now(), updated_at = now()
+		WHERE dedupe_key = $1 AND status = 'done' AND payload->>'released' = 'true'`,
+		t.DedupeKey, t.UserID, payload, t.TraceID, t.SourceEvent, t.QueueName)
+	return tag.RowsAffected() > 0, err
+}
+
 // encode сериализует payload сам: ошибка pgx при кодировании включила бы значения (email) в текст.
 func encode(t Task) (string, error) {
 	b, err := json.Marshal(t.Payload)

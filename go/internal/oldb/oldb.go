@@ -114,20 +114,15 @@ func (r *Repo) Get(ctx context.Context, phone *string) (*Data, error) {
 		return nil, nil
 	}
 	sort.Strings(selected)
-	idCol := ""
-	for _, c := range idColumns {
-		if cols[c] {
-			idCol = c
-			break
-		}
+	idCol := r.idColumn(cols)
+	idExpr := "NULL::text"
+	if idCol != "" {
+		idExpr = idCol + "::text"
 	}
-	if idCol == "" {
-		return nil, nil // без ID запись не привязать; об этом пишет columns при загрузке
-	}
-	// Имена колонок — только из белого списка aliases и idColumns. Совпадений по телефону может быть
-	// несколько: берётся до maxMatches, однозначность проверяется ниже.
-	q := "SELECT " + strings.Join(selected, ", ") + ", " + idCol + "::text AS " + idAlias +
-		" FROM users WHERE RIGHT(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = $1 LIMIT " + strconv.Itoa(maxMatches)
+	// Имена колонок — только из белого списка aliases и idColumns. Совпадений по телефону может быть несколько:
+	// берётся maxMatches+1 в стабильном порядке; больше maxMatches — однозначности не проверить, только разбор.
+	q := "SELECT " + strings.Join(selected, ", ") + ", " + idExpr + " AS " + idAlias + " FROM users WHERE " + phoneExpr +
+		" = $1 ORDER BY " + idExpr + " LIMIT " + strconv.Itoa(maxMatches+1)
 	rows, err := r.pool.Query(ctx, q, last10)
 	if err != nil {
 		return nil, fmt.Errorf("old db query: %w", err)
@@ -135,6 +130,9 @@ func (r *Repo) Get(ctx context.Context, phone *string) (*Data, error) {
 	found, err := pgx.CollectRows(rows, pgx.RowToMap)
 	if err != nil {
 		return nil, fmt.Errorf("old db query: %w", err)
+	}
+	if len(found) > maxMatches {
+		return &Data{Ambiguous: true}, nil
 	}
 	var withData []*Data
 	for _, row := range found {
@@ -151,11 +149,57 @@ func (r *Repo) Get(ctx context.Context, phone *string) (*Data, error) {
 		return &Data{}, nil // история пустая: HasMergeData false, переноса не будет
 	case len(withData) == 0:
 		return nil, nil
-	case len(withData) > 1 || withData[0].ID == "":
+	case len(withData) > 1 || withData[0].ID == "": // без ID запись не привязать — разбор, а не тихий пропуск
 		return &Data{Ambiguous: true}, nil
 	}
 	return withData[0], nil
 }
+
+// IDs — ID записей старой БД по последним 10 цифрам телефонов: last10 → ID. Для закрепления записей,
+// перенесённых до привязки к ID. Без колонки ID — пусто.
+func (r *Repo) IDs(ctx context.Context, phones []string) (map[string][]string, error) {
+	out := map[string][]string{}
+	if r.url == "" || len(phones) == 0 {
+		return out, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cols, err := r.columns(ctx)
+	if err != nil {
+		return nil, err
+	}
+	idCol := r.idColumn(cols)
+	if idCol == "" || !cols["phone"] {
+		return out, nil
+	}
+	rows, err := r.pool.Query(ctx, "SELECT "+phoneExpr+", "+idCol+"::text FROM users WHERE "+idCol+" IS NOT NULL AND "+
+		phoneExpr+" = ANY($1)", phones)
+	if err != nil {
+		return nil, fmt.Errorf("old db ids: %w", err)
+	}
+	var last10, id string
+	if _, err := pgx.ForEachRow(rows, []any{&last10, &id}, func() error {
+		if len(id) > maxIDLen { // Get считает такую запись неоднозначной: переноса по ней не будет
+			return nil
+		}
+		out[last10] = append(out[last10], id)
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("old db ids: %w", err)
+	}
+	return out, nil
+}
+
+func (r *Repo) idColumn(cols map[string]bool) string {
+	for _, c := range idColumns {
+		if cols[c] {
+			return c
+		}
+	}
+	return ""
+}
+
+const phoneExpr = "RIGHT(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10)"
 
 // idColumns — колонки неизменяемого ID записи старой БД по приоритету; idAlias — его имя в выборке.
 var idColumns = []string{"user_id", "id"}
@@ -163,6 +207,7 @@ var idColumns = []string{"user_id", "id"}
 const (
 	idAlias    = "old_record_id__"
 	maxMatches = 10
+	maxIDLen   = 64 // длиннее не помещается в ключ журнала (varchar(128)) — такая запись считается без ID
 )
 
 // parse разбирает строку старой БД в Data.
@@ -176,7 +221,7 @@ func parse(row map[string]any) (*Data, error) {
 		return nil
 	}
 	d := &Data{}
-	if id, ok := row[idAlias].(string); ok {
+	if id, ok := row[idAlias].(string); ok && len(id) <= maxIDLen {
 		d.ID = id
 	}
 	for _, f := range []struct {
@@ -263,7 +308,7 @@ func (r *Repo) columns(ctx context.Context) (map[string]bool, error) {
 	}
 	slog.Info("old_db_columns_loaded", "count", len(names))
 	if !r.cols[idColumns[0]] && !r.cols[idColumns[1]] {
-		slog.Error("old_db_no_id_column", "want", idColumns) // перенос истории выключен: не к чему привязать
+		slog.Error("old_db_no_id_column", "want", idColumns) // переносы уходят на разбор: не к чему привязать
 	}
 	return r.cols, nil
 }

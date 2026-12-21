@@ -39,11 +39,12 @@ type Options struct {
 }
 
 // Лимиты публичного порта: maxInflight — webhook, читающих тело одновременно (память: по MaxBodyBytes
-// на каждый); inflightWait — сколько запрос ждёт места, затем 503; maxEventID — длина X-Event-Id и X-Trace-Id.
+// на каждый); inflightWait — сколько запрос ждёт места, затем 503; maxEventID — длина X-Event-Id и X-Trace-Id
+// (колонки source_event_id и trace_id в inbox и outbox — varchar(64)).
 const (
 	maxInflight  = 32
 	inflightWait = 5 * time.Second
-	maxEventID   = 128
+	maxEventID   = 64
 )
 
 // healthTTL — сколько служебные проверки отдают прошлый результат: опрос любой частоты делает не больше

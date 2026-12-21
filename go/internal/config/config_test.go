@@ -110,6 +110,25 @@ func required(t *testing.T) {
 	t.Setenv("TEYCA_TOKEN", "tok")
 	t.Setenv("TEYCA_API_KEY", "key")
 	t.Setenv("WEBHOOK_AUTH_TOKEN", token)
+	t.Setenv("TEYCA_SYNC_HTTP_BIND", "192.168.1.10:8000")
+}
+
+// Публичный порт публикуется на конкретный IP хоста: пусто и 0.0.0.0 — ошибка старта.
+func TestHTTPBindRequired(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	required(t)
+	for in, ok := range map[string]bool{"192.168.1.10:8000": true, "127.0.0.1:8000": true, "[fd00::5]:8000": true,
+		"": false, "0.0.0.0:8000": false, "[::]:8000": false, ":8000": false, "host.lan:8000": false, "192.168.1.10": false} {
+		t.Setenv("TEYCA_SYNC_HTTP_BIND", in)
+		if _, err := Load(); (err == nil) != ok {
+			t.Errorf("%q: err = %v, want ok=%v", in, err, ok)
+		}
+	}
+	t.Setenv("TEYCA_SYNC_HTTP_BIND", "192.168.1.10:8000")
+	t.Setenv("TEYCA_SYNC_SERVICE_BIND", "0.0.0.0:8001")
+	if _, err := Load(); err == nil || !strings.HasPrefix(err.Error(), "TEYCA_SYNC_SERVICE_BIND") {
+		t.Fatalf("service bind 0.0.0.0: %v", err)
+	}
 }
 
 const token = "0123456789abcdef0123456789abcdef"

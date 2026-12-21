@@ -19,7 +19,6 @@ import (
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/db"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/handover"
-	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/outbox"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/teyca"
 )
@@ -245,7 +244,7 @@ func TestDispatcherAfterTakeover(t *testing.T) {
 		_, _ = io.WriteString(w, `{}`)
 	}))
 	defer srv.Close()
-	d := &outbox.Dispatcher{Pool: e.pool, OldDB: oldb.New(""),
+	d := &outbox.Dispatcher{Pool: e.pool,
 		Teyca:  &teyca.Client{BaseURL: srv.URL, Token: "t", HTTP: &http.Client{Timeout: 5 * time.Second}},
 		Budget: &teyca.Budget{Pool: e.pool, Limits: teyca.Limits{100, 100, 100, 100}}}
 	for i := 0; i < 20; i++ { // до пустой очереди

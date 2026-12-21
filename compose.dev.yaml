@@ -33,6 +33,7 @@ services:
       DATABASE_URL: postgres://teyca:teyca@postgres:5432/teyca?sslmode=disable
       EXPORT_DB_URL: ${EXPORT_DB_URL:-}
       SERVICE_ADDR: 0.0.0.0:8001
+      TEYCA_SYNC_HTTP_BIND: 127.0.0.1:8000
       WEBHOOK_AUTH_TOKEN: ${WEBHOOK_AUTH_TOKEN:-dev-token-dev-token-dev-token-dev}
       # по умолчанию — заглушка (docs/specs/replay/stub.go), не настоящий Teyca
       TEYCA_BASE_URL: ${TEYCA_BASE_URL:-http://host.docker.internal:18091}

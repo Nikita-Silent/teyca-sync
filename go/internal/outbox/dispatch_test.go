@@ -22,7 +22,6 @@ import (
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/db"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/listmonk"
-	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/teyca"
 )
 
@@ -165,7 +164,6 @@ func newEnv(t *testing.T) *env {
 		Pool:         pool,
 		Teyca:        &teyca.Client{BaseURL: srv.URL, Token: "tok", APIKey: "key", HTTP: &http.Client{Timeout: 5 * time.Second}},
 		Budget:       &teyca.Budget{Pool: pool, Limits: teyca.Limits{100, 100, 100, 100}, Clock: clk.Now},
-		OldDB:        oldb.New(""),
 		Listmonk:     &listmonk.Client{BaseURL: lsrv.URL, User: "u", Password: "p", HTTP: &http.Client{Timeout: 5 * time.Second}},
 		ConsentBonus: "100.0",
 	}}
@@ -870,31 +868,15 @@ func TestBudgetWindowPassedWhileWaitingForLock(t *testing.T) {
 
 // Задача Python без old_sums: суммы берутся из старой БД со схемой владельца — check_sum прибавляется
 // к summ и summ_all, check_count к visits и visits_all, average_check не переносится (решение владельца).
-func TestPythonTaskSumsFromOwnerOldDB(t *testing.T) {
+// Задача Python без old_sums: источник сумм не записан (телефон карты мог смениться) — сумм нет, разбора нет.
+func TestPythonTaskSkipsSums(t *testing.T) {
 	e := newEnv(t)
-	ctx := context.Background()
-	u, _ := url.Parse(os.Getenv("TEST_DATABASE_URL"))
-	name := fmt.Sprintf("old_%d", time.Now().UnixNano())
-	e.exec("CREATE DATABASE " + name)
-	t.Cleanup(func() { _, _ = e.pool.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)") })
-	u.Path = "/" + name
-	old, err := pgxpool.New(ctx, u.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer old.Close()
-	if _, err := old.Exec(ctx, `CREATE TABLE users (phone varchar, average_check integer, balance integer, check_count integer,
-		check_sum integer, user_id serial); INSERT INTO users VALUES ('+7 (900) 123-45-67', 450, 0, 7, 3150)`); err != nil {
-		t.Fatal(err)
-	}
-	e.d.OldDB = oldb.New(u.String())
-	t.Cleanup(e.d.OldDB.Close)
-	e.s.card = `{"pass":{"summ":100,"summ_all":200,"visits":2,"visits_all":5}}`
 	e.enqueue(OpMergeFinalize, KeyMergeFinalize(1), map[string]any{"bonus_done": false, "key2_done": false,
 		"merge_logged": false, "old_bonus_value": 0, "merge_key2_value": "merge 01.12.2026 10:00"})
 	e.runOnce()
-	if put := e.s.find("PUT", "summ"); put.body != `{"summ":3250,"summ_all":3350,"visits":9,"visits_all":12}` {
-		t.Fatalf("PUT = %+v", put)
+	if e.s.count("PUT", "summ") != 0 || e.val(`SELECT count(*) FROM bonus_accrual_log`) != int64(0) ||
+		e.val(`SELECT count(*) FROM merge_log WHERE user_id = 1`) != int64(1) {
+		t.Fatalf("PUT sums = %d, journal = %v", e.s.count("PUT", "summ"), e.val(`SELECT count(*) FROM bonus_accrual_log`))
 	}
 }
 
@@ -964,5 +946,54 @@ func TestMergeJournalKeyedByOldRecord(t *testing.T) {
 	e.runOnce()
 	if e.s.count("POST", "") != 1 || e.state("merge_review:2:501") != "needs_review" {
 		t.Fatalf("claimed record: posts = %d, review = %q", e.s.count("POST", ""), e.state("merge_review:2:501"))
+	}
+}
+
+// Задача по записи старой БД, закрытая без денежных шагов (карты нет), освобождает запись; с начатым
+// денежным шагом — нет.
+func TestMergeReleasedWithoutMoney(t *testing.T) {
+	e := newEnv(t)
+	e.enqueue(OpMergeFinalize, KeyMergeFinalizeOld("501"), map[string]any{"old_id": "501", "old_bonus_value": 100})
+	e.enqueue(OpMergeFinalize, KeyMergeFinalizeOld("502"), map[string]any{"old_id": "502", "old_bonus_value": 100})
+	e.exec(`DELETE FROM users; INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
+		VALUES (1, 'merge_old_db', 'merge:old:502', 'done', '{"state":"done"}', now(), now())`)
+	e.runOnce()
+	e.runOnce()
+	if got := e.val(`SELECT string_agg(dedupe_key || '=' || status || ':' || coalesce(payload->>'released', '-'), ',' ORDER BY id)
+		FROM external_call_outbox`); got != "merge-finalize:old:501=done:true,merge-finalize:old:502=done:false" || e.s.count("POST", "") != 0 {
+		t.Fatalf("tasks = %v, posts = %d", got, e.s.count("POST", ""))
+	}
+}
+
+// Второй процесс (перекрывающийся деплой) ждёт блокировку владельца и не трогает попытки первого.
+func TestDispatcherSingleOwner(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	e.exec(`INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
+		VALUES (1, 'merge_old_db', 'merge:old:1', 'sending', '{"state":"sending"}', now(), now())`)
+	conn, err := e.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, ownerLock); err != nil {
+		t.Fatal(err)
+	}
+	rctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := e.d.Run(rctx); err != nil {
+		t.Fatal(err)
+	}
+	if e.state("merge:old:1") != "sending" {
+		t.Fatalf("live attempt of the other owner was touched: %s", e.state("merge:old:1"))
+	}
+	_ = conn.Conn().Close(ctx) // как при выходе процесса: блокировка уходит с сеансом
+	conn.Release()
+	rctx2, cancel2 := context.WithTimeout(ctx, time.Second)
+	defer cancel2()
+	if err := e.d.Run(rctx2); err != nil {
+		t.Fatal(err)
+	}
+	if e.state("merge:old:1") != "needs_review" {
+		t.Fatalf("after owner exit: %s", e.state("merge:old:1"))
 	}
 }

@@ -65,9 +65,9 @@ func TestWebhookStatusCodes(t *testing.T) {
 		{"bad type", "s3", `{"type":"PATCH","pass":{"user_id":1}}`, nil, nil, 422},
 		{"no user_id", "s3", `{"type":"CREATE","pass":{}}`, nil, nil, 422},
 		{"db down", "s3", valid, nil, errors.New("db down"), 500},
-		{"event id 128", "s3", valid, map[string]string{"X-Event-Id": strings.Repeat("e", 128)}, nil, 200},
-		{"event id too long", "s3", valid, map[string]string{"X-Event-Id": strings.Repeat("e", 129)}, nil, 400},
-		{"trace id too long", "s3", valid, map[string]string{"X-Trace-Id": strings.Repeat("e", 129)}, nil, 400},
+		{"event id 64", "s3", valid, map[string]string{"X-Event-Id": strings.Repeat("e", 64)}, nil, 200},
+		{"event id too long", "s3", valid, map[string]string{"X-Event-Id": strings.Repeat("e", 65)}, nil, 400},
+		{"trace id too long", "s3", valid, map[string]string{"X-Trace-Id": strings.Repeat("e", 65)}, nil, 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _ := newServer(tc.token, tc.insertErr)

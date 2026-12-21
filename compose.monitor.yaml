@@ -1,0 +1,11 @@
+# Дополнение к compose.yaml: служебный порт 8001 (/health, /ready, /live) для Uptime Kuma по LAN.
+# Подключить: COMPOSE_FILE=compose.yaml:compose.monitor.yaml (в .env или переменных проекта Arcane) либо
+# docker compose -f compose.yaml -f compose.monitor.yaml up -d. TEYCA_SYNC_SERVICE_BIND — LAN-IP хоста:8001,
+# 0.0.0.0 приложение отвергает; на межсетевом экране — только с адреса Uptime Kuma, на reverse proxy не публиковать.
+services:
+  app:
+    ports:
+      - "${TEYCA_SYNC_SERVICE_BIND:?TEYCA_SYNC_SERVICE_BIND is required: LAN-IP of this host, e.g. 192.168.1.10:8001}:8001"
+    environment:
+      SERVICE_ADDR: 0.0.0.0:8001
+      TEYCA_SYNC_SERVICE_BIND: ${TEYCA_SYNC_SERVICE_BIND:-}

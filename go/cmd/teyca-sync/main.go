@@ -146,7 +146,6 @@ func run(args []string, addr string) error {
 		Pool:   pool,
 		Teyca:  &teyca.Client{BaseURL: cfg.TeycaBaseURL, Token: cfg.TeycaToken, APIKey: cfg.TeycaAPIKey, HTTP: tlsClient(30 * time.Second)},
 		Budget: &teyca.Budget{Pool: pool, Limits: cfg.TeycaLimits},
-		OldDB:  old,
 		Listmonk: &listmonk.Client{BaseURL: cfg.ListmonkURL, User: cfg.ListmonkUser, Password: cfg.ListmonkPassword,
 			HTTP: tlsClient(cfg.ListmonkTimeout)},
 		ConsentBonus: cfg.ConsentBonus,
