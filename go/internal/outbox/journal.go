@@ -5,11 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
@@ -258,4 +260,50 @@ func Health(ctx context.Context, pool *pgxpool.Pool, maxAge time.Duration) (map[
 		return details, diag.Safef("outbox pending too old or failing: %s", strings.Join(stale, ","))
 	}
 	return details, nil
+}
+
+// Причины ручного разбора переноса истории старой БД (MergeReview).
+const (
+	ReviewAmbiguous    = "old_db_ambiguous"       // по телефону несколько записей с историей или запись без ID
+	ReviewClaimed      = "old_db_claimed"         // запись уже перенесена на другую карту
+	ReviewPhoneChanged = "phone_changed"          // у карты сменился телефон: история могла стать чужой
+	ReviewPhoneMerged  = "phone_merged_elsewhere" // другая карта с тем же телефоном уже слита (до привязки к ID)
+)
+
+// MergeReview ставит перенос истории старой БД на ручной разбор вместо начисления: строка журнала
+// needs_review (/health красный). Ключ — карта и запись старой БД: повторные события строку не множат,
+// закрытая вручную строка не открывается заново.
+func MergeReview(ctx context.Context, q interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, userID int64, oldID, why string, details map[string]any) error {
+	if oldID == "" {
+		oldID = "ambiguous"
+	}
+	p := map[string]any{"state": stateNeedsReview, "why": why, "old_id": oldID}
+	for k, v := range details {
+		p[k] = v
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		return diag.Safef("merge review payload encode failed")
+	}
+	tag, err := q.Exec(ctx, `INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, error_text, created_at, updated_at)
+		VALUES ($1, 'merge_old_db', $2, 'needs_review', $3, $4, now(), now())
+		ON CONFLICT ON CONSTRAINT uq_bonus_accrual_idempotency_key DO NOTHING`,
+		userID, fmt.Sprintf("merge_review:%d:%s", userID, oldID), string(b), why)
+	if err == nil && tag.RowsAffected() > 0 {
+		slog.Error("merge_needs_review", "user_id", userID, "old_id", oldID, "reason", why)
+	}
+	return err
+}
+
+// MergeClaimedByOther — запись старой БД oldID уже привязана к другой карте: задачей слияния или строкой журнала.
+func MergeClaimedByOther(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, userID int64, oldID string) (bool, error) {
+	var other bool
+	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM external_call_outbox WHERE dedupe_key = $2 AND user_id <> $1)
+		OR EXISTS(SELECT 1 FROM bonus_accrual_log WHERE idempotency_key IN ($3, $4) AND user_id <> $1)`,
+		userID, KeyMergeFinalizeOld(oldID), "merge:old:"+oldID, "merge_sums:old:"+oldID).Scan(&other)
+	return other, err
 }

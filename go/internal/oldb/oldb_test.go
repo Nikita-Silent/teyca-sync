@@ -35,7 +35,7 @@ func oldDB(t *testing.T, ddl string, rows ...string) *Repo {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range append([]string{"CREATE TABLE users (" + ddl + ")"}, rows...) {
+	for _, q := range append([]string{"CREATE TABLE users (" + ddl + ", id serial)"}, rows...) {
 		if _, err := p.Exec(ctx, q); err != nil {
 			t.Fatal(err)
 		}

@@ -25,6 +25,11 @@ import (
 // Data — история для merge (OldUserData). nil — значения нет (SQL NULL или нечисловая строка).
 // Суммы — точные десятичные строки: numeric переносится без float (В2, Н5).
 type Data struct {
+	// ID — неизменяемый ID записи старой БД (колонка idColumns, текстом): к нему привязан перенос, а не к
+	// получателю. Ambiguous — по телефону больше одной записи с историей или у записи нет ID: переносить
+	// нельзя, только ручной разбор. У такой Data прочие поля пусты.
+	ID                                 string
+	Ambiguous                          bool
 	Bonus                              *float64 // рубли: int(value) // 100
 	Summ, SummAll, SummLast, CheckSumm *json.Number
 	Visits, VisitsAll                  *int64
@@ -84,7 +89,7 @@ func (r *Repo) Get(ctx context.Context, phone *string) (*Data, error) {
 	if r.url == "" {
 		return nil, nil
 	}
-	last10 := phoneLast10(phone)
+	last10 := PhoneLast10(phone)
 	if last10 == "" {
 		return nil, nil // без 10 цифр телефона истории нет — в старую БД не ходим
 	}
@@ -109,20 +114,59 @@ func (r *Repo) Get(ctx context.Context, phone *string) (*Data, error) {
 		return nil, nil
 	}
 	sort.Strings(selected)
-	// Имена колонок — только из белого списка aliases. LIMIT 1 без ORDER BY — как в проде (В6).
-	q := "SELECT " + strings.Join(selected, ", ") +
-		" FROM users WHERE RIGHT(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = $1 LIMIT 1"
+	idCol := ""
+	for _, c := range idColumns {
+		if cols[c] {
+			idCol = c
+			break
+		}
+	}
+	if idCol == "" {
+		return nil, nil // без ID запись не привязать; об этом пишет columns при загрузке
+	}
+	// Имена колонок — только из белого списка aliases и idColumns. Совпадений по телефону может быть
+	// несколько: берётся до maxMatches, однозначность проверяется ниже.
+	q := "SELECT " + strings.Join(selected, ", ") + ", " + idCol + "::text AS " + idAlias +
+		" FROM users WHERE RIGHT(regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = $1 LIMIT " + strconv.Itoa(maxMatches)
 	rows, err := r.pool.Query(ctx, q, last10)
 	if err != nil {
 		return nil, fmt.Errorf("old db query: %w", err)
 	}
-	row, err := pgx.CollectExactlyOneRow(rows, pgx.RowToMap)
-	if err == pgx.ErrNoRows {
-		return nil, nil
-	}
+	found, err := pgx.CollectRows(rows, pgx.RowToMap)
 	if err != nil {
 		return nil, fmt.Errorf("old db query: %w", err)
 	}
+	var withData []*Data
+	for _, row := range found {
+		d, err := parse(row)
+		if err != nil {
+			return nil, err
+		}
+		if d.HasMergeData() { // запись без истории переносить нечего — она не делает выбор неоднозначным
+			withData = append(withData, d)
+		}
+	}
+	switch {
+	case len(withData) == 0 && len(found) > 0:
+		return &Data{}, nil // история пустая: HasMergeData false, переноса не будет
+	case len(withData) == 0:
+		return nil, nil
+	case len(withData) > 1 || withData[0].ID == "":
+		return &Data{Ambiguous: true}, nil
+	}
+	return withData[0], nil
+}
+
+// idColumns — колонки неизменяемого ID записи старой БД по приоритету; idAlias — его имя в выборке.
+var idColumns = []string{"user_id", "id"}
+
+const (
+	idAlias    = "old_record_id__"
+	maxMatches = 10
+)
+
+// parse разбирает строку старой БД в Data.
+func parse(row map[string]any) (*Data, error) {
 	pick := func(field string) any {
 		for _, a := range aliases[field] {
 			if v := row[a]; v != nil {
@@ -132,6 +176,9 @@ func (r *Repo) Get(ctx context.Context, phone *string) (*Data, error) {
 		return nil
 	}
 	d := &Data{}
+	if id, ok := row[idAlias].(string); ok {
+		d.ID = id
+	}
 	for _, f := range []struct {
 		dst   **json.Number
 		field string
@@ -215,10 +262,14 @@ func (r *Repo) columns(ctx context.Context) (map[string]bool, error) {
 		r.cols[n] = true
 	}
 	slog.Info("old_db_columns_loaded", "count", len(names))
+	if !r.cols[idColumns[0]] && !r.cols[idColumns[1]] {
+		slog.Error("old_db_no_id_column", "want", idColumns) // перенос истории выключен: не к чему привязать
+	}
 	return r.cols, nil
 }
 
-func phoneLast10(phone *string) string {
+// PhoneLast10 — последние 10 цифр телефона; "" — цифр меньше 10.
+func PhoneLast10(phone *string) string {
 	if phone == nil {
 		return ""
 	}

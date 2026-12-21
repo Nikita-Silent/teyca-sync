@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -216,8 +217,15 @@ func (h *Handler) handleUpsert(ctx context.Context, tx pgx.Tx, ev event, old *ol
 		return err
 	}
 	// В Go история не складывается в users (В2, Н5); она уходит в merge_finalize.
-	mergeNeeded := !merged && old != nil && old.HasMergeData() &&
-		(old.Summ != nil || old.SummAll != nil || old.SummLast != nil || old.CheckSumm != nil || old.Visits != nil || old.VisitsAll != nil)
+	mergeNeeded := !merged && old != nil && (old.Ambiguous || old.HasMergeData() &&
+		(old.Summ != nil || old.SummAll != nil || old.SummLast != nil || old.CheckSumm != nil || old.Visits != nil || old.VisitsAll != nil))
+	var prevPhone *string // телефон карты до события; hadRow — карта уже была
+	hadRow := true
+	if err := tx.QueryRow(ctx, `SELECT phone FROM users WHERE user_id = $1`, ev.userID).Scan(&prevPhone); errors.Is(err, pgx.ErrNoRows) {
+		hadRow = false
+	} else if err != nil {
+		return err
+	}
 
 	won, err := h.upsertResolvingEmail(ctx, tx, ev, prof)
 	if err != nil || !won {
@@ -254,15 +262,71 @@ func (h *Handler) handleUpsert(ctx context.Context, tx pgx.Tx, ev event, old *ol
 	if !mergeNeeded {
 		return nil
 	}
-	created, err := outbox.EnqueueOnce(ctx, tx, h.task(ev, outbox.OpMergeFinalize, outbox.KeyMergeFinalize(ev.userID), map[string]any{
+	return h.enqueueMerge(ctx, tx, ev, old, hadRow, prevPhone)
+}
+
+// enqueueMerge ставит перенос истории старой БД. Перенос уникален по записи старой БД (old.ID): ключ задачи
+// привязывает её к одной карте. Всё, где получатель не однозначен, идёт на ручной разбор без начисления.
+func (h *Handler) enqueueMerge(ctx context.Context, tx pgx.Tx, ev event, old *oldb.Data, hadRow bool, prevPhone *string) error {
+	details := map[string]any{"old_bonus_value": old.Bonus,
+		"old_sums": map[string]any{"summ": old.Summ, "summ_all": old.SummAll, "visits": old.Visits, "visits_all": old.VisitsAll}}
+	if old.Ambiguous {
+		return outbox.MergeReview(ctx, tx, ev.userID, "", outbox.ReviewAmbiguous, nil)
+	}
+	// Перенос по старым ключам карты (Python, Go до привязки к ID) уже начат — второй не ставим.
+	var legacy bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM bonus_accrual_log WHERE idempotency_key IN ($1, $2))
+		OR EXISTS(SELECT 1 FROM external_call_outbox WHERE dedupe_key = $3)`, fmt.Sprintf("merge:%d", ev.userID),
+		fmt.Sprintf("merge_sums:%d", ev.userID), outbox.KeyMergeFinalize(ev.userID)).Scan(&legacy); err != nil || legacy {
+		return err
+	}
+	phone := oldb.PhoneLast10(ev.Pass.Str("phone"))
+	why := ""
+	if hadRow && oldb.PhoneLast10(prevPhone) != phone {
+		why = outbox.ReviewPhoneChanged // без подтверждения телефона Teyca история могла стать чужой
+	} else if other, err := outbox.MergeClaimedByOther(ctx, tx, ev.userID, old.ID); err != nil {
+		return err
+	} else if other {
+		why = outbox.ReviewClaimed
+	} else {
+		// Слияния до привязки к ID: другая карта с тем же телефоном уже получила историю или получает её.
+		var merged bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users u WHERE u.user_id <> $1
+			AND right(regexp_replace(coalesce(u.phone, ''), '[^0-9]', '', 'g'), 10) = $2
+			AND (EXISTS(SELECT 1 FROM merge_log m WHERE m.user_id = u.user_id)
+				OR EXISTS(SELECT 1 FROM bonus_accrual_log b WHERE b.idempotency_key = 'merge:' || u.user_id)
+				OR EXISTS(SELECT 1 FROM external_call_outbox o WHERE o.dedupe_key = 'merge-finalize:' || u.user_id)))`,
+			ev.userID, phone).Scan(&merged); err != nil {
+			return err
+		}
+		if merged {
+			why = outbox.ReviewPhoneMerged
+		}
+	}
+	if why != "" {
+		return outbox.MergeReview(ctx, tx, ev.userID, old.ID, why, details)
+	}
+	payload := map[string]any{
 		"bonus_done": false, "key2_done": false, "merge_logged": false,
-		"old_bonus_value":   old.Bonus,
+		"old_id":            old.ID,
 		"merge_key2_value":  "merge " + time.Now().In(mergeTZ).Format("02.01.2006 15:04"),
 		"source_event_type": ev.Type,
-		"old_sums":          map[string]any{"summ": old.Summ, "summ_all": old.SummAll, "visits": old.Visits, "visits_all": old.VisitsAll},
-	}))
-	slog.Info("merge_enqueued", "user_id", ev.userID, "created", created)
-	return err
+	}
+	for k, v := range details {
+		payload[k] = v
+	}
+	created, err := outbox.EnqueueOnce(ctx, tx, h.task(ev, outbox.OpMergeFinalize, outbox.KeyMergeFinalizeOld(old.ID), payload))
+	if err != nil {
+		return err
+	}
+	if !created { // ключ занят: своя задача (повтор, DELETE и новый CREATE) — ничего; чужая (гонка двух карт) — разбор
+		if other, err := outbox.MergeClaimedByOther(ctx, tx, ev.userID, old.ID); err != nil || !other {
+			return err
+		}
+		return outbox.MergeReview(ctx, tx, ev.userID, old.ID, outbox.ReviewClaimed, details)
+	}
+	slog.Info("merge_enqueued", "user_id", ev.userID, "old_id", old.ID)
+	return nil
 }
 
 func (h *Handler) task(ev event, op, key string, payload any) outbox.Task {

@@ -25,6 +25,7 @@ func KeyListmonkSync(userID int64) string      { return fmt.Sprintf("listmonk-sy
 func KeyListmonkDelete(userID int64) string    { return fmt.Sprintf("listmonk-delete:%d", userID) }
 func KeyInvalidEmailBlock(userID int64) string { return fmt.Sprintf("invalid-email-block:%d", userID) }
 func KeyMergeFinalize(userID int64) string     { return fmt.Sprintf("merge-finalize:%d", userID) }
+func KeyMergeFinalizeOld(oldID string) string  { return "merge-finalize:old:" + oldID }
 func KeyEmailRepairSync(repairID int64) string { return fmt.Sprintf("email-repair-sync:%d", repairID) }
 
 // Task — задача для постановки.

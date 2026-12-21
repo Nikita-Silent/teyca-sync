@@ -884,7 +884,7 @@ func TestPythonTaskSumsFromOwnerOldDB(t *testing.T) {
 	}
 	defer old.Close()
 	if _, err := old.Exec(ctx, `CREATE TABLE users (phone varchar, average_check integer, balance integer, check_count integer,
-		check_sum integer); INSERT INTO users VALUES ('+7 (900) 123-45-67', 450, 0, 7, 3150)`); err != nil {
+		check_sum integer, user_id serial); INSERT INTO users VALUES ('+7 (900) 123-45-67', 450, 0, 7, 3150)`); err != nil {
 		t.Fatal(err)
 	}
 	e.d.OldDB = oldb.New(u.String())
@@ -940,5 +940,29 @@ func TestNotSentKeepsResolvedAttempt(t *testing.T) {
 	e.runOnce()
 	if got := e.state("merge:1"); got != stateDone {
 		t.Fatalf("journal = %s", got)
+	}
+}
+
+// Задача с old_id ведёт журнал по записи старой БД; запись, уже привязанная к другой карте, денег не получает.
+func TestMergeJournalKeyedByOldRecord(t *testing.T) {
+	e := newEnv(t)
+	e.enqueue(OpMergeFinalize, KeyMergeFinalizeOld("501"), map[string]any{"old_id": "501", "old_bonus_value": 100,
+		"merge_key2_value": "merge 01.12.2026 10:00", "source_event_type": "CREATE"})
+	e.runOnce()
+	if e.state("merge:old:501") != "done" || e.s.count("POST", "") != 1 {
+		t.Fatalf("journal merge:old:501 = %q, posts = %d", e.state("merge:old:501"), e.s.count("POST", ""))
+	}
+	e.exec(`INSERT INTO users (user_id, phone, created_at, updated_at, version) VALUES (2, '89001234567', now(), now(), 1)`)
+	err := pgx.BeginFunc(context.Background(), e.pool, func(tx pgx.Tx) error {
+		_, err := EnqueueOnce(context.Background(), tx, Task{Operation: OpMergeFinalize, DedupeKey: "merge-finalize:manual", UserID: 2,
+			Payload: map[string]any{"old_id": "501", "old_bonus_value": 100}})
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.runOnce()
+	if e.s.count("POST", "") != 1 || e.state("merge_review:2:501") != "needs_review" {
+		t.Fatalf("claimed record: posts = %d, review = %q", e.s.count("POST", ""), e.state("merge_review:2:501"))
 	}
 }

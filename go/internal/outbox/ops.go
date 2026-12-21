@@ -114,6 +114,23 @@ func (d *Dispatcher) mergeFinalize(ctx context.Context, c claim) error {
 	if err != nil {
 		return err
 	}
+	// Журнал привязан к записи старой БД (old_id), а не к получателю: одна запись — один перенос.
+	// Задачи без old_id (Python, Go до привязки) — по старым ключам карты.
+	bonusKey, sumsKey := fmt.Sprintf("merge:%d", c.UserID), fmt.Sprintf("merge_sums:%d", c.UserID)
+	if oldID := payloadString(c.Payload, "old_id"); oldID != "" {
+		bonusKey, sumsKey = "merge:old:"+oldID, "merge_sums:old:"+oldID
+		// Привязку делает inbox (уникальный ключ задачи); здесь — на случай ручных правок очереди.
+		other, err := MergeClaimedByOther(ctx, d.Pool, c.UserID, oldID)
+		if err != nil {
+			return err
+		}
+		if other {
+			if err := MergeReview(ctx, d.Pool, c.UserID, oldID, ReviewClaimed, nil); err != nil {
+				return err
+			}
+			return d.finish(ctx, c, c.Payload)
+		}
+	}
 
 	bonus, hasBonus, err := payloadNumber(c.Payload, "old_bonus_value")
 	if err != nil {
@@ -122,7 +139,7 @@ func (d *Dispatcher) mergeFinalize(ctx context.Context, c claim) error {
 	if hasBonus && bonus.Sign() > 0 {
 		amount := json.Number(pynum.Canonical(bonus))
 		if err := d.runMoneyStep(ctx, c, moneyStep{
-			key: fmt.Sprintf("merge:%d", c.UserID), reason: "merge_old_db", pythonFlag: true, amount: amount,
+			key: bonusKey, reason: "merge_old_db", pythonFlag: true, amount: amount,
 			prepare: func(context.Context) (any, error) { return amount, nil },
 			send: func(ctx context.Context, _ any) error {
 				return d.Teyca.AccrueBonus(ctx, c.UserID, pyFloat(bonus))
@@ -138,7 +155,7 @@ func (d *Dispatcher) mergeFinalize(ctx context.Context, c claim) error {
 	}
 	if len(old) > 0 {
 		if err := d.runMoneyStep(ctx, c, moneyStep{
-			key: fmt.Sprintf("merge_sums:%d", c.UserID), reason: "merge_sums", slots: 2,
+			key: sumsKey, reason: "merge_sums", slots: 2,
 			prepare: func(ctx context.Context) (any, error) { return d.sumsTarget(ctx, c, old) },
 			send: func(ctx context.Context, target any) error {
 				return d.Teyca.UpdatePass(ctx, c.UserID, target.(map[string]any))
@@ -192,6 +209,9 @@ func (d *Dispatcher) oldSums(ctx context.Context, c claim, phone *string) (map[s
 	data, err := d.OldDB.Get(ctx, phone)
 	if err != nil || data == nil {
 		return out, err
+	}
+	if data.Ambiguous { // задача Python: запись не выбрать однозначно — суммы только вручную
+		return out, MergeReview(ctx, d.Pool, c.UserID, "", ReviewAmbiguous, nil)
 	}
 	for f, v := range map[string]*json.Number{"summ": data.Summ, "summ_all": data.SummAll} {
 		if v != nil {
