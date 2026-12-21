@@ -124,11 +124,17 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 	switch {
 	case sendErr != nil: // проверка не удалась — запрос не отправлялся
 		sendErr = errors.Join(errNotSent, sendErr)
-	case !live, !d.Budget.Now().Before(until), d.tooLate(ctx):
+	case !live:
 		sendErr = errNotSent
 	default:
+		// Окно бюджета и запас до срока — после lastCheck, непосредственно перед запросом: её запросы
+		// могли пересечь границу окна или съесть запас времени.
 		if sendErr = d.lastCheck(ctx, s); sendErr == nil {
-			sendErr = s.send(ctx, amount)
+			if !d.Budget.Now().Before(until) || d.tooLate(ctx) {
+				sendErr = errNotSent
+			} else {
+				sendErr = s.send(ctx, amount)
+			}
 		}
 	}
 	var te *teyca.Error
@@ -151,22 +157,28 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 
 // lastCheck — непосредственно перед запросом: условие шага ещё выполняется (событие inbox могло сменить карту
 // после коммита CAS) и этот процесс всё ещё владелец цикла (сеанс блокировки не потерян, иначе новый владелец
-// уже мог отправить на разбор нашу попытку). Граница решения — эта проверка; ошибка — запрос не уходит.
+// уже мог отправить на разбор нашу попытку). Все чтения — один снимок (REPEATABLE READ): между ними окна нет.
+// Граница решения — коммит этой проверки; событие после него на уже начатый запрос не влияет (спека, Н5).
+// Ошибка — запрос не уходит.
 func (d *Dispatcher) lastCheck(ctx context.Context, s moneyStep) error {
-	if d.ownerPID != 0 {
-		var held bool
-		if err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = $1 AND granted)`,
-			int64(d.ownerPID)).Scan(&held); err != nil {
-			return errors.Join(errNotSent, err)
+	err := pgx.BeginTxFunc(ctx, d.Pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		if d.ownerPID != 0 {
+			var held bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = $1 AND granted)`,
+				int64(d.ownerPID)).Scan(&held); err != nil {
+				return err
+			}
+			if !held {
+				return diag.Safef("outbox owner lock lost")
+			}
 		}
-		if !held {
-			return errors.Join(errNotSent, diag.Safef("outbox owner lock lost"))
+		if s.check != nil {
+			return s.check(ctx, tx)
 		}
-	}
-	if s.check != nil {
-		if err := s.check(ctx, d.Pool); err != nil {
-			return errors.Join(errNotSent, err)
-		}
+		return nil
+	})
+	if err != nil {
+		return errors.Join(errNotSent, err)
 	}
 	return nil
 }

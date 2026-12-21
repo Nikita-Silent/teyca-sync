@@ -768,7 +768,7 @@ func TestLegacyMergeClaimsSurviveDelete(t *testing.T) {
 	if got, rv := e.mergeTasks(), e.reviews(); got != "merge-finalize:7>7,merge-finalize:old:504>13" || strings.Contains(rv.(string), ":7:") {
 		t.Fatalf("re-created legacy card: tasks = %v, reviews = %v", got, rv)
 	}
-	if got := e.val(`SELECT count(*) FROM bonus_accrual_log WHERE idempotency_key = 'merge_claim_backfill:v1'`); got != int64(1) {
+	if got := e.val(`SELECT count(*) FROM bonus_accrual_log WHERE idempotency_key = 'merge_claim_backfill:v2'`); got != int64(1) {
 		t.Fatalf("backfill marker = %v", got)
 	}
 }
@@ -826,7 +826,7 @@ func TestBackfillProofAndCandidates(t *testing.T) {
 		t.Fatalf("claims = %v", got)
 	}
 	if got := e.val(`SELECT (payload->>'merged_cards') || '/' || (payload->>'unmapped_cards') || '/' || (payload->'unmapped_users')::text
-		FROM bonus_accrual_log WHERE idempotency_key = 'merge_claim_backfill:v1'`); got != "4/1/[24]" {
+		FROM bonus_accrual_log WHERE idempotency_key = 'merge_claim_backfill:v2'`); got != "4/1/[24]" {
 		t.Fatalf("marker = %v", got)
 	}
 	e.ev("CREATE", 30, "89008000002") // телефон, полученный слитой картой позже, — запись не её
@@ -891,7 +891,25 @@ func TestBackfillCompleteBeatsOpen(t *testing.T) {
 		t.Fatalf("claims = %v, reviews = %v", got, rv)
 	}
 	if got := e.val(`SELECT (payload->>'open_cards') || '/' || (payload->>'conflicts') || '/' || (payload->>'id_column')
-		FROM bonus_accrual_log WHERE idempotency_key = 'merge_claim_backfill:v1'`); got != "1/1/user_id" {
+		FROM bonus_accrual_log WHERE idempotency_key = 'merge_claim_backfill:v2'`); got != "1/1/user_id" {
 		t.Fatalf("marker = %v", got)
+	}
+}
+
+// Отметка закрепления — v2 с колонкой ID: черновой v1 не мешает закреплению, отметка без id_column — ошибка
+// старта, а не свободный выбор колонки.
+func TestBackfillMarkerV2(t *testing.T) {
+	e := newEnv(t, oldHistory(t, `(801, '89008000001', 10000, 1)`))
+	e.exec(`INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
+		VALUES (0, 'merge_old_db', 'merge_claim_backfill:v1', 'done', '{"state":"done"}', now(), now());
+		INSERT INTO merge_log (user_id) VALUES (20); INSERT INTO users (user_id, phone, created_at, updated_at, version)
+		VALUES (20, '89008000001', now(), now(), 1)`)
+	e.backfill()
+	if got := e.claims(); got != "801>20:candidate" {
+		t.Fatalf("claims = %v", got)
+	}
+	e.exec(`UPDATE bonus_accrual_log SET payload = payload - 'id_column' WHERE idempotency_key = 'merge_claim_backfill:v2'`)
+	if err := BackfillLegacyClaims(context.Background(), e.pool, e.w.H.OldDB); err == nil {
+		t.Fatal("marker without id_column accepted")
 	}
 }
