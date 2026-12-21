@@ -75,11 +75,25 @@ func (c *MXChecker) hasMX(ctx context.Context, domain string) bool {
 			}
 		}
 	}
+	now := time.Now()
 	c.mu.Lock()
-	c.cache[domain] = mxEntry{ok: res, expires: time.Now().Add(time.Hour)}
+	if len(c.cache) >= mxCacheMax { // сначала истёкшие; не хватило — кэш с нуля
+		for d, e := range c.cache {
+			if !now.Before(e.expires) {
+				delete(c.cache, d)
+			}
+		}
+		if len(c.cache) >= mxCacheMax {
+			clear(c.cache) // shortcut: сброс вместо LRU, если поток новых доменов станет постоянным — LRU
+		}
+	}
+	c.cache[domain] = mxEntry{ok: res, expires: now.Add(time.Hour)}
 	c.mu.Unlock()
 	return res
 }
+
+// mxCacheMax — потолок кэша MX: поток уникальных доменов не растит память без конца. var — для теста.
+var mxCacheMax = 10000
 
 // deliverable — синтаксис, затем MX домена (is_email_deliverable).
 func (c *MXChecker) deliverable(ctx context.Context, email *string) bool {

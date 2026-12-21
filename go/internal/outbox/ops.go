@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/pynum"
 )
 
@@ -21,7 +22,7 @@ func (d *Dispatcher) block(ctx context.Context, c claim) error {
 		if err != nil {
 			return err
 		}
-		return d.finish(ctx, c, nil)
+		return d.finish(ctx, c)
 	}
 	status := payloadString(c.Payload, "status")
 	if status == "" {
@@ -98,23 +99,166 @@ func (d *Dispatcher) emailRepair(ctx context.Context, c claim) error {
 
 // mergeFinalize — бонус → суммы (Н5) → key2 → merge_log. Флаги шагов в payload — как у Python.
 func (d *Dispatcher) mergeFinalize(ctx context.Context, c claim) error {
-	var merged bool
-	if err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM merge_log WHERE user_id = $1)`, c.UserID).Scan(&merged); err != nil {
+	oldID := payloadString(c.Payload, "old_id")
+	// Журнал привязан к записи старой БД (old_id), а не к получателю: одна запись — один перенос.
+	// Задачи без old_id (Python, Go до привязки) — по старым ключам карты.
+	bonusKey, sumsKey, reviewID := fmt.Sprintf("merge:%d", c.UserID), fmt.Sprintf("merge_sums:%d", c.UserID), "legacy"
+	if oldID != "" {
+		bonusKey, sumsKey, reviewID = "merge:old:"+oldID, "merge_sums:old:"+oldID, oldID
+	}
+	var merged, exists bool
+	if err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM merge_log WHERE user_id = $1),
+		EXISTS(SELECT 1 FROM users WHERE user_id = $1)`, c.UserID).Scan(&merged, &exists); err != nil {
 		return err
 	}
-	if merged {
-		c.Payload["merge_logged"] = true
-		return d.finish(ctx, c, c.Payload)
+	if merged || !exists {
+		c.Payload["merge_logged"] = merged
+		return d.finishMerge(ctx, c, oldID, true, bonusKey, sumsKey)
 	}
-	var phone *string
-	err := d.Pool.QueryRow(ctx, `SELECT phone FROM users WHERE user_id = $1`, c.UserID).Scan(&phone)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return d.finish(ctx, c, c.Payload)
-	}
+	src, err := d.mergePhone(ctx, c)
 	if err != nil {
 		return err
 	}
+	// Любой денежный шаг — только по известной записи старой БД, не занятой другой картой и не на разборе.
+	// У задачи Python записи в задаче нет: она находится и резервируется до первого шага (reserveLegacy).
+	recID := oldID
+	if oldID == "" {
+		recID, err = d.reserveLegacy(ctx, c, src)
+		if recID != "" {
+			reviewID = recID
+		}
+	}
+	// Задача могла простоять в очереди: с постановки у карты сменился телефон, появился разбор или запись
+	// заняла другая карта. Проверка — здесь, в транзакции CAS каждого денежного шага и перед самим запросом.
+	stop := func(ctx context.Context, q queryer) error {
+		why, err := d.mergeStop(ctx, q, c.UserID, recID, src)
+		if err == nil && why != "" {
+			return &mergeStopped{why}
+		}
+		return err
+	}
+	if err == nil {
+		err = stop(ctx, d.Pool)
+	}
+	if err == nil {
+		err = d.mergeSteps(ctx, c, bonusKey, sumsKey, stop)
+	}
+	var stopped *mergeStopped
+	if !errors.As(err, &stopped) {
+		return err
+	}
+	// Оставшиеся шаги не выполняются; уже сделанные остаются в журнале, запись — за картой до решения по разбору.
+	if err := MergeReview(ctx, d.Pool, c.UserID, reviewID, stopped.why, map[string]any{"phone_at_enqueue": src}); err != nil {
+		return err
+	}
+	c.Payload["stopped"] = stopped.why
+	return d.finishMerge(ctx, c, oldID, false, bonusKey, sumsKey)
+}
 
+// reserveLegacy находит запись старой БД задачи Python по телефону её события постановки (тот, по которому
+// читал Python) и резервирует её за картой (merge_claim:old:<ID>, source legacy_task) вместе со снимком
+// сумм — до первого денежного шага, под блокировкой записи (LockOldRecord, как у inbox). Событие не найдено,
+// записи нет или их несколько (Python ставил задачу только по истории — источник не доказать), запись занята
+// другой картой — *mergeStopped: денег нет, разбор. Повтор берёт резерв из задачи (legacy_old_id).
+func (d *Dispatcher) reserveLegacy(ctx context.Context, c claim, src string) (string, error) {
+	if id := payloadString(c.Payload, "legacy_old_id"); id != "" {
+		return id, nil
+	}
+	if src == "" || d.OldDB == nil {
+		return "", &mergeStopped{ReviewLegacySource}
+	}
+	old, err := d.OldDB.Get(ctx, &src)
+	if err != nil {
+		return "", err
+	}
+	if old == nil || old.Ambiguous || !old.HasMergeData() {
+		return "", &mergeStopped{ReviewLegacySource}
+	}
+	b, err := json.Marshal(map[string]any{"summ": old.Summ, "summ_all": old.SummAll, "visits": old.Visits, "visits_all": old.VisitsAll})
+	if err != nil {
+		return "", diag.Safef("old sums encode failed")
+	}
+	var sums map[string]any
+	if err := decodePayload(b, &sums); err != nil {
+		return "", err
+	}
+	err = d.fenced(ctx, c, func(tx pgx.Tx, _ map[string]any) error {
+		if err := LockOldRecord(ctx, tx, old.ID); err != nil {
+			return err
+		}
+		if other, err := MergeClaimedByOther(ctx, tx, c.UserID, old.ID); err != nil || other {
+			if err == nil {
+				err = &mergeStopped{ReviewClaimed}
+			}
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
+			VALUES ($1, 'merge_old_db', $2, 'done', jsonb_build_object('state', 'done', 'source', 'legacy_task', 'proof', 'source_event',
+				'phone', $3::text), now(), now())
+			ON CONFLICT ON CONSTRAINT uq_bonus_accrual_idempotency_key DO NOTHING`, c.UserID, KeyMergeClaim(old.ID), src); err != nil {
+			return err
+		}
+		c.Payload["legacy_old_id"], c.Payload["old_sums"] = old.ID, sums
+		p, err := json.Marshal(c.Payload)
+		if err != nil {
+			return diag.Safef("payload encode failed")
+		}
+		_, err = tx.Exec(ctx, `UPDATE external_call_outbox SET payload = $2, updated_at = now() WHERE id = $1`, c.ID, string(p))
+		return err
+	})
+	if err != nil {
+		delete(c.Payload, "legacy_old_id")
+		var stopped *mergeStopped
+		if errors.As(err, &stopped) {
+			return old.ID, err
+		}
+		return "", err
+	}
+	return old.ID, nil
+}
+
+// mergeStopped — перенос остановлен до денежного шага: why — причина разбора.
+type mergeStopped struct{ why string }
+
+func (e *mergeStopped) Error() string { return "merge stopped: " + e.why }
+
+// mergeStop — причина не переносить сейчас: запись занята другой картой, у карты есть разбор (разбор липкий,
+// в том числе поставленный после этой задачи), телефон карты уже не тот, по которому прочитана запись.
+func (d *Dispatcher) mergeStop(ctx context.Context, q queryer, userID int64, oldID, phone string) (string, error) {
+	if oldID != "" {
+		if other, err := MergeClaimedByOther(ctx, q, userID, oldID); err != nil || other {
+			return ReviewClaimed, err
+		}
+	}
+	if held, err := MergeHeld(ctx, q, userID); err != nil || held {
+		return ReviewCardHeld, err
+	}
+	if phone == "" { // задача Python без события в inbox: телефон постановки неизвестен, как и у Python
+		return "", nil
+	}
+	var cur *string
+	if err := q.QueryRow(ctx, `SELECT phone FROM users WHERE user_id = $1`, userID).Scan(&cur); err != nil {
+		return "", err
+	}
+	if oldb.PhoneLast10(cur) != phone {
+		return ReviewPhoneChanged, nil
+	}
+	return "", nil
+}
+
+// mergePhone — последние 10 цифр телефона, по которому прочитана запись старой БД: из задачи (Go) или
+// из события постановки в webhook_inbox (Python); "" — неизвестен.
+func (d *Dispatcher) mergePhone(ctx context.Context, c claim) (string, error) {
+	if p := payloadString(c.Payload, "phone"); p != "" {
+		return p, nil
+	}
+	if c.SourceEvent == nil || d.EventPhone == nil {
+		return "", nil
+	}
+	return d.EventPhone(ctx, *c.SourceEvent, c.UserID)
+}
+
+func (d *Dispatcher) mergeSteps(ctx context.Context, c claim, bonusKey, sumsKey string, check func(context.Context, queryer) error) error {
 	bonus, hasBonus, err := payloadNumber(c.Payload, "old_bonus_value")
 	if err != nil {
 		return err // повреждённая задача не закрывается как выполненная
@@ -122,7 +266,7 @@ func (d *Dispatcher) mergeFinalize(ctx context.Context, c claim) error {
 	if hasBonus && bonus.Sign() > 0 {
 		amount := json.Number(pynum.Canonical(bonus))
 		if err := d.runMoneyStep(ctx, c, moneyStep{
-			key: fmt.Sprintf("merge:%d", c.UserID), reason: "merge_old_db", pythonFlag: true, amount: amount,
+			key: bonusKey, reason: "merge_old_db", pythonFlag: true, amount: amount, check: check,
 			prepare: func(context.Context) (any, error) { return amount, nil },
 			send: func(ctx context.Context, _ any) error {
 				return d.Teyca.AccrueBonus(ctx, c.UserID, pyFloat(bonus))
@@ -132,13 +276,13 @@ func (d *Dispatcher) mergeFinalize(ctx context.Context, c claim) error {
 		}
 	}
 
-	old, err := d.oldSums(ctx, c, phone)
+	old, err := d.oldSums(c)
 	if err != nil {
 		return err
 	}
 	if len(old) > 0 {
 		if err := d.runMoneyStep(ctx, c, moneyStep{
-			key: fmt.Sprintf("merge_sums:%d", c.UserID), reason: "merge_sums", slots: 2,
+			key: sumsKey, reason: "merge_sums", slots: 2, check: check,
 			prepare: func(ctx context.Context) (any, error) { return d.sumsTarget(ctx, c, old) },
 			send: func(ctx context.Context, target any) error {
 				return d.Teyca.UpdatePass(ctx, c.UserID, target.(map[string]any))
@@ -173,39 +317,61 @@ func (d *Dispatcher) mergeFinalize(ctx context.Context, c claim) error {
 // sumFields — накопительные поля, которые складываются при слиянии (Н5). visits* — целые.
 var sumFields = []string{"summ", "summ_all", "visits", "visits_all"}
 
-// oldSums — старые суммы из old_sums задачи; у задач, созданных Python, — из старой БД.
+// oldSums — старые суммы из old_sums задачи: снимок при постановке (Go) или при резерве записи (Python).
 // Значения точные (big.Rat), нулевые пропускаются.
-func (d *Dispatcher) oldSums(ctx context.Context, c claim, phone *string) (map[string]*big.Rat, error) {
+func (d *Dispatcher) oldSums(c claim) (map[string]*big.Rat, error) {
 	out := map[string]*big.Rat{}
-	if raw, ok := c.Payload["old_sums"].(map[string]any); ok {
-		for _, f := range sumFields {
-			v, ok, err := payloadNumber(raw, f)
-			if err != nil {
-				return nil, err
-			}
-			if ok && v.Sign() != 0 {
-				out[f] = v
-			}
+	raw, _ := c.Payload["old_sums"].(map[string]any)
+	for _, f := range sumFields {
+		v, ok, err := payloadNumber(raw, f)
+		if err != nil {
+			return nil, err
 		}
-		return out, nil
-	}
-	data, err := d.OldDB.Get(ctx, phone)
-	if err != nil || data == nil {
-		return out, err
-	}
-	for f, v := range map[string]*json.Number{"summ": data.Summ, "summ_all": data.SummAll} {
-		if v != nil {
-			if r, ok := new(big.Rat).SetString(v.String()); ok && r.Sign() != 0 {
-				out[f] = r
-			}
-		}
-	}
-	for f, v := range map[string]*int64{"visits": data.Visits, "visits_all": data.VisitsAll} {
-		if v != nil && *v != 0 {
-			out[f] = new(big.Rat).SetInt64(*v)
+		if ok && v.Sign() != 0 {
+			out[f] = v
 		}
 	}
 	return out, nil
+}
+
+// finishMerge закрывает задачу слияния без переноса (карты нет, она уже слита или перенос остановлен).
+// Строки журнала в pending удаляются: запрос по ним не уходил. Если денежных строк не осталось, запись старой
+// БД освобождается: её сможет занять другая карта или та же после повторного CREATE. gone — закрытие потому,
+// что карты нет: если CREATE успел её вернуть, задача повторится и перенос пойдёт (строку задачи inbox
+// читает с блокировкой, так что CREATE видит либо открытую задачу, либо уже освобождённую).
+func (d *Dispatcher) finishMerge(ctx context.Context, c claim, oldID string, gone bool, keys ...string) error {
+	return d.complete(ctx, c, c.Payload, func(tx pgx.Tx) error {
+		if gone {
+			var back bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE user_id = $1)
+				AND NOT EXISTS(SELECT 1 FROM merge_log WHERE user_id = $1)`, c.UserID).Scan(&back); err != nil {
+				return err
+			}
+			if back {
+				return diag.Safef("merge: card re-created while closing")
+			}
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM bonus_accrual_log WHERE idempotency_key = ANY($1) AND payload->>'state' = 'pending'`,
+			keys); err != nil {
+			return err
+		}
+		var paid bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM bonus_accrual_log WHERE idempotency_key = ANY($1))`,
+			keys).Scan(&paid); err != nil {
+			return err
+		}
+		if oldID != "" {
+			c.Payload["released"] = !paid
+			return nil
+		}
+		// Задача Python: резерв записи снимается, если денег не было (ни строк журнала, ни бонуса Python).
+		if legacy := payloadString(c.Payload, "legacy_old_id"); legacy != "" && !paid && !payloadBool(c.Payload, "bonus_done") {
+			_, err := tx.Exec(ctx, `DELETE FROM bonus_accrual_log WHERE idempotency_key = $1 AND user_id = $2
+				AND payload->>'source' = 'legacy_task'`, KeyMergeClaim(legacy), c.UserID)
+			return err
+		}
+		return nil
+	})
 }
 
 // sumsTarget читает карту и считает абсолютные значения «Teyca + старая база» точно, без float.

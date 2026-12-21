@@ -43,7 +43,8 @@ func TestServeBusyPortStartsNoWorkers(t *testing.T) {
 	t.Setenv("DATABASE_URL", u.String())
 	t.Setenv("TEYCA_TOKEN", "tok")
 	t.Setenv("TEYCA_API_KEY", "key")
-	t.Setenv("WEBHOOK_AUTH_TOKEN", "auth")
+	t.Setenv("WEBHOOK_AUTH_TOKEN", "0123456789abcdef0123456789abcdef")
+	t.Setenv("TEYCA_SYNC_HTTP_BIND", "127.0.0.1:8000")
 	t.Setenv("WEBHOOK", "/a//b")
 	t.Setenv("EXPORT_DB_URL", "postgresql://u:p@h:notaport/db")
 	if err := run([]string{"serve"}, "127.0.0.1:0"); err == nil || !strings.Contains(err.Error(), "EXPORT_DB_URL") {
@@ -169,7 +170,7 @@ func TestServeSlowBodyTimesOut(t *testing.T) {
 	readTimeout = 300 * time.Millisecond
 	defer func() { readTimeout = old }()
 	var inserted atomic.Bool
-	h := httpapi.Handler(httpapi.Options{Webhook: "/webhook", MaxBodyBytes: 1000, Ping: func(context.Context) error { return nil },
+	h := httpapi.Handler(httpapi.Options{Webhook: "/webhook", AuthToken: "t", MaxBodyBytes: 1000, Ping: func(context.Context) error { return nil },
 		Insert: func(context.Context, string, string, []byte, string) (bool, error) {
 			inserted.Store(true)
 			return true, nil
@@ -186,7 +187,7 @@ func TestServeSlowBodyTimesOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
-	_, _ = io.WriteString(c, "POST /webhook HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{\"type\":")
+	_, _ = io.WriteString(c, "POST /webhook HTTP/1.1\r\nHost: x\r\nAuthorization: t\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{\"type\":")
 	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
 	if err != nil {

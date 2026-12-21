@@ -25,6 +25,7 @@ func KeyListmonkSync(userID int64) string      { return fmt.Sprintf("listmonk-sy
 func KeyListmonkDelete(userID int64) string    { return fmt.Sprintf("listmonk-delete:%d", userID) }
 func KeyInvalidEmailBlock(userID int64) string { return fmt.Sprintf("invalid-email-block:%d", userID) }
 func KeyMergeFinalize(userID int64) string     { return fmt.Sprintf("merge-finalize:%d", userID) }
+func KeyMergeFinalizeOld(oldID string) string  { return "merge-finalize:old:" + oldID }
 func KeyEmailRepairSync(repairID int64) string { return fmt.Sprintf("email-repair-sync:%d", repairID) }
 
 // Task — задача для постановки.
@@ -67,6 +68,21 @@ func EnqueueOnce(ctx context.Context, tx pgx.Tx, t Task) (bool, error) {
 	}
 	tag, err := tx.Exec(ctx, insertSQL+` ON CONFLICT ON CONSTRAINT uq_external_call_outbox_dedupe_key DO NOTHING`,
 		t.Operation, t.DedupeKey, t.UserID, payload, t.TraceID, t.SourceEvent, t.QueueName)
+	return tag.RowsAffected() > 0, err
+}
+
+// Rearm занимает заново задачу, закрытую без денежных шагов (payload.released): новый получатель и payload,
+// pending. false — задача не освобождена. Условие на released в UPDATE: из двух претендентов занимает один.
+func Rearm(ctx context.Context, tx pgx.Tx, t Task) (bool, error) {
+	payload, err := encode(t)
+	if err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE external_call_outbox SET user_id = $2, status = 'pending', payload = $3, attempts = 0,
+		next_retry_at = NULL, locked_at = NULL, locked_by = NULL, last_error = NULL, trace_id = $4, source_event_id = $5,
+		queue_name = $6, processed_at = NULL, created_at = now(), updated_at = now()
+		WHERE dedupe_key = $1 AND status = 'done' AND payload->>'released' = 'true'`,
+		t.DedupeKey, t.UserID, payload, t.TraceID, t.SourceEvent, t.QueueName)
 	return tag.RowsAffected() > 0, err
 }
 
