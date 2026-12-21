@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.14"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -750,16 +750,16 @@ wheels = [
 
 [[package]]
 name = "listmonk"
-version = "0.5.31"
+version = "1.1.38"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx2" },
     { name = "pydantic" },
     { name = "strenum" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5f/78/24331f73e4363db97ef01a8940181742c222735c034a023706c6b50c5c5d/listmonk-0.5.31.tar.gz", hash = "sha256:5c47e0b787618acb683541cbe97cdd5213ec1d4655ae0bc3fdeb8a1b74014a23", size = 96230, upload-time = "2026-07-31T21:38:50.216Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8b/f4/03a5383cd17eca25b9c79e161babacc8bc8fa37ae89b97bc46637fc48614/listmonk-1.1.38.tar.gz", hash = "sha256:8e1d04a012d1d3bba6a128036c45f689171578c72c1f7ce7e5d8209873c33e8f", size = 50998, upload-time = "2026-12-16T04:21:05.977Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a5/2d/8078d355bdd34a1c3c2d4f8e2049ee4fc71d233a642f87fa736d1377f895/listmonk-0.5.31-py3-none-any.whl", hash = "sha256:8a1e3a90eaf7c97732ba7ce736550cf1bf580aaea33edf19ead56681b6696cf0", size = 26990, upload-time = "2026-07-31T21:38:49.176Z" },
+    { url = "https://files.pythonhosted.org/packages/4c/f0/6c3fe7ec887a1b0fe66277bd7c3009aa52a9d907ac506eae1f82504cb389/listmonk-1.1.38-py3-none-any.whl", hash = "sha256:0c2e1b3e1bc54f943a05f326b4636a5f40e6074759bd745ed8cdf9e664f2ffbe", size = 37676, upload-time = "2026-12-16T04:21:04.796Z" },
 ]
 
 [[package]]
