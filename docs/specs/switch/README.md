@@ -73,4 +73,4 @@ WHERE idempotency_key = 'merge:15' AND payload->>'state' = 'needs_review';
 
 ## Python-код
 
-Остаётся в репозитории для справки, в compose не запускается. Удаление — отдельный PR после решения владельца.
+Удалён из репозитория. Последний коммит с ним — `7555372` (ветка `dev`): `git worktree add ../teyca-sync-py 7555372`. Схему Python удаление не затрагивает: takeover проверяет её по базе (`alembic_version`), снимок — `go/internal/db/schema.sql`.

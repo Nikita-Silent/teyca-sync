@@ -1,6 +1,6 @@
 # Разовый прогон перед переключением
 
-Спека, раздел 5. Python и Go обрабатывают одну и ту же неделю событий на двух копиях одного бэкапа: неделю **после** момента бэкапа, чтобы состояние копий было до этих событий и бонусы за неделю действительно отправлялись. Обе версии ходят в свои заглушки Teyca и Listmonk, а результат сравнивается. Это не режим в коде. Здесь лежат заглушки (`stub.go`), подготовка копии (`prepare.sql`) и срез для сравнения (`compare.sql`).
+Спека, раздел 5. Python и Go обрабатывают одну и ту же неделю событий на двух копиях одного бэкапа: неделю **после** момента бэкапа, чтобы состояние копий было до этих событий и бонусы за неделю действительно отправлялись. Обе версии ходят в свои заглушки Teyca и Listmonk, а результат сравнивается. Это не режим в коде. Python-код из репозитория удалён: Python запускается из коммита `7555372` (`git worktree add ../teyca-sync-py 7555372`, далее `uv sync`). Здесь лежат заглушки (`stub.go`), подготовка копии (`prepare.sql`) и срез для сравнения (`compare.sql`).
 
 Только копии: прод-БД, настоящие Teyca и Listmonk не трогать. В журналах заглушек есть email клиентов из бэкапа, поэтому держать их рядом с копиями и удалить после разбора. Токен Teyca в журнал не пишется. `week.csv` содержит payload клиентов — удалить вместе с журналами.
 
@@ -54,7 +54,7 @@ psql "$PY_URL" -X --csv -t -c "SELECT user_id, coalesce(summ, 0), coalesce(summ_
 # Python: только worker, приём не нужен — события уже в webhook_inbox. Python пишет логи только в Loki и без
 # LOKI_URL не стартует: URL — заглушка (принимает и выбрасывает), рабочий LOKI_URL из .env не наследовать
 DATABASE_URL="postgresql+asyncpg://…/replay_py" TEYCA_BASE_URL=http://127.0.0.1:18081 LISTMONK_URL=http://127.0.0.1:18082 \
-  LOKI_URL=http://127.0.0.1:18081 LOKI_USERNAME= LOKI_PASSWORD= uv run python -m app.workers.run_worker
+  LOKI_URL=http://127.0.0.1:18081 LOKI_USERNAME= LOKI_PASSWORD= uv run --directory ../teyca-sync-py python -m app.workers.run_worker
 # Go
 DATABASE_URL="$GO_URL" TEYCA_BASE_URL=http://127.0.0.1:18091 LISTMONK_URL=http://127.0.0.1:18092 \
   ./teyca-sync serve

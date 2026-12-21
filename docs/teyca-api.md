@@ -13,13 +13,13 @@
 Teyca шлёт webhook на наш URL (POST). В теле запроса:
 
 - `type` — тип события: `CREATE` | `UPDATE` | `DELETE`
-- `pass` — объект карты лояльности: `user_id`, `email`, `phone`, `first_name`, `last_name`, `pat_name`, `birthday`, `gender`, `barcode`, `discount`, `bonus`, `loyalty_level`, `summ`, `summ_all`, `summ_last`, `visits`, `visits_all`, `date_last`, `city` и др. (схема в `app/schemas/webhook.py`).
+- `pass` — объект карты лояльности: `user_id`, `email`, `phone`, `first_name`, `last_name`, `pat_name`, `birthday`, `gender`, `barcode`, `discount`, `bonus`, `loyalty_level`, `summ`, `summ_all`, `summ_last`, `visits`, `visits_all`, `date_last`, `city` и др. (разбор — `go/internal/inbox/pass.go`).
 
 ---
 
 ## Синхронизация с Listmonk (важно для CREATE/UPDATE)
 
-- Работа с Listmonk идёт через Python SDK (без прямого HTTP).
+- Работа с Listmonk — HTTP API (`go/internal/listmonk`).
 - Перед upsert:
   - `email` нормализуется (`strip`),
   - `list_ids` берутся из ENV и нормализуются (dedup, только положительные id).
@@ -47,19 +47,13 @@ Teyca шлёт webhook на наш URL (POST). В теле запроса:
 - `5000` запросов в день
 
 Лимиты применяются в клиенте как скользящие окна, посчитанные через Postgres-таблицу
-`teyca_call_budget` (`PostgresCallBudgetLimiter`), чтобы webhook-обработка, `consent-sync`
-и dispatcher-задачи внутри `worker` делили один общий бюджет запросов к Teyca. При
+`teyca_call_budget` (`go/internal/teyca`): все вызовы Teyca делят один общий бюджет. При
 достижении лимита запрос не падает, а откладывается до освобождения окна.
 
 ### Что происходит при ошибке запроса в Teyca
 
-- Если Teyca возвращает `4xx/5xx`, клиент выбрасывает `TeycaAPIError`.
-- Для `CREATE/UPDATE/DELETE` это приводит к rollback транзакции и `mark_retry` строки
-  `webhook_inbox` с экспоненциальным backoff (см. `docs/current-runtime-flow.md`, раздел 5).
-- Для `consent-sync` это приводит к сохранению `consent_pending=true` и повторной попытке на следующем запуске worker.
-- Для `email-repair` (`app/consumers/email_conflict.py` + dispatcher-задача
-  `external-dispatcher-email-repair-sync`) это не возвращает исходное событие в обработку заново;
-  ошибка сохраняется в `email_repair_log` с bounded retry.
+Вызовы Teyca идут только из outbox (`external_call_outbox`): ошибка возвращает задачу в очередь
+с повтором, после исчерпания попыток — `dead`. Подробно — `docs/specs/go-rewrite.md` §1.4.
 
 ### Карты (passes)
 

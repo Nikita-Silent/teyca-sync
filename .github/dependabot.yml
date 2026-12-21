@@ -1,11 +1,16 @@
 version: 2
 updates:
-  - package-ecosystem: "uv"
-    directory: "/"
+  - package-ecosystem: "gomod"
+    directory: "/go"
     schedule:
       interval: "weekly"
 
   - package-ecosystem: "docker"
+    directory: "/go"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
