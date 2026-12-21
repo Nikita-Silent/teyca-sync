@@ -12,7 +12,7 @@ go/cmd/teyca-sync/      # точка входа: serve, migrate, healthcheck, re
 go/internal/config/     # переменные окружения (полный список и проверки)
 go/internal/db/         # миграции goose, снимок Python-схемы schema.sql
 go/internal/handover/   # разовый takeover у Python (миграция 0002)
-go/internal/httpapi/    # POST /webhook, /live, /ready, /health
+go/internal/httpapi/    # публичный порт: POST /webhook, /live; служебный (SERVICE_ADDR): /live, /ready, /health
 go/internal/inbox/      # webhook_inbox: разбор и обработка CREATE/UPDATE/DELETE, replay-dead
 go/internal/outbox/     # external_call_outbox: операции к Teyca и Listmonk
 go/internal/sync/       # consent-sync и reconcile
@@ -52,7 +52,7 @@ TEST_DATABASE_URL=postgres://... go test -race -count=1 ./...
 
 ## Дебаг
 
-1. `curl -s <хост>:8000/health` — что именно красное.
+1. `docker compose exec app /teyca-sync healthcheck` — `/health` служебного порта (на хост не публикуется); причина — в логе `health_check_failed`.
 2. Строка в `webhook_inbox` / `external_call_outbox`: `status`, `attempts`, `last_error`, `next_retry_at`.
 3. Лог контейнера: `docker compose logs app` (или логи в Arcane).
 4. SQL по пользователю — `docs/db-flow.md`, раздел «Быстрые SQL для дебага».

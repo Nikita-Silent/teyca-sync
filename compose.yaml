@@ -2,8 +2,10 @@
 # Arcane: Projects → Create Project → From Git Repo (этот репозиторий), compose — compose.yaml, переменные —
 # по .env.example; Build & Deploy. Без Arcane, из корня клона: docker compose --env-file .env up -d --build
 # Образ собирается на машине из исходников и никуда не публикуется (pull_policy: never).
-# Переменные без значения — пустая строка, а не ошибка compose: config/build проходят без .env; обязательные
-# (DATABASE_URL, TEYCA_TOKEN, TEYCA_API_KEY, WEBHOOK_AUTH_TOKEN) проверяет приложение при старте — выход с перечнем.
+# Переменные без значения — пустая строка, а не ошибка compose, кроме TEYCA_SYNC_HTTP_BIND (без него порт
+# публиковать некуда). Обязательные (DATABASE_URL, TEYCA_TOKEN, TEYCA_API_KEY, WEBHOOK_AUTH_TOKEN,
+# TEYCA_SYNC_HTTP_BIND) проверяет приложение при старте — выход с перечнем.
+# Uptime Kuma — монитор «Docker Container» по статусу healthcheck (README, «Сеть и reverse proxy»).
 # Миграции и разовый takeover (первый запуск на базе Python) — при старте контейнера, до открытия порта:
 # пока они не прошли, события не принимаются. Переключение с Python — docs/specs/switch/README.md.
 # Разработка с локальным Postgres — compose.dev.yaml.
@@ -17,13 +19,19 @@ services:
     restart: unless-stopped
     command: ["serve"]
     stop_grace_period: 150s # больше срока задачи outbox (2 мин)
-    # Teyca шлёт webhook на этот порт; адрес привязки — TEYCA_SYNC_HTTP_BIND (за reverse proxy — 127.0.0.1:8000)
-    ports: ["${TEYCA_SYNC_HTTP_BIND:-0.0.0.0:8000}:8000"]
+    # 8000 — публичный порт: только POST $WEBHOOK и /live. TLS терминирует reverse proxy на другой машине LAN,
+    # он и ходит сюда: TEYCA_SYNC_HTTP_BIND — LAN-IP этого хоста (192.168.1.10:8000), обязателен; 0.0.0.0 и ::
+    # приложение отвергает (порт был бы виден из интернета без TLS).
+    # 8001 — служебный порт /health, /ready, /live: внутри контейнера на 127.0.0.1 (SERVICE_ADDR), только для
+    # healthcheck, на хост не публикуется. Подробно — README, «Сеть и reverse proxy».
+    ports:
+      - "${TEYCA_SYNC_HTTP_BIND:?TEYCA_SYNC_HTTP_BIND is required: LAN-IP of this host, e.g. 192.168.1.10:8000}:8000"
     environment:
       DATABASE_URL: ${DATABASE_URL:-}
       EXPORT_DB_URL: ${EXPORT_DB_URL:-}
       WEBHOOK: ${WEBHOOK:-}
-      WEBHOOK_AUTH_ENABLED: ${WEBHOOK_AUTH_ENABLED:-}
+      TEYCA_SYNC_HTTP_BIND: ${TEYCA_SYNC_HTTP_BIND:-}
+      SERVICE_ADDR: ${SERVICE_ADDR:-}
       WEBHOOK_AUTH_TOKEN: ${WEBHOOK_AUTH_TOKEN:-}
       WEBHOOK_MAX_BODY_BYTES: ${WEBHOOK_MAX_BODY_BYTES:-}
       WEBHOOK_INBOX_MAX_CONCURRENCY: ${WEBHOOK_INBOX_MAX_CONCURRENCY:-}
@@ -53,7 +61,7 @@ services:
       options:
         max-size: "50m"
         max-file: "5"
-    healthcheck:
+    healthcheck: # GET /health служебного порта (SERVICE_ADDR); статус читает Uptime Kuma
       test: ["CMD", "/teyca-sync", "healthcheck"]
       interval: 30s
       timeout: 10s

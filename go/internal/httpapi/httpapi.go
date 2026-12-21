@@ -16,6 +16,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"uuid"
 
@@ -26,8 +27,7 @@ import (
 // Options — настройки приёма webhook (спека §1.1).
 type Options struct {
 	Webhook      string
-	AuthEnabled  bool
-	AuthToken    string
+	AuthToken    string // пустой — 503 на любой webhook (config не пускает такой запуск)
 	MaxBodyBytes int64
 	// Ping — проверка БД для /ready.
 	Ping func(context.Context) error
@@ -38,49 +38,92 @@ type Options struct {
 	Insert func(ctx context.Context, sourceEventID, eventType string, payload []byte, traceID string) (bool, error)
 }
 
-// Handler отдаёт приём webhook и проверки здоровья (и те же под префиксом WEBHOOK).
+// Лимиты публичного порта: maxInflight — webhook, читающих тело одновременно (память: по MaxBodyBytes
+// на каждый); inflightWait — сколько запрос ждёт места, затем 503; maxEventID — длина X-Event-Id и X-Trace-Id
+// (колонки source_event_id и trace_id в inbox и outbox — varchar(64)).
+const (
+	maxInflight  = 32
+	inflightWait = 5 * time.Second
+	maxEventID   = 64
+)
+
+// healthTTL — сколько служебные проверки отдают прошлый результат: опрос любой частоты делает не больше
+// одной проверки за окно, и /health с /ready вместе держат не больше двух соединений пула.
+const healthTTL = 5 * time.Second
+
+func live(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// Handler — публичный порт: только POST webhook и дешёвый /live (без БД).
 func Handler(o Options) http.Handler {
 	mux := http.NewServeMux()
-	live := func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-	}
-	check := func(f func(context.Context) error) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-			defer cancel()
-			if err := f(ctx); err != nil {
-				slog.Error("health_check_failed", "error", diag.String(err))
-				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error"})
-				return
-			}
-			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	mux.HandleFunc("GET /live", live)
+	mux.HandleFunc("GET "+o.Webhook+"/live", live) // Webhook нормализован в config: "/x" без слэша в конце
+	sem := make(chan struct{}, maxInflight)
+	mux.HandleFunc("POST "+o.Webhook, func(w http.ResponseWriter, r *http.Request) {
+		if !o.authorize(w, r) {
+			return
 		}
+		t := time.NewTimer(inflightWait)
+		defer t.Stop()
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-t.C:
+			slog.Warn("webhook_too_many_inflight")
+			fail(w, http.StatusServiceUnavailable, "Busy")
+			return
+		}
+		o.webhook(w, r)
+	})
+	return mux
+}
+
+// Service — служебный порт (/live, /ready, /health): не публикуется наружу, см. README.
+func Service(o Options) http.Handler {
+	mux := http.NewServeMux()
+	ping := func(ctx context.Context) (map[string]any, error) { return nil, o.Ping(ctx) }
+	health := o.Health
+	if health == nil {
+		health = ping
 	}
-	ready, health := check(o.Ping), check(o.Ping)
-	if o.Health != nil {
-		health = func(w http.ResponseWriter, r *http.Request) {
-			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-			defer cancel()
-			body, err := o.Health(ctx)
-			if body == nil {
-				body = map[string]any{}
+	mux.HandleFunc("GET /live", live)
+	mux.HandleFunc("GET /ready", cached(ping))
+	mux.HandleFunc("GET /health", cached(health))
+	return mux
+}
+
+// cached отдаёт результат f не старше healthTTL; проверки идут по одной, ждущие получают свежий результат.
+func cached(f func(context.Context) (map[string]any, error)) http.HandlerFunc {
+	var mu sync.Mutex
+	var at time.Time
+	var status int
+	var body []byte
+	return func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if time.Since(at) >= healthTTL {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+			data, err := f(ctx)
+			cancel()
+			if data == nil {
+				data = map[string]any{}
 			}
-			body["status"] = "ok"
-			status := http.StatusOK
+			data["status"], status = "ok", http.StatusOK
 			if err != nil {
 				slog.Error("health_check_failed", "error", diag.String(err))
-				body["status"], status = "error", http.StatusServiceUnavailable
+				data["status"], status = "error", http.StatusServiceUnavailable
 			}
-			writeJSON(w, status, body)
+			body, _ = json.Marshal(data)
+			body = append(body, '\n') // общий срез дальше только читается
+			at = time.Now()
 		}
+		st, b := status, body
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(st)
+		_, _ = w.Write(b)
 	}
-	for _, p := range []string{"", o.Webhook} { // Webhook нормализован в config: "/x" без слэша в конце
-		mux.HandleFunc("GET "+p+"/live", live)
-		mux.HandleFunc("GET "+p+"/ready", ready)
-		mux.HandleFunc("GET "+p+"/health", health)
-	}
-	mux.HandleFunc("POST "+o.Webhook, o.webhook)
-	return mux
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -95,9 +138,6 @@ func fail(w http.ResponseWriter, status int, detail string) {
 
 // authorize — app/api/auth.py: префикс «Bearer » необязателен; 401 / 403 / 503.
 func (o Options) authorize(w http.ResponseWriter, r *http.Request) bool {
-	if !o.AuthEnabled {
-		return true
-	}
 	if o.AuthToken == "" {
 		fail(w, http.StatusServiceUnavailable, "Webhook auth not configured")
 		return false
@@ -119,7 +159,8 @@ func (o Options) authorize(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (o Options) webhook(w http.ResponseWriter, r *http.Request) {
-	if !o.authorize(w, r) {
+	if len(r.Header.Get("X-Event-Id")) > maxEventID || len(r.Header.Get("X-Trace-Id")) > maxEventID {
+		fail(w, http.StatusBadRequest, "X-Event-Id or X-Trace-Id too long")
 		return
 	}
 	traceID := headerOrRandom(r, "X-Trace-Id")

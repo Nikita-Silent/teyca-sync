@@ -5,11 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/diag"
@@ -47,6 +49,8 @@ type moneyStep struct {
 	// prepare (суммы: GET карты и PUT — 2). Вместе — значит в одном окне: GET не отбирает слот у PUT,
 	// и при лимите окна не меньше 2 (config) свежее окно всегда даёт прогресс. 0 — один вызов.
 	slots int
+	// check — условие отправки, проверяемое в транзакции CAS; ошибка — запрос не уходит, шаг остаётся pending.
+	check func(ctx context.Context, q queryer) error
 }
 
 // runMoneyStep проводит шаг по протоколу Н1. nil — шаг в done или needs_review (дальше идут
@@ -90,6 +94,11 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 		if !exists {
 			return diag.Safef("journal %s: user deleted", s.reason)
 		}
+		if s.check != nil { // под блокировкой строки карты: событие inbox не сменит её до коммита CAS
+			if err := s.check(ctx, tx); err != nil {
+				return err
+			}
+		}
 		tag, err := tx.Exec(ctx, `UPDATE bonus_accrual_log SET status = 'sending', updated_at = now(),
 			payload = payload || jsonb_build_object('state', 'sending', 'amount', $2::jsonb,
 				'attempt_id', $3::text, 'attempt_started_at', now()) WHERE idempotency_key = $1 AND payload->>'state' = 'pending'`,
@@ -118,7 +127,9 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 	case !live, !d.Budget.Now().Before(until), d.tooLate(ctx):
 		sendErr = errNotSent
 	default:
-		sendErr = s.send(ctx, amount)
+		if sendErr = d.lastCheck(ctx, s); sendErr == nil {
+			sendErr = s.send(ctx, amount)
+		}
 	}
 	var te *teyca.Error
 	switch {
@@ -136,6 +147,28 @@ func (d *Dispatcher) moneyAttempt(ctx context.Context, c claim, s moneyStep) err
 		slog.Error("money_step_needs_review", "key", s.key, "user_id", c.UserID, "error", diag.String(sendErr))
 		return d.finishAttempt(ctx, s.key, attempt, stateNeedsReview, diag.String(sendErr))
 	}
+}
+
+// lastCheck — непосредственно перед запросом: условие шага ещё выполняется (событие inbox могло сменить карту
+// после коммита CAS) и этот процесс всё ещё владелец цикла (сеанс блокировки не потерян, иначе новый владелец
+// уже мог отправить на разбор нашу попытку). Граница решения — эта проверка; ошибка — запрос не уходит.
+func (d *Dispatcher) lastCheck(ctx context.Context, s moneyStep) error {
+	if d.ownerPID != 0 {
+		var held bool
+		if err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = $1 AND granted)`,
+			int64(d.ownerPID)).Scan(&held); err != nil {
+			return errors.Join(errNotSent, err)
+		}
+		if !held {
+			return errors.Join(errNotSent, diag.Safef("outbox owner lock lost"))
+		}
+	}
+	if s.check != nil {
+		if err := s.check(ctx, d.Pool); err != nil {
+			return errors.Join(errNotSent, err)
+		}
+	}
+	return nil
 }
 
 // tooLate — до срока задачи не хватает таймаута HTTP-клиента Teyca: денежный запрос мог бы
@@ -258,4 +291,83 @@ func Health(ctx context.Context, pool *pgxpool.Pool, maxAge time.Duration) (map[
 		return details, diag.Safef("outbox pending too old or failing: %s", strings.Join(stale, ","))
 	}
 	return details, nil
+}
+
+// Причины ручного разбора переноса истории старой БД (MergeReview).
+const (
+	ReviewAmbiguous      = "old_db_ambiguous" // по телефону несколько записей с историей, больше maxMatches или без ID
+	ReviewClaimed        = "old_db_claimed"   // запись уже перенесена (или на разборе) у другой карты
+	ReviewPhoneChanged   = "phone_changed"    // у карты сменился телефон: история могла стать чужой
+	ReviewCardHeld       = "card_on_review"   // у карты уже есть разбор переноса: автоматически не переносим
+	ReviewLegacyConflict = "legacy_conflict"  // запись перенесена до привязки к ID двум картам (закрепление при старте)
+	ReviewLegacySource   = "legacy_no_source" // задача Python: запись старой БД по событию постановки не найти однозначно
+)
+
+// MergeReview ставит перенос истории старой БД на ручной разбор вместо начисления: строка журнала
+// needs_review (/health красный). Ключ — карта и запись старой БД: повторные события строку не множат.
+// Строка разбора — окончательное решение: пока она есть (в любом состоянии), автоматического переноса
+// этой записи (любой карте) и этой карте (любой записи) нет; снять — только удалить строку (README).
+func MergeReview(ctx context.Context, q interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, userID int64, oldID, why string, details map[string]any) error {
+	if oldID == "" {
+		oldID = "ambiguous"
+	}
+	p := map[string]any{"state": stateNeedsReview, "why": why, "old_id": oldID}
+	for k, v := range details {
+		p[k] = v
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		return diag.Safef("merge review payload encode failed")
+	}
+	tag, err := q.Exec(ctx, `INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, error_text, created_at, updated_at)
+		VALUES ($1, 'merge_old_db', $2, 'needs_review', $3, $4, now(), now())
+		ON CONFLICT ON CONSTRAINT uq_bonus_accrual_idempotency_key DO NOTHING`,
+		userID, fmt.Sprintf("merge_review:%d:%s", userID, oldID), string(b), why)
+	if err == nil && tag.RowsAffected() > 0 {
+		slog.Error("merge_needs_review", "user_id", userID, "old_id", oldID, "reason", why)
+	}
+	return err
+}
+
+type queryer interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+// LockOldRecord — блокировка записи старой БД до конца транзакции: постановка переноса (inbox) и резерв
+// записи задачей Python (dispatcher) проверяют чужое занятие и занимают запись по очереди.
+func LockOldRecord(ctx context.Context, tx pgx.Tx, oldID string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('merge_old:' || $1, 0))`, oldID)
+	return err
+}
+
+// KeyMergeClaim — закрепление записи старой БД за картой, слитой до привязки к ID (Python, прежний Go).
+func KeyMergeClaim(oldID string) string { return "merge_claim:old:" + oldID }
+
+// MergeClaimedByOther — запись старой БД oldID занята другой картой: задачей слияния (освобождённая без денег —
+// не в счёт), журналом, закреплением прежних слияний или строкой разбора, по которой оператор мог начислить
+// вручную (кроме old_db_claimed: такая карта записи не получала, владелец — другая).
+func MergeClaimedByOther(ctx context.Context, q queryer, userID int64, oldID string) (bool, error) {
+	var other bool
+	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM external_call_outbox WHERE dedupe_key = $2 AND user_id <> $1
+			AND coalesce(payload->>'released', '') <> 'true')
+		OR EXISTS(SELECT 1 FROM bonus_accrual_log WHERE idempotency_key IN ($3, $4, $5) AND user_id <> $1)
+		OR EXISTS(SELECT 1 FROM bonus_accrual_log WHERE idempotency_key LIKE 'merge\_review:%' AND payload->>'old_id' = $6
+			AND user_id <> $1 AND payload->>'why' <> 'old_db_claimed')`,
+		userID, KeyMergeFinalizeOld(oldID), "merge:old:"+oldID, "merge_sums:old:"+oldID, KeyMergeClaim(oldID), oldID).Scan(&other)
+	return other, err
+}
+
+// mergeReviewed — у карты есть строка разбора по записи oldID ("" — по любой записи).
+func mergeReviewed(ctx context.Context, q queryer, userID int64, oldID string) (bool, error) {
+	var held bool
+	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM bonus_accrual_log WHERE idempotency_key LIKE 'merge\_review:' || $1::bigint || ':%'
+		AND ($2 = '' OR payload->>'old_id' = $2))`, userID, oldID).Scan(&held)
+	return held, err
+}
+
+// MergeHeld — у карты есть разбор переноса: следующие события не ставят перенос автоматически (разбор липкий).
+func MergeHeld(ctx context.Context, q queryer, userID int64) (bool, error) {
+	return mergeReviewed(ctx, q, userID, "")
 }

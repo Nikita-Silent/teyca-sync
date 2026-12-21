@@ -266,7 +266,7 @@ func TestEmailConflict(t *testing.T) {
 
 func TestMergeEnqueuedWithoutSummingUsers(t *testing.T) {
 	oldPool, oldURL := freshPool(t, false)
-	if _, err := oldPool.Exec(context.Background(), `CREATE TABLE users (phone text, balance bigint, summ numeric, summ_all text, check_count int);
+	if _, err := oldPool.Exec(context.Background(), `CREATE TABLE users (phone text, balance bigint, summ numeric, summ_all text, check_count int, id serial);
 		INSERT INTO users VALUES ('+7 (900) 123-45-67', 12345, 1000.50, '+0012.50', 4), ('+7 (900) 000-00-02', NULL, NULL, '1e-002', NULL)`); err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestMergeEnqueuedWithoutSummingUsers(t *testing.T) {
 	if got := e.val(`SELECT summ FROM users WHERE user_id = 1`); got != 50.0 {
 		t.Fatalf("users.summ = %v, want Teyca value only (В2)", got)
 	}
-	p := e.val(`SELECT payload::text FROM external_call_outbox WHERE dedupe_key = 'merge-finalize:1'`).(string)
+	p := e.val(`SELECT payload::text FROM external_call_outbox WHERE dedupe_key = 'merge-finalize:old:1'`).(string)
 	for _, want := range []string{`"old_bonus_value": 123`, `"summ": 1000.50`, `"summ_all": 12.5`, `"visits": 4`, `"bonus_done": false`, `"merge_key2_value": "merge `} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("merge payload %s lacks %s", p, want)
@@ -285,7 +285,7 @@ func TestMergeEnqueuedWithoutSummingUsers(t *testing.T) {
 	// Экспонента с ведущими нулями — как float('1e-002') в Python.
 	e.push("CREATE", map[string]any{"user_id": 2, "email": "b@ok.test", "phone": "89000000002"}, t0, t0)
 	e.run()
-	if got := e.val(`SELECT payload->'old_sums'->>'summ_all' FROM external_call_outbox WHERE dedupe_key = 'merge-finalize:2'`); got != "0.01" {
+	if got := e.val(`SELECT payload->'old_sums'->>'summ_all' FROM external_call_outbox WHERE dedupe_key = 'merge-finalize:old:2'`); got != "0.01" {
 		t.Fatalf("old_sums.summ_all = %v", got)
 	}
 	// После merge_log история больше не читается и задача не ставится заново.
@@ -496,7 +496,7 @@ func TestMergeWithOwnerOldSchema(t *testing.T) {
 		average_check integer, balance integer, check_count integer, check_sum integer, base_coefficient numeric,
 		coefficient numeric, withdraw_percent integer, last_visit_date timestamp, osmi_setup boolean);
 		INSERT INTO users (user_id, phone, average_check, balance, check_count, check_sum, base_coefficient)
-		VALUES (1, '+7 (900) 123-45-67', 450, 15099, 7, 3150, 1.5)`); err != nil {
+		VALUES (41, '+7 (900) 123-45-67', 450, 15099, 7, 3150, 1.5)`); err != nil {
 		t.Fatal(err)
 	}
 	e := newEnv(t, oldURL)
@@ -506,7 +506,7 @@ func TestMergeWithOwnerOldSchema(t *testing.T) {
 		t.Fatalf("inbox = %v", got)
 	}
 	if got := e.val(`SELECT (payload->'old_sums')::text || '|' || (payload->>'old_bonus_value') FROM external_call_outbox
-		WHERE dedupe_key = 'merge-finalize:1'`); got != `{"summ": 3150, "visits": 7, "summ_all": 3150, "visits_all": 7}|150` {
+		WHERE dedupe_key = 'merge-finalize:old:41'`); got != `{"summ": 3150, "visits": 7, "summ_all": 3150, "visits_all": 7}|150` {
 		t.Fatalf("merge payload = %v", got)
 	}
 }
@@ -532,7 +532,7 @@ func TestDeleteLockOrderWithOutboxBlock(t *testing.T) {
 		CREATE TRIGGER slow AFTER DELETE ON listmonk_users FOR EACH ROW EXECUTE FUNCTION slow()`)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, `{}`) }))
 	defer srv.Close()
-	d := &outbox.Dispatcher{Pool: e.pool, OldDB: oldb.New(""),
+	d := &outbox.Dispatcher{Pool: e.pool,
 		Teyca:  &teyca.Client{BaseURL: srv.URL, Token: "t", HTTP: &http.Client{Timeout: 5 * time.Second}},
 		Budget: &teyca.Budget{Pool: e.pool, Limits: teyca.Limits{100, 100, 100, 100}}}
 	e.push("DELETE", map[string]any{"user_id": 1}, t0.Add(time.Minute), t0.Add(time.Minute))
@@ -562,5 +562,336 @@ func TestWorkerBeats(t *testing.T) {
 	e.w.Run(ctx)
 	if n.Load() < 2 {
 		t.Fatalf("beats = %d", n.Load())
+	}
+}
+
+// Перенос старого баланса уникален по записи старой БД: вторая карта с тем же телефоном, смена телефона
+// на чужой, DELETE и новая карта не получают денег второй раз — только ручной разбор.
+func TestMergeUniqueByOldRecord(t *testing.T) {
+	oldPool, oldURL := freshPool(t, false)
+	if _, err := oldPool.Exec(context.Background(), `CREATE TABLE users (user_id bigint, phone text, balance bigint, check_sum int);
+		INSERT INTO users VALUES (501, '+7 (900) 111-11-11', 10000, 1), (502, '89002222222', 20000, 2),
+			(503, '89003333333', 30000, 3), (504, '89003333333', 40000, 4), (505, '89005555555', 0, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	e := newEnv(t, oldURL)
+	at := t0
+	ev := func(typ string, uid int, phone string) {
+		t.Helper()
+		at = at.Add(time.Minute)
+		e.push(typ, map[string]any{"user_id": uid, "email": fmt.Sprintf("u%d@ok.test", uid), "phone": phone}, at, at)
+		e.run()
+	}
+	tasks := func() any {
+		return e.val(`SELECT coalesce(string_agg(dedupe_key || '>' || user_id, ',' ORDER BY id), '') FROM external_call_outbox
+			WHERE operation = 'merge_finalize'`)
+	}
+	reviews := func() any {
+		return e.val(`SELECT coalesce(string_agg(idempotency_key || '=' || (payload->>'why'), ',' ORDER BY id), '')
+			FROM bonus_accrual_log WHERE payload->>'state' = 'needs_review'`)
+	}
+
+	ev("CREATE", 1, "89001111111")
+	if got := tasks(); got != "merge-finalize:old:501>1" {
+		t.Fatalf("first card: tasks = %v", got)
+	}
+	// Вторая карта с тем же телефоном.
+	ev("CREATE", 2, "79001111111")
+	if got := tasks(); got != "merge-finalize:old:501>1" {
+		t.Fatalf("second card must not get a merge task: %v", got)
+	}
+	if got := reviews(); got != "merge_review:2:501=old_db_claimed" {
+		t.Fatalf("second card: reviews = %v", got)
+	}
+	// Смена телефона на чужой: и на уже перенесённую запись, и на свободную.
+	ev("CREATE", 3, "89005555555") // запись без истории — переноса нет
+	ev("UPDATE", 3, "89001111111")
+	ev("UPDATE", 3, "89002222222")
+	if got := tasks(); got != "merge-finalize:old:501>1" {
+		t.Fatalf("phone change must not enqueue merge: %v", got)
+	}
+	// Второй сменённый номер — уже под разбором карты (разбор липкий).
+	if got := reviews(); got != "merge_review:2:501=old_db_claimed,merge_review:3:501=phone_changed,merge_review:3:502=card_on_review" {
+		t.Fatalf("phone change: reviews = %v", got)
+	}
+	// DELETE и повторный CREATE той же карты — без второй задачи; новая карта после DELETE — разбор.
+	ev("DELETE", 1, "89001111111")
+	ev("CREATE", 1, "89001111111")
+	ev("CREATE", 4, "89001111111")
+	if got := tasks(); got != "merge-finalize:old:501>1" {
+		t.Fatalf("after DELETE: tasks = %v", got)
+	}
+	if got := e.val(`SELECT count(*) FROM bonus_accrual_log WHERE idempotency_key LIKE 'merge_review:1:%'`); got != int64(0) {
+		t.Fatalf("re-created card must not go to review")
+	}
+	if got := e.val(`SELECT payload->>'why' FROM bonus_accrual_log WHERE idempotency_key = 'merge_review:4:501'`); got != "old_db_claimed" {
+		t.Fatalf("new card after DELETE: %v", got)
+	}
+	// Несколько записей с историей по одному телефону — разбор без задачи; повтор события строку не множит.
+	ev("CREATE", 5, "89003333333")
+	ev("UPDATE", 5, "89003333333")
+	if got := e.val(`SELECT count(*)::text || (SELECT count(*) FROM external_call_outbox WHERE user_id = 5 AND operation = 'merge_finalize')
+		FROM bonus_accrual_log WHERE idempotency_key = 'merge_review:5:ambiguous'`); got != "10" {
+		t.Fatalf("ambiguous: reviews|tasks = %v", got)
+	}
+}
+
+// Слияния до привязки к ID: своя старая задача не дублируется, чужая карта с тем же телефоном — разбор
+// (запись закреплена за слитой картой при первом переносе).
+func TestMergeRespectsLegacyKeys(t *testing.T) {
+	oldPool, oldURL := freshPool(t, false)
+	if _, err := oldPool.Exec(context.Background(), `CREATE TABLE users (user_id bigint, phone text, balance bigint, check_sum int);
+		INSERT INTO users VALUES (501, '89001111111', 10000, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	e := newEnv(t, oldURL)
+	e.exec(`INSERT INTO users (user_id, phone, created_at, updated_at, version) VALUES (7, '+79001111111', now(), now(), 1);
+		INSERT INTO merge_log (user_id) VALUES (7);
+		INSERT INTO bonus_accrual_log (user_id, reason, idempotency_key, status, payload, created_at, updated_at)
+		VALUES (1, 'merge_old_db', 'merge:1', 'done', '{"state":"done"}', now(), now())`)
+	e.backfill()
+	e.push("CREATE", map[string]any{"user_id": 1, "email": "a@ok.test", "phone": "89001111111"}, t0, t0)
+	e.run()
+	e.push("CREATE", map[string]any{"user_id": 2, "email": "b@ok.test", "phone": "89001111111"}, t0, t0)
+	e.run()
+	if got := e.val(`SELECT count(*) FROM external_call_outbox WHERE operation = 'merge_finalize'`); got != int64(0) {
+		t.Fatalf("legacy merges must block new tasks")
+	}
+	if got := e.val(`SELECT string_agg(idempotency_key || '=' || (payload->>'why'), ',') FROM bonus_accrual_log
+		WHERE payload->>'state' = 'needs_review'`); got != "merge_review:2:501=old_db_claimed" {
+		t.Fatalf("reviews = %v", got)
+	}
+}
+
+// oldHistory создаёт старую БД с таблицей users (user_id, phone, balance, check_sum) и строками rows.
+func oldHistory(t *testing.T, rows string) string {
+	t.Helper()
+	oldPool, oldURL := freshPool(t, false)
+	if _, err := oldPool.Exec(context.Background(), `CREATE TABLE users (user_id bigint, phone text, balance bigint, check_sum int);
+		INSERT INTO users VALUES `+rows); err != nil {
+		t.Fatal(err)
+	}
+	return oldURL
+}
+
+func (e *env) ev(typ string, uid int, phone any) {
+	e.t.Helper()
+	at := time.Now()
+	pass := map[string]any{"user_id": uid, "email": fmt.Sprintf("u%d@ok.test", uid)}
+	if phone != nil {
+		pass["phone"] = phone
+	}
+	e.push(typ, pass, at, at)
+	e.run()
+}
+
+// backfill — закрепление прежних слияний, как при старте serve.
+func (e *env) backfill() {
+	e.t.Helper()
+	if err := BackfillLegacyClaims(context.Background(), e.pool, e.w.H.OldDB); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *env) claims() any {
+	return e.val(`SELECT coalesce(string_agg(substr(idempotency_key, 17) || '>' || user_id || ':' || (payload->>'proof'), ','
+		ORDER BY idempotency_key), '') FROM bonus_accrual_log WHERE idempotency_key LIKE 'merge\_claim:old:%'`)
+}
+
+func (e *env) mergeTasks() any {
+	return e.val(`SELECT coalesce(string_agg(dedupe_key || '>' || user_id, ',' ORDER BY id), '') FROM external_call_outbox
+		WHERE operation = 'merge_finalize'`)
+}
+
+func (e *env) reviews() any {
+	return e.val(`SELECT coalesce(string_agg(idempotency_key || '=' || (payload->>'why'), ',' ORDER BY id), '')
+		FROM bonus_accrual_log WHERE idempotency_key LIKE 'merge\_review:%'`)
+}
+
+// Разбор липкий: следующий UPDATE с тем же телефоном (и после закрытия строки разбора) не ставит перенос,
+// а запись под разбором не уходит другой карте. Первое заполнение телефона — не смена: обычный перенос.
+func TestMergeReviewIsSticky(t *testing.T) {
+	e := newEnv(t, oldHistory(t, `(601, '89006000001', 10000, 1), (602, '89006000002', 20000, 2)`))
+	e.ev("CREATE", 3, "89009999999") // по этому номеру истории нет
+	e.ev("UPDATE", 3, "89006000002")
+	e.ev("UPDATE", 3, "89006000002")
+	if got, rv := e.mergeTasks(), e.reviews(); got != "" || rv != "merge_review:3:602=phone_changed" {
+		t.Fatalf("repeated UPDATE: tasks = %v, reviews = %v", got, rv)
+	}
+	e.exec(`UPDATE bonus_accrual_log SET status = 'done', payload = payload || '{"state":"done","resolution":"credited_manually"}'
+		WHERE idempotency_key = 'merge_review:3:602'`)
+	e.ev("UPDATE", 3, "89006000002")
+	if got := e.mergeTasks(); got != "" {
+		t.Fatalf("resolved review must not let auto transfer: %v", got)
+	}
+	e.ev("CREATE", 4, "89006000002")
+	if got, rv := e.mergeTasks(), e.reviews(); got != "" || rv != "merge_review:3:602=phone_changed,merge_review:4:602=old_db_claimed" {
+		t.Fatalf("record under review taken by another card: tasks = %v, reviews = %v", got, rv)
+	}
+	// Карта без телефона получает его впервые — обычный перенос.
+	e.ev("CREATE", 5, nil)
+	e.ev("UPDATE", 5, "89006000001")
+	if got := e.mergeTasks(); got != "merge-finalize:old:601>5" {
+		t.Fatalf("first phone: tasks = %v", got)
+	}
+}
+
+// Запись, перенесённая до привязки к ID (Python, прежний Go), не переносится снова: ни после DELETE слитой
+// карты (users, merge_log и журнал Python удалены), ни после смены её телефона.
+func TestLegacyMergeClaimsSurviveDelete(t *testing.T) {
+	e := newEnv(t, oldHistory(t, `(501, '89005000001', 10000, 1), (502, '89005000002', 20000, 2), (503, '89005000003', 30000, 3),
+		(504, '89005000004', 40000, 4)`))
+	// Карта 7: слита Python и удалена — остались задача и её событие в inbox. Карта 8: слита, потом сменила
+	// телефон (событие слияния — в merge_log). Карта 9: слита, телефон прежний, события нет.
+	e.exec(`INSERT INTO external_call_outbox (operation, dedupe_key, user_id, status, payload, attempts, source_event_id, created_at, updated_at)
+			VALUES ('merge_finalize', 'merge-finalize:7', 7, 'done', '{"bonus_done":true,"merge_logged":true}', 1, 'h7', now(), now());
+		INSERT INTO webhook_inbox (source_event_id, event_type, payload, status, attempts, created_at, updated_at) VALUES
+			('h7', 'CREATE', '{"type":"CREATE","pass":{"user_id":7,"phone":"+7 900 500-00-01"}}', 'done', 1, now(), now()),
+			('h8', 'CREATE', '{"type":"CREATE","pass":{"user_id":"8","phone":"89005000002"}}', 'done', 1, now(), now());
+		INSERT INTO users (user_id, phone, created_at, updated_at, version) VALUES (8, '89008888888', now(), now(), 1),
+			(9, '89005000003', now(), now(), 1);
+		INSERT INTO merge_log (user_id, source_event_id) VALUES (8, 'h8'), (9, NULL)`)
+	e.backfill()
+	if got := e.claims(); got != "501>7:source_event,502>8:source_event,503>9:candidate" {
+		t.Fatalf("claims = %v", got)
+	}
+	e.ev("CREATE", 10, "89005000001")
+	e.ev("CREATE", 11, "89005000002")
+	e.ev("CREATE", 12, "89005000003")
+	e.ev("CREATE", 13, "89005000004") // запись ничья — обычный перенос
+	if got, rv := e.mergeTasks(), e.reviews(); got != "merge-finalize:7>7,merge-finalize:old:504>13" ||
+		rv != "merge_review:10:501=old_db_claimed,merge_review:11:502=old_db_claimed,merge_review:12:503=old_db_claimed" {
+		t.Fatalf("tasks = %v, reviews = %v", got, rv)
+	}
+	// Повторный CREATE слитой карты — без переноса и без разбора.
+	e.ev("CREATE", 7, "89005000001")
+	if got, rv := e.mergeTasks(), e.reviews(); got != "merge-finalize:7>7,merge-finalize:old:504>13" || strings.Contains(rv.(string), ":7:") {
+		t.Fatalf("re-created legacy card: tasks = %v, reviews = %v", got, rv)
+	}
+	if got := e.val(`SELECT count(*) FROM bonus_accrual_log WHERE idempotency_key = 'merge_claim_backfill:v1'`); got != int64(1) {
+		t.Fatalf("backfill marker = %v", got)
+	}
+}
+
+// Задача, закрытая без денег (карту удалили до переноса), освобождает запись: её получает следующая карта.
+func TestReleasedMergeTaskRearmed(t *testing.T) {
+	e := newEnv(t, oldHistory(t, `(501, '89005000001', 10000, 1)`))
+	e.ev("CREATE", 1, "89005000001")
+	e.ev("DELETE", 1, nil)
+	e.exec(`UPDATE external_call_outbox SET status = 'done', payload = payload || '{"released":true}'
+		WHERE dedupe_key = 'merge-finalize:old:501'`) // так закрывает dispatcher (outbox: TestMergeReleasedWithoutMoney)
+	e.ev("CREATE", 2, "89005000001")
+	if got, rv := e.val(`SELECT user_id::text || status FROM external_call_outbox WHERE dedupe_key = 'merge-finalize:old:501'`),
+		e.reviews(); got != "2pending" || rv != "" {
+		t.Fatalf("task = %v, reviews = %v", got, rv)
+	}
+}
+
+// Больше maxMatches записей по телефону или запись без ID — разбор, а не выбор наугад или тихий пропуск.
+func TestOldDBOverflowAndNoID(t *testing.T) {
+	rows := "(1, '89001000000', 10000, 1)"
+	for i := 2; i <= 11; i++ {
+		rows += fmt.Sprintf(", (%d, '89001000000', NULL, NULL)", i)
+	}
+	e := newEnv(t, oldHistory(t, rows+", (NULL, '89002000000', 10000, 1)"))
+	e.ev("CREATE", 1, "89001000000")
+	e.ev("CREATE", 2, "89002000000")
+	if got, rv := e.mergeTasks(), e.reviews(); got != "" || rv != "merge_review:1:ambiguous=old_db_ambiguous,merge_review:2:ambiguous=old_db_ambiguous" {
+		t.Fatalf("tasks = %v, reviews = %v", got, rv)
+	}
+}
+
+// Закрепление при старте: доказанный источник (событие слияния) закрепляет только свою запись — телефон,
+// полученный картой позже, запись не занимает; задача, закрытая без денег, и неприменённые события слиянием
+// не считаются; события разбираются как при приёме (pass_data, user_id строкой); несколько записей с историей
+// на телефоне — кандидаты; карта без телефона — в отметке. Повторный старт ничего не делает.
+func TestBackfillProofAndCandidates(t *testing.T) {
+	e := newEnv(t, oldHistory(t, `(801, '89008000001', 10000, 1), (802, '89008000002', 10000, 1),
+		(803, '89008000003', 10000, 1), (804, '89008000005', 10000, 1), (805, '89008000005', 20000, 1),
+		(806, '89008000006', 10000, 1), (807, '89008000007', 10000, 1), (808, '89008000008', NULL, NULL)`))
+	e.exec(`INSERT INTO webhook_inbox (source_event_id, event_type, payload, status, attempts, created_at, updated_at) VALUES
+			('e20', 'CREATE', '{"type":"CREATE","pass":{"user_id":20,"phone":"89008000001"}}', 'done', 1, now(), now()),
+			('e20b', 'UPDATE', '{"type":"UPDATE","pass":{"user_id":20,"phone":"89008000002"}}', 'done', 1, now(), now()),
+			('e21', 'CREATE', '{"type":"CREATE","pass":{"user_id":21,"phone":"89008000003"}}', 'done', 1, now(), now()),
+			('e22', 'CREATE', '{"type":"CREATE","pass_data":{"user_id":" 022 ","phone":"8 (900) 800-00-06"}}', 'done', 1, now(), now()),
+			('e22b', 'UPDATE', '{"type":"UPDATE","pass":{"user_id":22,"phone":"89008000007"}}', 'dead', 1, now(), now()),
+			('e22c', 'UPDATE', '{"type":"UPDATE","pass":{"user_id":22,"phone":"89008000008"}}', 'done', 1, now(), now()),
+			('e23', 'CREATE', '{"type":"CREATE","pass":{"user_id":23,"phone":"89008000005"}}', 'done', 1, now(), now());
+		INSERT INTO users (user_id, phone, created_at, updated_at, version) VALUES (20, '89008000002', now(), now(), 1);
+		INSERT INTO merge_log (user_id, source_event_id) VALUES (20, 'e20'), (22, NULL), (23, 'e23'), (24, NULL);
+		INSERT INTO external_call_outbox (operation, dedupe_key, user_id, status, payload, attempts, source_event_id, created_at, updated_at)
+			VALUES ('merge_finalize', 'merge-finalize:21', 21, 'done', '{"bonus_done":false,"merge_logged":false}', 1, 'e21', now(), now())`)
+	e.backfill()
+	if got := e.claims(); got != "801>20:source_event,804>23:candidate,805>23:candidate,806>22:candidate" {
+		t.Fatalf("claims = %v", got)
+	}
+	if got := e.val(`SELECT (payload->>'merged_cards') || '/' || (payload->>'unmapped_cards') || '/' || (payload->'unmapped_users')::text
+		FROM bonus_accrual_log WHERE idempotency_key = 'merge_claim_backfill:v1'`); got != "4/1/[24]" {
+		t.Fatalf("marker = %v", got)
+	}
+	e.ev("CREATE", 30, "89008000002") // телефон, полученный слитой картой позже, — запись не её
+	e.ev("CREATE", 31, "89008000001")
+	e.ev("CREATE", 32, "89008000003")
+	if got, rv := e.mergeTasks(), e.reviews(); got != "merge-finalize:21>21,merge-finalize:old:802>30,merge-finalize:old:803>32" ||
+		rv != "merge_review:31:801=old_db_claimed" {
+		t.Fatalf("tasks = %v, reviews = %v", got, rv)
+	}
+	e.exec(`INSERT INTO merge_log (user_id, source_event_id) VALUES (25, 'e20')`)
+	e.backfill()
+	if got := e.val(`SELECT count(*) FROM bonus_accrual_log WHERE idempotency_key LIKE 'merge\_claim:%'`); got != int64(4) {
+		t.Fatalf("second start claimed again: %v", got)
+	}
+}
+
+// Без старой БД закреплять нечего и отметка не ставится: закрепление выполнится, когда её настроят.
+func TestBackfillWaitsForOldDB(t *testing.T) {
+	e := newEnv(t, "")
+	e.exec(`INSERT INTO merge_log (user_id) VALUES (1)`)
+	e.backfill()
+	if got := e.val(`SELECT count(*) FROM bonus_accrual_log`); got != int64(0) {
+		t.Fatalf("journal rows = %v", got)
+	}
+}
+
+// Телефон события для задачи Python — с разбором как при приёме; событие другой карты не подходит.
+func TestEventPhone(t *testing.T) {
+	e := newEnv(t, "")
+	e.exec(`INSERT INTO webhook_inbox (source_event_id, event_type, payload, status, attempts, created_at, updated_at) VALUES
+		('a', 'UPDATE', '{"type":"UPDATE","pass_data":{"user_id":"7.0","phone":89001112233}}', 'done', 1, now(), now())`)
+	for _, c := range []struct {
+		id   string
+		uid  int64
+		want string
+	}{{"a", 7, "9001112233"}, {"a", 8, ""}, {"missing", 7, ""}} {
+		if got, err := EventPhone(context.Background(), e.pool, c.id, c.uid); err != nil || got != c.want {
+			t.Fatalf("%s/%d: %q, %v", c.id, c.uid, got, err)
+		}
+	}
+}
+
+// Открытая задача Python источник при старте не закрепляет (его резервирует dispatcher перед деньгами):
+// запись уходит завершённому слиянию, даже если у открытой задачи меньший user_id. Две карты с доказанным
+// переносом одной записи — разбор у второй. Dead-задача (исход неизвестен) — кандидат, слабее завершённого.
+func TestBackfillCompleteBeatsOpen(t *testing.T) {
+	e := newEnv(t, oldHistory(t, `(801, '89008000001', 10000, 1), (802, '89008000002', 10000, 1), (803, '89008000003', 10000, 1)`))
+	e.exec(`INSERT INTO webhook_inbox (source_event_id, event_type, payload, status, attempts, created_at, updated_at) VALUES
+			('e20', 'CREATE', '{"type":"CREATE","pass":{"user_id":20,"phone":"89008000001"}}', 'done', 1, now(), now()),
+			('e21', 'CREATE', '{"type":"CREATE","pass":{"user_id":21,"phone":"89008000001"}}', 'done', 1, now(), now()),
+			('e22', 'CREATE', '{"type":"CREATE","pass":{"user_id":22,"phone":"89008000002"}}', 'done', 1, now(), now()),
+			('e23', 'CREATE', '{"type":"CREATE","pass":{"user_id":23,"phone":"89008000002"}}', 'done', 1, now(), now()),
+			('e24', 'CREATE', '{"type":"CREATE","pass":{"user_id":24,"phone":"89008000003"}}', 'done', 1, now(), now()),
+			('e25', 'CREATE', '{"type":"CREATE","pass":{"user_id":25,"phone":"89008000003"}}', 'done', 1, now(), now());
+		INSERT INTO merge_log (user_id, source_event_id) VALUES (21, 'e21'), (22, 'e22'), (23, 'e23'), (25, 'e25');
+		INSERT INTO external_call_outbox (operation, dedupe_key, user_id, status, payload, attempts, source_event_id, created_at, updated_at)
+			VALUES ('merge_finalize', 'merge-finalize:20', 20, 'pending', '{"bonus_done":false}', 0, 'e20', now(), now()),
+				('merge_finalize', 'merge-finalize:24', 24, 'dead', '{"bonus_done":false}', 25, 'e24', now(), now())`)
+	e.backfill()
+	if got, rv := e.claims(), e.reviews(); got != "801>21:source_event,802>22:source_event,803>25:source_event" ||
+		rv != "merge_review:23:802=legacy_conflict" {
+		t.Fatalf("claims = %v, reviews = %v", got, rv)
+	}
+	if got := e.val(`SELECT (payload->>'open_cards') || '/' || (payload->>'conflicts') || '/' || (payload->>'id_column')
+		FROM bonus_accrual_log WHERE idempotency_key = 'merge_claim_backfill:v1'`); got != "1/1/user_id" {
+		t.Fatalf("marker = %v", got)
 	}
 }

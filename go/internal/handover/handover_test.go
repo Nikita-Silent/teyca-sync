@@ -19,6 +19,7 @@ import (
 
 	"github.com/Nikita-Silent/teyca-sync/go/internal/db"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/handover"
+	"github.com/Nikita-Silent/teyca-sync/go/internal/inbox"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/oldb"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/outbox"
 	"github.com/Nikita-Silent/teyca-sync/go/internal/teyca"
@@ -46,6 +47,18 @@ func (e *env) takeover(notSent map[string]bool, apply bool) (handover.Report, er
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
+	pool, _ := tempDB(t)
+	conn := stdlib.OpenDBFromPool(pool)
+	t.Cleanup(func() { _ = conn.Close() })
+	if err := db.Migrate(context.Background(), conn); err != nil {
+		t.Fatal(err)
+	}
+	return &env{t: t, pool: pool, conn: conn}
+}
+
+// tempDB — пустая база на сервере TEST_DATABASE_URL, удаляется после теста.
+func tempDB(t *testing.T) (*pgxpool.Pool, string) {
+	t.Helper()
 	admin := os.Getenv("TEST_DATABASE_URL")
 	if admin == "" {
 		t.Skip("TEST_DATABASE_URL not set")
@@ -70,12 +83,7 @@ func newEnv(t *testing.T) *env {
 		pool.Close()
 		_, _ = ap.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)")
 	})
-	conn := stdlib.OpenDBFromPool(pool)
-	t.Cleanup(func() { _ = conn.Close() })
-	if err := db.Migrate(ctx, conn); err != nil {
-		t.Fatal(err)
-	}
-	return &env{t: t, pool: pool, conn: conn}
+	return pool, u.String()
 }
 
 func (e *env) exec(q string, args ...any) {
@@ -231,7 +239,19 @@ func TestDispatcherAfterTakeover(t *testing.T) {
 	if _, err := e.takeover(map[string]bool{"merge:2": true}, true); err != nil {
 		t.Fatal(err)
 	}
-	e.exec(`UPDATE external_call_outbox SET next_retry_at = NULL, status = 'pending'`)
+	e.exec(`UPDATE external_call_outbox SET next_retry_at = NULL, status = 'pending', source_event_id = 'ev' || user_id;
+		UPDATE users SET phone = '8900700000' || user_id;
+		INSERT INTO webhook_inbox (source_event_id, event_type, payload, status, attempts, created_at, updated_at)
+		SELECT 'ev' || user_id, 'UPDATE', jsonb_build_object('type', 'UPDATE', 'pass', jsonb_build_object('user_id', user_id, 'phone', phone)),
+			'done', 1, now(), now() FROM users`)
+	// Источник задачи Python — запись старой БД по телефону события постановки (бонус-only: сумм нет).
+	oldPool, oldURL := tempDB(t)
+	if _, err := oldPool.Exec(context.Background(), `CREATE TABLE users (user_id bigint, phone text, balance bigint);
+		INSERT INTO users VALUES (701, '89007000001', 15000), (702, '89007000002', 7000)`); err != nil {
+		t.Fatal(err)
+	}
+	old := oldb.New(oldURL)
+	defer old.Close()
 	var posts [3]atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
@@ -245,9 +265,12 @@ func TestDispatcherAfterTakeover(t *testing.T) {
 		_, _ = io.WriteString(w, `{}`)
 	}))
 	defer srv.Close()
-	d := &outbox.Dispatcher{Pool: e.pool, OldDB: oldb.New(""),
+	d := &outbox.Dispatcher{Pool: e.pool,
 		Teyca:  &teyca.Client{BaseURL: srv.URL, Token: "t", HTTP: &http.Client{Timeout: 5 * time.Second}},
-		Budget: &teyca.Budget{Pool: e.pool, Limits: teyca.Limits{100, 100, 100, 100}}}
+		Budget: &teyca.Budget{Pool: e.pool, Limits: teyca.Limits{100, 100, 100, 100}}, OldDB: old,
+		EventPhone: func(ctx context.Context, id string, uid int64) (string, error) {
+			return inbox.EventPhone(ctx, e.pool, id, uid)
+		}}
 	for i := 0; i < 20; i++ { // до пустой очереди
 		worked, err := d.RunOnce(context.Background())
 		if err != nil {
@@ -263,7 +286,9 @@ func TestDispatcherAfterTakeover(t *testing.T) {
 	if posts[1].Load() != 0 || posts[2].Load() != 1 {
 		t.Fatalf("POST: user 1 = %d, user 2 = %d", posts[1].Load(), posts[2].Load())
 	}
-	if got := e.journal(); got != "merge:1:needs_review:needs_review:true,merge:2:done:done:false" {
+	// Запись каждой задачи зарезервирована за картой до денежного шага.
+	if got := e.journal(); got != "merge:1:needs_review:needs_review:true,merge:2:done:done:false,"+
+		"merge_claim:old:701:done:done:-,merge_claim:old:702:done:done:-" {
 		t.Fatalf("journal = %s", got)
 	}
 }

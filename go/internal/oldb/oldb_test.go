@@ -35,7 +35,7 @@ func oldDB(t *testing.T, ddl string, rows ...string) *Repo {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range append([]string{"CREATE TABLE users (" + ddl + ")"}, rows...) {
+	for _, q := range append([]string{"CREATE TABLE users (" + ddl + ", id serial)"}, rows...) {
 		if _, err := p.Exec(ctx, q); err != nil {
 			t.Fatal(err)
 		}
@@ -136,5 +136,36 @@ func TestOwnerSchema(t *testing.T) {
 	d, err = r.Get(context.Background(), ptr("89004445566"))
 	if err != nil || d == nil || d.HasMergeData() {
 		t.Fatalf("all-NULL row: %+v %v", d, err)
+	}
+}
+
+// Ключ переноса — уникальная колонка ID: повторяющийся user_id не годится, берётся id; повторяется и он —
+// ID нет, перенос только через разбор.
+func TestIDColumnMustBeUnique(t *testing.T) {
+	r := oldDB(t, "user_id bigint, phone text, balance bigint",
+		"INSERT INTO users (user_id, phone, balance) VALUES (5, '89001110001', 10000), (5, '89001110002', 20000)")
+	d, err := r.Get(context.Background(), ptr("89001110002"))
+	if err != nil || d == nil || d.ID != "2" {
+		t.Fatalf("Get = %+v, %v", d, err)
+	}
+	r = oldDB(t, "user_id bigint, phone text, balance bigint",
+		"INSERT INTO users (user_id, phone, balance) VALUES (5, '89001110001', 10000), (5, '89001110002', 20000)",
+		"UPDATE users SET id = 1")
+	if d, err := r.Get(context.Background(), ptr("89001110002")); err != nil || d == nil || !d.Ambiguous {
+		t.Fatalf("no unique id: Get = %+v, %v", d, err)
+	}
+	if ok, err := r.Ready(context.Background()); err != nil || ok {
+		t.Fatalf("Ready = %v, %v", ok, err)
+	}
+}
+
+// Колонка ID закреплена отметкой: экспорт заменили и user_id стал повторяться — на id не переходим
+// (ключи *:old:<ID> поменяли бы смысл), ID нет — разбор.
+func TestPinnedIDColumn(t *testing.T) {
+	r := oldDB(t, "user_id bigint, phone text, balance bigint",
+		"INSERT INTO users (user_id, phone, balance) VALUES (5, '89001110001', 10000), (5, '89001110002', 20000)")
+	r.Pin("user_id")
+	if d, err := r.Get(context.Background(), ptr("89001110002")); err != nil || d == nil || !d.Ambiguous || r.IDColumn() != "" {
+		t.Fatalf("Get = %+v, %v, column %q", d, err, r.IDColumn())
 	}
 }

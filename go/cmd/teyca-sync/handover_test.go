@@ -17,26 +17,27 @@ import (
 	"github.com/Nikita-Silent/teyca-sync/go/internal/db"
 )
 
-// healthcheck: 200 на /live — успех, иначе и без ответа — ошибка (Docker перезапустит контейнер).
+// healthcheck: 200 на /health — успех, иначе и без ответа — ошибка (Docker перезапустит контейнер).
 func TestHealthcheck(t *testing.T) {
 	status := http.StatusOK
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/live" {
+		if r.URL.Path != "/health" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		w.WriteHeader(status)
 	}))
 	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
-	if err := run([]string{"healthcheck"}, ":"+port); err != nil {
+	t.Setenv("SERVICE_ADDR", "0.0.0.0:"+port) // адрес привязки: проверка идёт на 127.0.0.1
+	if err := run([]string{"healthcheck"}, ":1"); err != nil {
 		t.Fatal(err)
 	}
 	status = http.StatusServiceUnavailable
-	if err := run([]string{"healthcheck"}, ":"+port); err == nil {
+	if err := run([]string{"healthcheck"}, ":1"); err == nil {
 		t.Fatal("503 accepted")
 	}
 	srv.Close()
-	if err := run([]string{"healthcheck"}, ":"+port); err == nil {
+	if err := run([]string{"healthcheck"}, ":1"); err == nil {
 		t.Fatal("no server accepted")
 	}
 }
