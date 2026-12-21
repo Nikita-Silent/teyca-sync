@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.14"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -667,15 +667,15 @@ wheels = [
 
 [[package]]
 name = "lefthook"
-version = "2.1.10"
+version = "2.3.3"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f2/a7/ff54e6b498de6daa9ca5f02e77f943923924ae6aa2d0babc0334507bd0e2/lefthook-2.1.10-py3-none-macosx_10_15_x86_64.whl", hash = "sha256:8ae438e6a6a2984e7f7e1eef43ae08a5a1f99999a75f911f52e33106f1b198ff", size = 5424203, upload-time = "2026-07-08T12:03:27.993Z" },
-    { url = "https://files.pythonhosted.org/packages/93/1d/12274ace64319fe26ed6f394dae463ceae24f504d751d84072cb3bfdbacf/lefthook-2.1.10-py3-none-macosx_11_0_arm64.whl", hash = "sha256:9f468de23f627837ee822beea57473c3ed541fc8bf82b030a3247d773a192b4f", size = 4946329, upload-time = "2026-07-08T12:03:29.912Z" },
-    { url = "https://files.pythonhosted.org/packages/fc/3f/cbd5bcf3d481a8ffda0378b6e90bca3c85f060c085e16002837ceeab56b6/lefthook-2.1.10-py3-none-manylinux_2_17_aarch64.whl", hash = "sha256:115c6b4ba6dd12dc18d8661c61992d46dcfab1e0528f16b6a90664c4fe60c376", size = 4776557, upload-time = "2026-07-08T12:03:31.437Z" },
-    { url = "https://files.pythonhosted.org/packages/0d/52/54798a744c4d656ba39ed5f0e6ccb8a81c6a4c15a3e1448978a40aefd713/lefthook-2.1.10-py3-none-manylinux_2_17_x86_64.whl", hash = "sha256:a635411b4e9263154fd5a64a81df28c628d625ab18c7f071df90e7006d0de748", size = 5356418, upload-time = "2026-07-08T12:03:33.827Z" },
-    { url = "https://files.pythonhosted.org/packages/11/b9/fb10fab6e854e97ed2af8c906ff90b706e850f17d245c6cde59c076e4066/lefthook-2.1.10-py3-none-win_amd64.whl", hash = "sha256:7385e234f14ab65bcaa84ebe7ba6d6b1dafe36be6ad5a9dd852e5add6f1e701e", size = 5506468, upload-time = "2026-07-08T12:03:35.826Z" },
-    { url = "https://files.pythonhosted.org/packages/77/01/054a0a18154dd8127276398a82d9797dd5534ebeeb1d8d61a9b19e6a8ef0/lefthook-2.1.10-py3-none-win_arm64.whl", hash = "sha256:be7b59b9e3483f62a217a632cb4177eaa3f75229916450bd12b99b608c51439d", size = 4858134, upload-time = "2026-07-08T12:03:37.421Z" },
+    { url = "https://files.pythonhosted.org/packages/1a/6b/635089affdd9c0fbee1056fbb76004ea756ff9f0f24683b0245a7bb8e8d9/lefthook-2.3.3-py3-none-macosx_10_15_x86_64.whl", hash = "sha256:df3b7c1c6d11bff3ea7fad20169e0b72c1eee3fdf276768295a0e3a3519935db", size = 5554485, upload-time = "2026-12-14T07:15:18.421Z" },
+    { url = "https://files.pythonhosted.org/packages/44/72/0d5b5e4b810b1afa5228d34e933ed31d02c841b15354d94d4b2ea5e4af64/lefthook-2.3.3-py3-none-macosx_11_0_arm64.whl", hash = "sha256:5534121fcf95b8be45cd94849b90d9465c3cd44daa67dbefb9bc06345182fa58", size = 5067387, upload-time = "2026-12-14T07:15:20.2Z" },
+    { url = "https://files.pythonhosted.org/packages/c7/38/8819f876d9ef08ad29a18ee87c3ff93fd1ea5c0216f20528aab25be67d09/lefthook-2.3.3-py3-none-manylinux_2_17_aarch64.musllinux_1_1_aarch64.whl", hash = "sha256:195166d8def45eccf0bba9c6f4305f05f85ebeb16bac80325c231e09cd98a9e9", size = 4893767, upload-time = "2026-12-14T07:15:21.945Z" },
+    { url = "https://files.pythonhosted.org/packages/75/b3/d430c8787e919ca7636af1d2092848418afe99cac6dd78026be0cc68a7ea/lefthook-2.3.3-py3-none-manylinux_2_17_x86_64.musllinux_1_1_x86_64.whl", hash = "sha256:611685a4fa341049a981191dd7859c90658142c5fe28aa16fd521e689fefcaf1", size = 5479604, upload-time = "2026-12-14T07:15:23.257Z" },
+    { url = "https://files.pythonhosted.org/packages/31/a9/b19ce9874231dcc05cdaa73dff623f0b78db7b97a1ad368fa3cc8579e23b/lefthook-2.3.3-py3-none-win_amd64.whl", hash = "sha256:70afb347bb94c76167d4b531f9fc51cebfc8a5280dd1835c31d250a318a1c018", size = 5633789, upload-time = "2026-12-14T07:15:24.834Z" },
+    { url = "https://files.pythonhosted.org/packages/8c/7e/365a035079aa46ddc5722e1395e9936bb08d9f763150a22bad7b9c054bdb/lefthook-2.3.3-py3-none-win_arm64.whl", hash = "sha256:d662529db7c21fb96d82bbc38ebc299a788d495e571a6fb910e8155bbd294cdf", size = 4976644, upload-time = "2026-12-14T07:15:26.384Z" },
 ]
 
 [[package]]
