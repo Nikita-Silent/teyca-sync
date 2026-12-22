@@ -15,23 +15,23 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// lmStub — Listmonk: подписчики id → email, журнал запросов «METHOD path».
+// lmStub — Listmonk 6.2: подписчики id → email, журнал запросов «METHOD path».
 type lmStub struct {
-	mu     sync.Mutex
-	subs   map[int64]string
-	next   int64
-	calls  []string
-	onGet  func()           // вызывается на GET (вне блокировки заглушки)
-	onPut  func()           // вызывается на PUT (вне блокировки заглушки)
-	status map[int64]string // статус подписчика, по умолчанию enabled
+	mu      sync.Mutex
+	subs    map[int64]string
+	next    int64
+	calls   []string
+	onGet   func()           // вызывается на GET (вне блокировки заглушки)
+	onPatch func()           // вызывается на PATCH подписчика (вне блокировки заглушки)
+	status  map[int64]string // статус подписчика, по умолчанию enabled
 }
 
 func (l *lmStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && l.onGet != nil {
 		l.onGet()
 	}
-	if r.Method == http.MethodPut && l.onPut != nil {
-		l.onPut()
+	if r.Method == http.MethodPatch && l.onPatch != nil {
+		l.onPatch()
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -53,20 +53,24 @@ func (l *lmStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Sscanf(r.URL.Path, "/api/subscribers/%d", &id)
 	switch r.Method {
 	case http.MethodGet:
-		res := []any{}
-		for sid := range l.subs {
-			if r.URL.Query().Get("query") == fmt.Sprintf("subscribers.id=%d", sid) {
-				res = append(res, out(sid))
-			}
+		if id == 0 { // выборка по query (email) — в этих тестах пустая
+			write(map[string]any{"results": []any{}})
+		} else if _, ok := l.subs[id]; ok {
+			write(out(id))
+		} else {
+			w.WriteHeader(http.StatusBadRequest) // так Listmonk 6.2 отвечает на несуществующий id
 		}
-		write(map[string]any{"results": res})
 	case http.MethodPost:
 		l.next++
 		l.subs[l.next] = in.Email
 		write(out(l.next))
-	case http.MethodPut:
-		l.subs[id] = in.Email
+	case http.MethodPatch:
+		if in.Email != "" {
+			l.subs[id] = in.Email
+		}
 		write(out(id))
+	case http.MethodPut: // /api/subscribers/lists
+		write(true)
 	case http.MethodDelete:
 		if _, ok := l.subs[id]; !ok {
 			w.WriteHeader(http.StatusNotFound)
@@ -129,7 +133,7 @@ func TestListmonkUpsertMapsAndPaysConsentOnce(t *testing.T) {
 	}
 	e.upsert(map[string]any{"subscriber_id": 501})
 	e.runOnce()
-	if e.s.count("POST", "") != 1 || e.s.count("PUT", "") != 1 || e.lm.count("PUT ") != 1 {
+	if e.s.count("POST", "") != 1 || e.s.count("PUT", "") != 1 || e.lm.count("PATCH ") != 1 {
 		t.Fatalf("teyca = %+v, listmonk = %v", e.s.calls, e.lm.calls)
 	}
 	if e.val(`SELECT status FROM external_call_outbox`) != "done" {
@@ -202,7 +206,7 @@ func TestUpsertDuplicateEmailSchedulesRepair(t *testing.T) {
 	}
 }
 
-// Устаревший subscriber_id указывает на подписчика другого пользователя: PUT в Listmonk не уходит,
+// Устаревший subscriber_id указывает на подписчика другого пользователя: PATCH в Listmonk не уходит,
 // задача повторится с понятной ошибкой.
 func TestUpsertStaleSubscriberOfAnotherUserNotChanged(t *testing.T) {
 	e := newEnv(t)
@@ -214,19 +218,19 @@ func TestUpsertStaleSubscriberOfAnotherUserNotChanged(t *testing.T) {
 	if got := e.val(`SELECT status || '|' || last_error FROM external_call_outbox`); got != "failed|listmonk_users: subscriber_id is mapped to another user" {
 		t.Fatalf("task = %v", got)
 	}
-	if e.lm.count("PUT ") != 0 || e.lm.subs[9] != "b@ok.test" || len(e.s.calls) != 0 {
+	if e.lm.count("PATCH ") != 0 || e.lm.subs[9] != "b@ok.test" || len(e.s.calls) != 0 {
 		t.Fatalf("listmonk = %v, teyca = %+v", e.lm.calls, e.s.calls)
 	}
 }
 
-// Захват сменился во время начального GET (EnqueueLatest): старый прогон PUT не делает.
+// Захват сменился во время начального GET (EnqueueLatest): старый прогон PATCH не делает.
 func TestUpsertClaimLostDuringGetNoPut(t *testing.T) {
 	e := newEnv(t)
 	e.lm.subs[9] = "a@ok.test"
 	e.upsert(map[string]any{"subscriber_id": 9})
 	e.lm.onGet = func() { e.exec(`UPDATE external_call_outbox SET locked_by = 'newer'`) }
 	_, _ = e.d.RunOnce(context.Background())
-	if e.lm.count("PUT ") != 0 || e.lm.count("POST ") != 0 {
+	if e.lm.count("PATCH ") != 0 || e.lm.count("POST ") != 0 {
 		t.Fatalf("listmonk = %v", e.lm.calls)
 	}
 }
@@ -262,7 +266,7 @@ func TestUpsertBlockedSubscriberKeepsBlock(t *testing.T) {
 	}
 }
 
-// Пока идёт PUT в Listmonk, ни замена задачи (EnqueueLatest из inbox), ни привязка этого подписчика
+// Пока идёт PATCH в Listmonk, ни замена задачи (EnqueueLatest из inbox), ни привязка этого подписчика
 // другим пользователем (сверка) не проходят: они ждут конца запроса.
 func TestUpsertPutHoldsClaimAndSubscriber(t *testing.T) {
 	e := newEnv(t)
@@ -270,7 +274,7 @@ func TestUpsertPutHoldsClaimAndSubscriber(t *testing.T) {
 	e.exec(`INSERT INTO users (user_id, created_at, updated_at, version) VALUES (2, now(), now(), 1)`)
 	e.upsert(map[string]any{"subscriber_id": 9})
 	var replace, bind error
-	e.lm.onPut = func() {
+	e.lm.onPatch = func() {
 		ctx := context.Background()
 		try := func(q string, args ...any) error {
 			return pgx.BeginFunc(ctx, e.pool, func(tx pgx.Tx) error {
@@ -287,10 +291,10 @@ func TestUpsertPutHoldsClaimAndSubscriber(t *testing.T) {
 	e.runOnce()
 	for name, err := range map[string]error{"replace task": replace, "bind subscriber": bind} {
 		if err == nil || !strings.Contains(err.Error(), "55P03") {
-			t.Fatalf("%s during PUT: %v", name, err)
+			t.Fatalf("%s during PATCH: %v", name, err)
 		}
 	}
-	if e.lm.count("PUT ") != 1 || e.val(`SELECT status FROM external_call_outbox`) != "done" {
+	if e.lm.count("PATCH ") != 1 || e.val(`SELECT status FROM external_call_outbox`) != "done" {
 		t.Fatalf("listmonk = %v", e.lm.calls)
 	}
 }

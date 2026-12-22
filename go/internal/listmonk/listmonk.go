@@ -1,5 +1,5 @@
-// Package listmonk — REST-клиент Listmonk с теми же запросами, что делает Python SDK
-// (listmonk-пакет из .venv: /api/subscribers, basic auth LISTMONK_USER/LISTMONK_PASSWORD).
+// Package listmonk — REST-клиент Listmonk 6.2 (/api/subscribers, basic auth LISTMONK_USER и токен
+// API-пользователя LISTMONK_PASSWORD). Контракт — knadh/listmonk v6.2.0, cmd/subscribers.go.
 // Сам запросы не повторяет: повтор — решением outbox.
 package listmonk
 
@@ -80,7 +80,7 @@ func (s *subscriber) id() (int64, bool) {
 	return n, err == nil
 }
 
-// Check вызывается перед каждым изменением в Listmonk: id — подписчик, которого изменит PUT, 0 — перед
+// Check вызывается перед каждым изменением в Listmonk: id — подписчик, которого изменят PATCH и PUT списков, 0 — перед
 // созданием. Ошибка — изменения нет (захват задачи потерян, подписчик связан с другим пользователем).
 // release вызывается сразу после запроса: до него проверенное не может измениться (блокировки в БД).
 type Check func(ctx context.Context, id int64) (release func(), err error)
@@ -95,7 +95,7 @@ func guarded(ctx context.Context, check Check, id int64, change func() error) er
 	return change()
 }
 
-// Upsert — upsert_subscriber из app/clients/listmonk.py:592-796. check — перед каждым POST и PUT.
+// Upsert — upsert_subscriber из app/clients/listmonk.py:592-796. check — перед каждым POST и обновлением.
 func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attribs map[string]any, subscriberID *int64, check Check) (State, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	lists := normalizeLists(listIDs)
@@ -107,7 +107,7 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 	}
 	name := subscriberName(attribs, email)
 	if subscriberID != nil {
-		sub, err := c.byQuery(ctx, "subscriber_by_id", fmt.Sprintf("subscribers.id=%d", *subscriberID))
+		sub, err := c.byID(ctx, *subscriberID)
 		if err != nil {
 			return State{}, err
 		}
@@ -119,7 +119,7 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 		}
 		effective := *subscriberID
 		current := statusOr(sub.Status)
-		err = guarded(ctx, check, effective, func() error { return c.update(ctx, sub, email, name, attribs, lists, current) })
+		err = guarded(ctx, check, effective, func() error { return c.update(ctx, sub, email, name, attribs, lists, "") })
 		var le *Error
 		if err != nil {
 			if !errors.As(err, &le) || !le.Conflict || email == "" {
@@ -139,7 +139,7 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 			}
 			effective = id
 			if err := guarded(ctx, check, id, func() error {
-				return c.update(ctx, ex, email, name, attribs, lists, statusOr(ex.Status))
+				return c.update(ctx, ex, email, name, attribs, lists, "")
 			}); err != nil {
 				return State{}, err
 			}
@@ -176,7 +176,7 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 			return State{}, diag.Safef("listmonk: subscriber without id")
 		}
 		if err := guarded(ctx, check, id, func() error {
-			return c.update(ctx, ex, email, name, attribs, lists, statusOr(ex.Status))
+			return c.update(ctx, ex, email, name, attribs, lists, "")
 		}); err != nil {
 			return State{}, err
 		}
@@ -201,38 +201,62 @@ func (c *Client) Delete(ctx context.Context, subscriberID int64) error {
 	return c.do(ctx, "delete_subscriber", http.MethodDelete, fmt.Sprintf("/api/subscribers/%d", subscriberID), nil, nil)
 }
 
-// update — update_subscriber SDK: списки = текущие ∪ целевые (голый PUT их заменяет),
-// статус — переданный (текущий у подписчика), preconfirm_subscriptions=true.
+// update — PATCH /api/subscribers/:id только наших полей (email, name, attribs; status — только если задан,
+// иначе Listmonk оставляет текущий: blocklist не снимаем) и добавление целевых списков отдельным
+// PUT /api/subscribers/lists. Списки в PATCH не шлём: с ними Listmonk 6.2 удаляет подписки, которых нет в
+// запросе (overwriteSubs), а чужие списки подписчика должны остаться.
+// attribs в PATCH сливаются с текущими по ключам верхнего уровня (Bind в уже заполненную карту):
+// ручные ключи в Listmonk сохраняются, наши перезаписываются.
+// shortcut: ключ, который Teyca обнулила (Pass.Attributes отбрасывает null), остаётся в Listmonk со
+// старым значением; чистить — когда понадобится список «наших» ключей.
 func (c *Client) update(ctx context.Context, sub *subscriber, email, name string, attribs map[string]any, lists []int64, status string) error {
 	id, ok := sub.id()
 	if !ok {
 		return diag.Safef("listmonk: subscriber without id")
 	}
-	if email == "" {
-		email = sub.Email // Python отправил бы null и упал на валидации; Go оставляет текущий адрес
+	// preconfirm=true: без него PATCH шлёт письма double opt-in по неподтверждённым спискам подписчика.
+	body := map[string]any{"name": name, "attribs": orEmpty(attribs), "preconfirm_subscriptions": true}
+	if email != "" { // пустой email — оставить текущий адрес
+		body["email"] = email
 	}
-	all := map[int64]bool{}
+	if status != "" {
+		body["status"] = status
+	}
+	if err := c.do(ctx, "update_subscriber", http.MethodPatch, fmt.Sprintf("/api/subscribers/%d", id), body, nil); err != nil {
+		return err
+	}
+	if status == "" {
+		status = normalizeStatus(sub.Status)
+	}
+	// Подписки как у прежнего PUT с preconfirm: новые и неподтверждённые — confirmed, unsubscribed не
+	// трогаем; у заблокированного подписчика — unsubscribed. add с непустым status перезаписывает статус,
+	// поэтому шлём только списки, где он должен измениться.
+	want := "confirmed"
+	if status == "blocklisted" {
+		want = "unsubscribed"
+	}
+	cur := map[int64]string{}
 	for _, l := range sub.Lists {
 		if n, err := strconv.ParseInt(l.ID.String(), 10, 64); err == nil {
-			all[n] = true
+			cur[n] = strings.TrimSpace(l.SubscriptionStatus)
 		}
 	}
+	add := []int64{}
 	for _, l := range lists {
-		all[l] = true
+		if st := cur[l]; st != want && (want == "unsubscribed" || st != "unsubscribed") {
+			add = append(add, l)
+		}
 	}
-	merged := make([]int64, 0, len(all))
-	for l := range all {
-		merged = append(merged, l)
+	if len(add) == 0 {
+		return nil
 	}
-	sort.Slice(merged, func(i, j int) bool { return merged[i] < merged[j] })
-	body := map[string]any{"email": email, "name": name, "status": status, "lists": merged,
-		"preconfirm_subscriptions": true, "attribs": orEmpty(attribs)}
-	return c.do(ctx, "update_subscriber", http.MethodPut, fmt.Sprintf("/api/subscribers/%d", id), body, nil)
+	return c.do(ctx, "add_subscriber_lists", http.MethodPut, "/api/subscribers/lists",
+		map[string]any{"ids": []int64{id}, "action": "add", "target_list_ids": add, "status": want}, nil)
 }
 
 // state перечитывает подписчика; пустой статус — «не найден», тогда статус fallback, списки — целевые.
 func (c *Client) state(ctx context.Context, id int64, fallback string, lists []int64) (State, error) {
-	sub, err := c.byQuery(ctx, "subscriber_by_id", fmt.Sprintf("subscribers.id=%d", id))
+	sub, err := c.byID(ctx, id)
 	if err != nil {
 		return State{}, err
 	}
@@ -254,6 +278,23 @@ func (c *Client) state(ctx context.Context, id int64, fallback string, lists []i
 		}
 	}
 	return State{ID: id, Status: fallback, ListIDs: lists, Blocked: fallback == "blocklisted"}, nil
+}
+
+// byID — GET /api/subscribers/:id. Нет подписчика — Listmonk 6.2 отвечает 400 (core.GetSubscriber: notFound;
+// 400 и на id < 1), 404 — на случай другой версии: оба — «не найден», как пустая выборка по query раньше.
+func (c *Client) byID(ctx context.Context, id int64) (*subscriber, error) {
+	var out struct {
+		Data subscriber `json:"data"`
+	}
+	err := c.do(ctx, "subscriber_by_id", http.MethodGet, fmt.Sprintf("/api/subscribers/%d", id), nil, &out)
+	var le *Error
+	if errors.As(err, &le) && (le.Status == http.StatusBadRequest || le.Status == http.StatusNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
 }
 
 func (c *Client) byQuery(ctx context.Context, action, query string) (*subscriber, error) {
@@ -499,7 +540,7 @@ func (c *Client) Restore(ctx context.Context, email string, listIDs []int64, att
 	if target == "" || st.Existing {
 		return st, nil
 	}
-	sub, err := c.byQuery(ctx, "subscriber_by_id", fmt.Sprintf("subscribers.id=%d", st.ID))
+	sub, err := c.byID(ctx, st.ID)
 	if err != nil || sub == nil {
 		return st, err
 	}

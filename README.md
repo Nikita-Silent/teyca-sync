@@ -16,6 +16,15 @@ Webhook-to-Postgres sync service for Teyca CRM loyalty. Replaces n8n Current-Loy
 2. Переменные проекта — по `.env.example`. `DATABASE_URL` указывает на целевую базу сервиса напрямую, не через PgBouncer в режиме transaction (единственность цикла outbox держится сессионной блокировкой); служебная база `postgres` не нужна — миграции и takeover работают только в целевой базе (нужны право подключения к ней и `CREATE` в схеме `public`). Обязательные: `DATABASE_URL`, `TEYCA_TOKEN`, `TEYCA_API_KEY`, `WEBHOOK_AUTH_TOKEN` (не короче 32 символов, `openssl rand -hex 32`; проверку выключить нельзя, `WEBHOOK_AUTH_ENABLED` убран); без них контейнер выходит с перечнем недостающих и перезапускается. Для слияний нужен `EXPORT_DB_URL`, для Listmonk — `LISTMONK_*`. `TZ` по умолчанию `Europe/Moscow`. Порты — ниже, «Сеть и reverse proxy»: `TEYCA_SYNC_HTTP_BIND` — LAN-IP хоста.
 3. Build & Deploy (сначала сборка образа из синхронизированных файлов, затем запуск). После `git push` — снова Sync, затем Build & Deploy. Проверка: лог контейнера (`migration_applied`, затем `serve_started` для обоих портов), статус контейнера `healthy` — это `/health` служебного порта (ниже; при записях на разборе — `unhealthy`).
 
+### Listmonk
+
+Нужен Listmonk **6.2** (PATCH `/api/subscribers/:id` появился в 6.1; 7.x не проверялся). `LISTMONK_USER` — имя API-пользователя (Users → New → API), `LISTMONK_PASSWORD` — его токен (показывается один раз при создании). Права:
+
+- роль пользователя: `subscribers:get`, `subscribers:manage`, `subscribers:sql_query` (поиск по email и по id через `query`);
+- роль списков: `manage` (и `get`) на каждый список из `LISTMONK_LIST_IDS`.
+
+Обновление подписчика — PATCH только наших полей (email, имя, attribs), status не передаётся (blocklist не снимается); списки добавляются отдельным `PUT /api/subscribers/lists` (`add`), чужие подписки не удаляются. Attribs сливаются по ключам верхнего уровня: ручные ключи в Listmonk сохраняются, а ключ, который Teyca перестала присылать, остаётся со старым значением. С ролью на отдельные списки подписчик, у которого не осталось ни одного списка из `LISTMONK_LIST_IDS`, сервису не виден (Listmonk отвечает 403) — задача outbox уходит в повторы; `lists:get_all` это снимает.
+
 ### Сеть и reverse proxy
 
 Свой TLS сервис не поднимает: его терминирует reverse proxy на **другой машине локальной сети**, Teyca шлёт webhook на `https://` прокси.
