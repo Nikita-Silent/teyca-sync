@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -42,7 +43,8 @@ type lmSub struct {
 	UpdatedAt time.Time      `json:"updated_at"`
 }
 
-// fakeLM — Listmonk в памяти: выдача по 500 с total, list_id, query по id, IN (...) и email; POST, PUT.
+// fakeLM — Listmonk 6.2 в памяти: выдача по 500 с total, list_id, query по IN (...) и email; GET по id
+// (нет — 400), POST, PATCH (attribs сливаются по ключам, lists — как SQL update-subscriber-with-lists).
 type fakeLM struct {
 	mu      gosync.Mutex
 	subs    map[int64]*lmSub
@@ -50,10 +52,21 @@ type fakeLM struct {
 	gets    int
 	failGet bool
 	posts   int
-	postErr int    // != 0: ответ на POST; -1 — оборвать соединение
-	perCap  int    // != 0: Listmonk урезает per_page
-	onGet   func() // после ответа на GET
-	onPost  func() // в начале POST
+	postErr int            // != 0: ответ на POST; -1 — оборвать соединение
+	perCap  int            // != 0: Listmonk урезает per_page
+	onGet   func()         // после ответа на GET
+	onPost  func()         // в начале POST
+	noList  map[int64]bool // таких списков в Listmonk нет: POST и PATCH их молча отбрасывают
+}
+
+func (f *fakeLM) known(lists []int64) []int64 {
+	var out []int64
+	for _, l := range lists {
+		if !f.noList[l] {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 var t0 = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
@@ -94,6 +107,16 @@ func (f *fakeLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if f.failGet {
 			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		var id int64
+		if _, err := fmt.Sscanf(r.URL.Path, "/api/subscribers/%d", &id); err == nil {
+			if s := f.subs[id]; s != nil {
+				write(s)
+			} else {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprintf(w, `{"message":"Subscriber (%d: ) not found"}`, id)
+			}
 			return
 		}
 		q := r.URL.Query()
@@ -143,15 +166,54 @@ func (f *fakeLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.next++
 		s := &lmSub{ID: f.next, CreatedAt: time.Now().UTC()}
+		in.Lists = f.known(in.Lists)
 		set(s)
-		s.Status = "enabled"
+		if s.Status == "" {
+			s.Status = "enabled"
+		}
+		if s.Status == "blocklisted" {
+			for i := range s.Lists {
+				s.Lists[i].SubscriptionStatus = "unsubscribed"
+			}
+		}
 		f.subs[s.ID] = s
 		write(s)
-	case http.MethodPut:
+	case http.MethodPatch:
 		var id int64
 		_, _ = fmt.Sscanf(r.URL.Path, "/api/subscribers/%d", &id)
-		set(f.subs[id])
-		write(f.subs[id])
+		s := f.subs[id]
+		if in.Email != "" {
+			s.Email = in.Email
+		}
+		if in.Name != "" {
+			s.Name = in.Name
+		}
+		if in.Status != "" {
+			s.Status = in.Status
+		}
+		if s.Attribs == nil {
+			s.Attribs = map[string]any{}
+		}
+		maps.Copy(s.Attribs, in.Attribs)
+		if in.Lists != nil { // update-subscriber-with-lists: preconfirm, unsubscribed и confirmed не меняются
+			old := map[int64]string{}
+			for _, l := range s.Lists {
+				old[l.ID] = l.SubscriptionStatus
+			}
+			s.Lists = nil
+			for _, l := range f.known(in.Lists) {
+				st := old[l]
+				switch {
+				case s.Status == "blocklisted":
+					st = "unsubscribed"
+				case st != "confirmed" && st != "unsubscribed":
+					st = "confirmed"
+				}
+				s.Lists = append(s.Lists, lmList{ID: l, SubscriptionStatus: st, Status: "active"})
+			}
+		}
+		s.UpdatedAt = time.Now().UTC()
+		write(s)
 	}
 }
 
@@ -166,8 +228,6 @@ func matches(q string, s *lmSub) bool {
 			}
 		}
 		return false
-	case strings.HasPrefix(q, "subscribers.id="):
-		return q == fmt.Sprintf("subscribers.id=%d", s.ID)
 	}
 	return q == "subscribers.email='"+s.Email+"'"
 }
@@ -423,6 +483,34 @@ func TestReconcileRestoresMissingSubscriber(t *testing.T) {
 	}
 	if _, err := e.r.Reconcile(context.Background()); err != nil || e.watermark(sourceConsistency) != "-/0" {
 		t.Fatalf("new round: %v, %s", err, e.watermark(sourceConsistency))
+	}
+}
+
+// Два пропавших подписчика в пакете, у первого сохранён удалённый сторонний список: он не мешает
+// восстановлению, проход доходит до второго. Нет обязательного списка — сбой каждого подписчика по
+// отдельности (ErrIncomplete), закладка идёт дальше, проход не обрывается.
+func TestReconcileRestoreForeignListGoneAndIncomplete(t *testing.T) {
+	e := newEnv(t)
+	e.user(2, "b@ok.test", 500)
+	e.user(3, "c@ok.test", 501)
+	e.exec(`UPDATE listmonk_users SET list_ids = '1,77' WHERE user_id = 2`)
+	e.lm.noList = map[int64]bool{77: true}
+	e.lm.next = 600
+	if n, err := e.r.Reconcile(context.Background()); err != nil || n != 2 {
+		t.Fatalf("restored = %d, err = %v", n, err)
+	}
+	if got := e.val(`SELECT string_agg(user_id || ':' || subscriber_id || ':' || list_ids, ',' ORDER BY user_id) FROM listmonk_users`); got != "2:601:1,3:602:1" {
+		t.Fatalf("mappings = %v", got)
+	}
+	e2 := newEnv(t)
+	e2.user(2, "b@ok.test", 500)
+	e2.user(3, "c@ok.test", 501)
+	e2.lm.noList = map[int64]bool{1: true}
+	if n, err := e2.r.Reconcile(context.Background()); err != nil || n != 0 || e2.lm.posts != 2 {
+		t.Fatalf("restored = %d, posts = %d, err = %v", n, e2.lm.posts, err)
+	}
+	if e2.watermark(sourceConsistency) != "-/3" {
+		t.Fatalf("watermark = %s", e2.watermark(sourceConsistency))
 	}
 }
 

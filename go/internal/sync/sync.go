@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -375,9 +376,13 @@ func (r *Runner) consistency(ctx context.Context) (int, error) {
 			last = x.userID
 			continue
 		}
-		lists := parseLists(deref(x.lists))
-		if len(lists) == 0 {
-			lists = r.ListIDs
+		// Обязательные — LISTMONK_LIST_IDS; прочие сохранённые (сторонние, исторические) — по возможности:
+		// удалённый или недоступный сторонний список не мешает восстановлению.
+		var extra []int64
+		for _, l := range parseLists(deref(x.lists)) {
+			if !slices.Contains(r.ListIDs, l) {
+				extra = append(extra, l)
+			}
 		}
 		attribs := map[string]any{}
 		if len(x.attribs) > 0 {
@@ -411,13 +416,18 @@ func (r *Runner) consistency(ctx context.Context) (int, error) {
 			}
 			return release, nil
 		}
-		st, err := r.Listmonk.Restore(ctx, deref(x.email), lists, attribs, deref(x.status), check)
+		st, err := r.Listmonk.Restore(ctx, deref(x.email), r.ListIDs, extra, attribs, deref(x.status), check)
 		if errors.Is(err, errMappingConflict) {
 			log.Error("listmonk_reconcile_mapping_conflict", "error", diag.String(err))
 			continue
 		}
 		if errors.Is(err, errMappingGone) {
 			log.Info("listmonk_reconcile_consistency_mapping_changed")
+			last = x.userID
+			continue
+		}
+		if errors.Is(err, listmonk.ErrIncomplete) { // сбой одного подписчика: закладка идёт дальше
+			log.Error("listmonk_reconcile_restore_incomplete", "error", diag.String(err))
 			last = x.userID
 			continue
 		}
