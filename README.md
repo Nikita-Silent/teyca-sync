@@ -16,6 +16,30 @@ Webhook-to-Postgres sync service for Teyca CRM loyalty. Replaces n8n Current-Loy
 2. Переменные проекта — по `.env.example`. `DATABASE_URL` указывает на целевую базу сервиса напрямую, не через PgBouncer в режиме transaction (единственность цикла outbox держится сессионной блокировкой); служебная база `postgres` не нужна — миграции и takeover работают только в целевой базе (нужны право подключения к ней и `CREATE` в схеме `public`). Обязательные: `DATABASE_URL`, `TEYCA_TOKEN`, `TEYCA_API_KEY`, `WEBHOOK_AUTH_TOKEN` (не короче 32 символов, `openssl rand -hex 32`; проверку выключить нельзя, `WEBHOOK_AUTH_ENABLED` убран); без них контейнер выходит с перечнем недостающих и перезапускается. Для слияний нужен `EXPORT_DB_URL`, для Listmonk — `LISTMONK_*`. `TZ` по умолчанию `Europe/Moscow`. Порты — ниже, «Сеть и reverse proxy»: `TEYCA_SYNC_HTTP_BIND` — LAN-IP хоста.
 3. Build & Deploy (сначала сборка образа из синхронизированных файлов, затем запуск). После `git push` — снова Sync, затем Build & Deploy. Проверка: лог контейнера (`migration_applied`, затем `serve_started` для обоих портов), статус контейнера `healthy` — это `/health` служебного порта (ниже; при записях на разборе — `unhealthy`).
 
+### Listmonk
+
+Нужен Listmonk **6.2** (PATCH `/api/subscribers/:id` появился в 6.1; 7.x не проверялся). `LISTMONK_USER` — имя API-пользователя (Users → New → API), `LISTMONK_PASSWORD` — его токен (показывается один раз при создании). Права (сверено с `cmd/handlers.go`, `cmd/subscribers.go`, `internal/auth/models.go` v6.2.0):
+
+- `subscribers:get_all` — поиск по email и пакетная проверка id (`query`) по всем подписчикам; с одним `subscribers:get` выборка ограничена списками роли;
+- `lists:get_all` — GET и PATCH подписчика, у которого нет ни одного списка роли (иначе 403);
+- `subscribers:manage` — POST и PATCH;
+- `subscribers:sql_query` — поиск по email и пакетный по id (`query`); прямой GET по id его не требует;
+- роль списков: `manage` на каждый список из `LISTMONK_LIST_IDS` (или `lists:manage_all`).
+
+С ограниченной ролью (без `subscribers:get_all`/`lists:get_all`) сервис не видит подписчиков вне своих списков: конфликт email с таким подписчиком (409 на создании, а поиск по email пуст), подписчик, у которого не осталось наших списков (403), и сверка, считающая его пропавшим, — задачи outbox уходят в повторы с ошибкой. Целевой список без `manage` или несуществующий id в `LISTMONK_LIST_IDS` Listmonk молча отбрасывает; сервис проверяет итог и возвращает ошибку до маппинга и бонуса — задача повторяется (до 25 попыток, затем `dead`).
+
+Исправление `LISTMONK_LIST_IDS`: новые события после перезапуска берут новые id, а уже созданные задачи `listmonk_upsert` хранят id в `payload.list_ids` и продолжают с ними до `dead`. Исправление прав на тот же id подхватывается задачей сама. После смены id обновить задачи и сбросить попытки (замените `{3,4}` на новые id):
+
+```sql
+UPDATE external_call_outbox
+SET payload = jsonb_set(payload, '{list_ids}', '[3,4]'), attempts = 0, status = 'pending', next_retry_at = now(), updated_at = now()
+WHERE operation = 'listmonk_upsert' AND status IN ('pending', 'failed', 'dead');
+```
+
+Новое событие пользователя тоже заменяет payload задачи и сбрасывает попытки.
+
+Обновление подписчика — один PATCH: email, имя, attribs и `lists` = текущие списки подписчика ∪ целевые, `status` не передаётся (blocklist не снимается). Listmonk применяет тот же SQL, что у полного PUT: `unsubscribed` не восстанавливается, новые и неподтверждённые подписки — `confirmed`, у заблокированного — `unsubscribed`; списки без права `manage` не трогаются. Attribs сливаются по ключам: ручные ключи сохраняются, ключи, которыми владеет сервис (`listmonk.ManagedAttribs`), пропавшие или обнулённые в Teyca, перезаписываются `null`.
+
 ### Сеть и reverse proxy
 
 Свой TLS сервис не поднимает: его терминирует reverse proxy на **другой машине локальной сети**, Teyca шлёт webhook на `https://` прокси.

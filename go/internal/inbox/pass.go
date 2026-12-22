@@ -267,12 +267,14 @@ func (p Pass) Int(k string) *int64 {
 	return nil
 }
 
-// Attributes — атрибуты Listmonk из pass без null (common.py:90-99): поля модели — после проверки,
-// неизвестные — как пришли, без потери точности чисел.
+// Attributes — атрибуты Listmonk из pass (common.py:90-99): поля модели — после проверки, без null (их
+// пропажу Listmonk-клиент чистит по listmonk.ManagedAttribs); неизвестные — как пришли, без потери точности
+// чисел, а явный null неизвестного поля сохраняется, чтобы PATCH обнулил его в Listmonk. Пропавший
+// неизвестный ключ не чистится — известное ограничение (docs/specs/go-rewrite.md).
 func (p Pass) Attributes() map[string]any {
 	out := make(map[string]any, len(p.raw))
 	for k, raw := range p.raw {
-		if k == "user_id" || string(raw) == "null" {
+		if k == "user_id" {
 			continue
 		}
 		if v, known := p.scalars[k]; known {
@@ -281,11 +283,16 @@ func (p Pass) Attributes() map[string]any {
 			}
 			continue
 		}
-		if k == "tags" {
-			out[k] = p.Tags
-			continue
+		switch {
+		case k == "tags":
+			if string(raw) != "null" {
+				out[k] = p.Tags
+			}
+		case string(raw) == "null":
+			out[k] = nil
+		default:
+			out[k] = raw
 		}
-		out[k] = raw
 	}
 	out["user_id"] = p.UserID
 	return out
