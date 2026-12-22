@@ -52,10 +52,21 @@ type fakeLM struct {
 	gets    int
 	failGet bool
 	posts   int
-	postErr int    // != 0: ответ на POST; -1 — оборвать соединение
-	perCap  int    // != 0: Listmonk урезает per_page
-	onGet   func() // после ответа на GET
-	onPost  func() // в начале POST
+	postErr int            // != 0: ответ на POST; -1 — оборвать соединение
+	perCap  int            // != 0: Listmonk урезает per_page
+	onGet   func()         // после ответа на GET
+	onPost  func()         // в начале POST
+	noList  map[int64]bool // таких списков в Listmonk нет: POST и PATCH их молча отбрасывают
+}
+
+func (f *fakeLM) known(lists []int64) []int64 {
+	var out []int64
+	for _, l := range lists {
+		if !f.noList[l] {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 var t0 = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
@@ -104,7 +115,7 @@ func (f *fakeLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				write(s)
 			} else {
 				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, `{"message":"not found"}`)
+				_, _ = fmt.Fprintf(w, `{"message":"Subscriber (%d: ) not found"}`, id)
 			}
 			return
 		}
@@ -155,8 +166,16 @@ func (f *fakeLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.next++
 		s := &lmSub{ID: f.next, CreatedAt: time.Now().UTC()}
+		in.Lists = f.known(in.Lists)
 		set(s)
-		s.Status = "enabled"
+		if s.Status == "" {
+			s.Status = "enabled"
+		}
+		if s.Status == "blocklisted" {
+			for i := range s.Lists {
+				s.Lists[i].SubscriptionStatus = "unsubscribed"
+			}
+		}
 		f.subs[s.ID] = s
 		write(s)
 	case http.MethodPatch:
@@ -182,7 +201,7 @@ func (f *fakeLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				old[l.ID] = l.SubscriptionStatus
 			}
 			s.Lists = nil
-			for _, l := range in.Lists {
+			for _, l := range f.known(in.Lists) {
 				st := old[l]
 				switch {
 				case s.Status == "blocklisted":
@@ -464,6 +483,34 @@ func TestReconcileRestoresMissingSubscriber(t *testing.T) {
 	}
 	if _, err := e.r.Reconcile(context.Background()); err != nil || e.watermark(sourceConsistency) != "-/0" {
 		t.Fatalf("new round: %v, %s", err, e.watermark(sourceConsistency))
+	}
+}
+
+// Два пропавших подписчика в пакете, у первого сохранён удалённый сторонний список: он не мешает
+// восстановлению, проход доходит до второго. Нет обязательного списка — сбой каждого подписчика по
+// отдельности (ErrIncomplete), закладка идёт дальше, проход не обрывается.
+func TestReconcileRestoreForeignListGoneAndIncomplete(t *testing.T) {
+	e := newEnv(t)
+	e.user(2, "b@ok.test", 500)
+	e.user(3, "c@ok.test", 501)
+	e.exec(`UPDATE listmonk_users SET list_ids = '1,77' WHERE user_id = 2`)
+	e.lm.noList = map[int64]bool{77: true}
+	e.lm.next = 600
+	if n, err := e.r.Reconcile(context.Background()); err != nil || n != 2 {
+		t.Fatalf("restored = %d, err = %v", n, err)
+	}
+	if got := e.val(`SELECT string_agg(user_id || ':' || subscriber_id || ':' || list_ids, ',' ORDER BY user_id) FROM listmonk_users`); got != "2:601:1,3:602:1" {
+		t.Fatalf("mappings = %v", got)
+	}
+	e2 := newEnv(t)
+	e2.user(2, "b@ok.test", 500)
+	e2.user(3, "c@ok.test", 501)
+	e2.lm.noList = map[int64]bool{1: true}
+	if n, err := e2.r.Reconcile(context.Background()); err != nil || n != 0 || e2.lm.posts != 2 {
+		t.Fatalf("restored = %d, posts = %d, err = %v", n, e2.lm.posts, err)
+	}
+	if e2.watermark(sourceConsistency) != "-/3" {
+		t.Fatalf("watermark = %s", e2.watermark(sourceConsistency))
 	}
 }
 

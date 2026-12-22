@@ -33,7 +33,7 @@ type Error struct {
 	Action   string
 	Status   int
 	Conflict bool   // email занят другим подписчиком: 409 на POST или текст ошибки Postgres по email
-	API      bool   // тело — ответ Listmonk {"message": "..."}, а не страница прокси
+	message  string // поле message ответа Listmonk; только для разбора внутри пакета, в текст не идёт (бывает email)
 	Class    string // задан кодом: без статуса — что именно не удалось
 	Err      error  // исходная причина — только для классификации, в текст не идёт (URL, Location, email)
 }
@@ -97,10 +97,23 @@ func guarded(ctx context.Context, check Check, id int64, change func() error) er
 	return change()
 }
 
+// ErrIncomplete — запись в Listmonk прошла, но итог не тот: подписчик пропал или без обязательного списка
+// (нет такого списка или права manage). Сбой одного подписчика, а не недоступность Listmonk.
+var ErrIncomplete = errors.New("listmonk: write result incomplete")
+
 // Upsert — upsert_subscriber из app/clients/listmonk.py:592-796. check — перед каждым POST и обновлением.
+// listIDs — обязательные списки сервиса (LISTMONK_LIST_IDS): после записи все должны быть у подписчика.
 func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attribs map[string]any, subscriberID *int64, check Check) (State, error) {
+	return c.upsert(ctx, email, listIDs, nil, attribs, subscriberID, "", check)
+}
+
+// upsert: required — обязательные списки (проверяются после записи), extra — дополнительные (пишутся по
+// возможности: Listmonk молча отбрасывает несуществующие и недоступные). status — статус нового подписчика
+// при создании (пусто — enabled); у найденного по email статус не меняется.
+func (c *Client) upsert(ctx context.Context, email string, required, extra []int64, attribs map[string]any, subscriberID *int64, status string, check Check) (State, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
-	lists := normalizeLists(listIDs)
+	lists := normalizeLists(required)
+	write := normalizeLists(append(slices.Clone(lists), extra...))
 	if len(lists) == 0 {
 		return State{}, diag.Safef("listmonk: LISTMONK_LIST_IDS is empty or invalid")
 	}
@@ -117,10 +130,10 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 			if email == "" {
 				return State{}, diag.Safef("listmonk: subscriber_id=%d not found and email is empty", *subscriberID)
 			}
-			return c.Upsert(ctx, email, lists, attribs, nil, check)
+			return c.upsert(ctx, email, lists, extra, attribs, nil, status, check)
 		}
 		effective := *subscriberID
-		err = guarded(ctx, check, effective, func() error { return c.update(ctx, sub, email, name, attribs, lists, "") })
+		err = guarded(ctx, check, effective, func() error { return c.update(ctx, sub, email, name, attribs, write) })
 		var le *Error
 		if err != nil {
 			if !errors.As(err, &le) || !le.Conflict || email == "" {
@@ -140,7 +153,7 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 			}
 			effective = id
 			if err := guarded(ctx, check, id, func() error {
-				return c.update(ctx, ex, email, name, attribs, lists, "")
+				return c.update(ctx, ex, email, name, attribs, write)
 			}); err != nil {
 				return State{}, err
 			}
@@ -151,7 +164,10 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 		return c.state(ctx, effective, lists)
 	}
 
-	body := map[string]any{"email": email, "name": name, "status": "enabled", "lists": lists,
+	if status == "" {
+		status = "enabled"
+	}
+	body := map[string]any{"email": email, "name": name, "status": status, "lists": write,
 		"preconfirm_subscriptions": false, "attribs": orEmpty(attribs)}
 	var created struct {
 		Data subscriber `json:"data"`
@@ -177,7 +193,7 @@ func (c *Client) Upsert(ctx context.Context, email string, listIDs []int64, attr
 			return State{}, diag.Safef("listmonk: subscriber without id")
 		}
 		if err := guarded(ctx, check, id, func() error {
-			return c.update(ctx, ex, email, name, attribs, lists, "")
+			return c.update(ctx, ex, email, name, attribs, write)
 		}); err != nil {
 			return State{}, err
 		}
@@ -212,10 +228,10 @@ var ManagedAttribs = []string{"email", "phone", "first_name", "last_name", "pat_
 //     новые и unconfirmed — confirmed (preconfirm). Подписки не из запроса удаляются только в пределах
 //     списков с правом manage: текущие передаём все, чужие без прав Listmonk не трогает. Окно, как у
 //     прежнего PUT: список, добавленный подписчику между нашим GET и PATCH, удалится.
-//   - status — только если задан (Restore); иначе Listmonk берёт текущий: blocklist не снимаем.
+//   - status не шлём: Listmonk берёт текущий, blocklist не снимаем.
 //   - attribs сливаются с текущими по ключам: шлём наши, плюс null для пропавших ManagedAttribs.
 //   - preconfirm=true ещё и не даёт PATCH слать письма double opt-in.
-func (c *Client) update(ctx context.Context, sub *subscriber, email, name string, attribs map[string]any, lists []int64, status string) error {
+func (c *Client) update(ctx context.Context, sub *subscriber, email, name string, attribs map[string]any, lists []int64) error {
 	id, ok := sub.id()
 	if !ok {
 		return diag.Safef("listmonk: subscriber without id")
@@ -237,9 +253,6 @@ func (c *Client) update(ctx context.Context, sub *subscriber, email, name string
 	if email != "" { // пустой email — оставить текущий адрес
 		body["email"] = email
 	}
-	if status != "" {
-		body["status"] = status
-	}
 	return c.do(ctx, "update_subscriber", http.MethodPatch, fmt.Sprintf("/api/subscribers/%d", id), body, nil)
 }
 
@@ -252,11 +265,11 @@ func (c *Client) state(ctx context.Context, id int64, lists []int64) (State, err
 		return State{}, err
 	}
 	if sub == nil {
-		return State{}, diag.Safef("listmonk: subscriber %d disappeared after write", id)
+		return State{}, diag.Safef("%w: subscriber %d disappeared after write", ErrIncomplete, id)
 	}
 	st := normalizeStatus(sub.Status)
 	if st == "" {
-		return State{}, diag.Safef("listmonk: subscriber %d has no status", id)
+		return State{}, diag.Safef("%w: subscriber %d has no status", ErrIncomplete, id)
 	}
 	ids := []int64{}
 	blocked := st == "blocklisted"
@@ -277,14 +290,15 @@ func (c *Client) state(ctx context.Context, id int64, lists []int64) (State, err
 		}
 	}
 	if len(missing) > 0 {
-		return State{}, diag.Safef("listmonk: subscriber %d lacks target lists %v after write (no such list or no manage permission)", id, missing)
+		return State{}, diag.Safef("%w: subscriber %d lacks target lists %v after write (no such list or no manage permission)", ErrIncomplete, id, missing)
 	}
 	return State{ID: id, Status: st, ListIDs: ids, Blocked: blocked}, nil
 }
 
 // byID — GET /api/subscribers/:id; id < 1 — «не найден» без запроса (Listmonk на него отвечает 400).
-// Нет подписчика — Listmonk 6.2 отвечает 400 с JSON {"message"} (core.GetSubscriber: notFound; другие 400 у
-// этого маршрута — только на id < 1). Иной 400 и любой 404 (прокси, неверный URL) — ошибка, не «удалён».
+// Нет подписчика — Listmonk 6.2 отвечает 400 {"message": "<Подписчик> (<id>: ) <не найден>"}
+// (core.GetSubscriber: notFound с "{subscriber} (%d: %s%s)"; «(<id>: )» не зависит от языка). Иной 400 и
+// любой 404 (прокси, неверный URL) — ошибка, не «удалён».
 func (c *Client) byID(ctx context.Context, id int64) (*subscriber, error) {
 	if id < 1 {
 		return nil, nil
@@ -294,7 +308,7 @@ func (c *Client) byID(ctx context.Context, id int64) (*subscriber, error) {
 	}
 	err := c.do(ctx, "subscriber_by_id", http.MethodGet, fmt.Sprintf("/api/subscribers/%d", id), nil, &out)
 	var le *Error
-	if errors.As(err, &le) && le.Status == http.StatusBadRequest && le.API {
+	if errors.As(err, &le) && le.Status == http.StatusBadRequest && strings.Contains(le.message, fmt.Sprintf("(%d: )", id)) {
 		return nil, nil
 	}
 	if err != nil {
@@ -327,8 +341,8 @@ func emailQuery(email string) string {
 // maxBody — предел тела ответа: страница из 500 подписчиков с полными attribs весит до нескольких МиБ.
 const maxBody = 32 << 20
 
-var conflictMarkers = []string{"duplicate key value violates unique constraint", "subscribers_email_key",
-	"e-mail already exists", "email already exists"}
+// emailConstraints — уникальные ограничения email в схеме Listmonk (schema.sql v6.2.0).
+var emailConstraints = []string{"subscribers_email_key", "idx_subs_email"}
 
 func (c *Client) do(ctx context.Context, action, method, path string, body, out any) error {
 	var rd io.Reader
@@ -370,18 +384,19 @@ func (c *Client) do(ctx context.Context, action, method, path string, body, out 
 		return fail(&Error{Action: action, Class: "response too large"})
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		// Занятый email: POST — 409, PATCH — 500 с текстом ошибки Postgres (listmonk.py:1171). 409 на
-		// другие запросы (прокси) — не конфликт email.
-		text := strings.ToLower(string(data))
-		conflict := resp.StatusCode == http.StatusConflict && method == http.MethodPost
-		for _, m := range conflictMarkers {
-			conflict = conflict || strings.Contains(text, m)
-		}
+		// Занятый email: POST — 409, POST и PATCH — 500 с ошибкой Postgres по ограничению email
+		// (listmonk.py:1171). Прочие ответы (409 на PATCH, другие ограничения) — не конфликт email.
 		var msg struct {
-			Message *string `json:"message"`
+			Message string `json:"message"`
 		}
-		api := json.Unmarshal(data, &msg) == nil && msg.Message != nil
-		return fail(&Error{Action: action, Status: resp.StatusCode, Conflict: conflict, API: api})
+		_ = json.Unmarshal(data, &msg)
+		conflict := resp.StatusCode == http.StatusConflict && method == http.MethodPost
+		if resp.StatusCode == http.StatusInternalServerError && (method == http.MethodPost || method == http.MethodPatch) {
+			for _, m := range emailConstraints {
+				conflict = conflict || strings.Contains(msg.Message, m)
+			}
+		}
+		return fail(&Error{Action: action, Status: resp.StatusCode, Conflict: conflict, message: msg.Message})
 	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {
@@ -529,34 +544,16 @@ func (c *Client) Existing(ctx context.Context, ids []int64) (map[int64]bool, err
 	return out, nil
 }
 
-// Restore — restore_subscriber (listmonk.py:797-874): создать подписчика и выставить желаемый статус.
-// Пока нет Н4, пропавших подписчиков восстанавливаем, как в проде. 409 — живая запись с этим email:
-// её статус не меняется (в отличие от Python), State.Existing и фактический статус. check — как у Upsert.
-func (c *Client) Restore(ctx context.Context, email string, listIDs []int64, attribs map[string]any, desired string, check Check) (State, error) {
+// Restore — restore_subscriber (listmonk.py:797-874): создать подписчика сразу с желаемым статусом (POST
+// принимает status; у blocklisted подписки — unsubscribed). Пока нет Н4, пропавших подписчиков
+// восстанавливаем, как в проде. 409 — живая запись с этим email: её статус не меняется (в отличие от
+// Python), State.Existing и фактический статус. required — LISTMONK_LIST_IDS (проверяются), extra —
+// прочие сохранённые списки (по возможности). check — как у Upsert.
+func (c *Client) Restore(ctx context.Context, email string, required, extra []int64, attribs map[string]any, desired string, check Check) (State, error) {
 	if strings.TrimSpace(email) == "" {
 		return State{}, diag.Safef("listmonk: cannot restore subscriber without email")
 	}
-	st, err := c.Upsert(ctx, email, listIDs, attribs, nil, check)
-	if err != nil {
-		return State{}, err
-	}
-	target := normalizeStatus(desired)
-	if target == "" || st.Existing {
-		return st, nil
-	}
-	sub, err := c.byID(ctx, st.ID)
-	if err != nil {
-		return State{}, err
-	}
-	if sub == nil {
-		return State{}, diag.Safef("listmonk: subscriber %d disappeared after restore", st.ID)
-	}
-	if err := guarded(ctx, check, st.ID, func() error {
-		return c.update(ctx, sub, sub.Email, sub.Name, decodeAttribs(sub.Attribs), normalizeLists(listIDs), target)
-	}); err != nil {
-		return State{}, err
-	}
-	return c.state(ctx, st.ID, normalizeLists(listIDs))
+	return c.upsert(ctx, email, required, extra, attribs, nil, normalizeStatus(desired), check)
 }
 
 // all — GET /api/subscribers постранично по 500, как SDK subscribers(): order_by=updated_at DESC.

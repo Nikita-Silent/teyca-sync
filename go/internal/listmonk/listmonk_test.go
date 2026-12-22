@@ -135,8 +135,8 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodGet && idErr == nil:
 		if f.subs[id] == nil {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, `{"message":"Subscriber not found"}`)
+			w.WriteHeader(http.StatusBadRequest) // core.GetSubscriber: "{subscriber} (%d: %s%s)" + notFound
+			_, _ = fmt.Fprintf(w, `{"message":"Подписчик (%d: ) не найдено"}`, id)
 			return
 		}
 		write(f.subs[id])
@@ -158,7 +158,10 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.next++
 		s := &sub{ID: f.next, Email: *in.Email, Name: *in.Name, Status: *in.Status, Attribs: in.Attribs}
 		st := "unconfirmed"
-		if in.Pre {
+		switch {
+		case s.Status == "blocklisted":
+			st = "unsubscribed"
+		case in.Pre:
 			st = "confirmed"
 		}
 		for _, l := range f.usable(*in.Lists) {
@@ -313,7 +316,7 @@ func TestForeignAndMissingLists(t *testing.T) {
 	}
 	for _, missing := range []int64{3, 6} {
 		_, err := c.Upsert(context.Background(), "a@ok.test", []int64{1, missing}, map[string]any{"fio": fmt.Sprint("Ann ", missing)}, &id, noCheck)
-		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("lacks target lists [%d]", missing)) {
+		if !errors.Is(err, ErrIncomplete) || !strings.Contains(err.Error(), fmt.Sprintf("lacks target lists [%d]", missing)) {
 			t.Fatalf("list %d: err = %v", missing, err)
 		}
 		if f.subs[id].Name != fmt.Sprint("Ann ", missing) || !strings.Contains(f.subs[id].lists(), "5:unconfirmed") {
@@ -342,7 +345,7 @@ func TestDisappearedAfterWriteFails(t *testing.T) {
 	f, c := newFake(t)
 	id := f.add("a@ok.test", "enabled", "1")
 	f.afterPatch = func(id int64) { delete(f.subs, id) }
-	if _, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &id, noCheck); err == nil || !strings.Contains(err.Error(), "disappeared") {
+	if _, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &id, noCheck); !errors.Is(err, ErrIncomplete) || !strings.Contains(err.Error(), "disappeared") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -394,7 +397,8 @@ func TestUnrecognizedNotFoundIsError(t *testing.T) {
 	for _, resp := range []struct {
 		code int
 		body string
-	}{{400, "<html>Bad Request</html>"}, {404, `{"message":"Not Found"}`}} {
+	}{{400, "<html>Bad Request</html>"}, {400, `{"message":"Bad Request"}`}, {400, `{"message":"Subscriber (8: ) not found"}`},
+		{404, `{"message":"Not Found"}`}} {
 		var posts atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost {
@@ -410,6 +414,41 @@ func TestUnrecognizedNotFoundIsError(t *testing.T) {
 		if err == nil || posts.Load() != 0 {
 			t.Fatalf("%d: err = %v, posts = %d", resp.code, err, posts.Load())
 		}
+	}
+}
+
+// Restore создаёт подписчика сразу с желаемым статусом. Частичный POST (нет обязательного списка) — ошибка;
+// повтор после исправления находит созданную запись по email и оставляет её blocklisted. Дополнительный
+// несуществующий список не мешает.
+func TestRestoreCreatesWithDesiredStatus(t *testing.T) {
+	f, c := newFake(t)
+	f.noList = map[int64]bool{3: true, 9: true}
+	_, err := c.Restore(context.Background(), "a@ok.test", []int64{1, 3}, nil, nil, "blocked", noCheck)
+	if !errors.Is(err, ErrIncomplete) || !strings.Contains(f.calls[0], `"status":"blocklisted"`) {
+		t.Fatalf("err = %v, calls = %v", err, f.calls)
+	}
+	delete(f.noList, 3)
+	st, err := c.Restore(context.Background(), "a@ok.test", []int64{1, 3}, []int64{9}, nil, "blocked", noCheck)
+	if err != nil || !st.Existing || st.Status != "blocklisted" || f.subs[st.ID].lists() != "1:unsubscribed 3:unsubscribed" {
+		t.Fatalf("state = %+v, err = %v, lists = %s", st, err, f.subs[st.ID].lists())
+	}
+	st, err = c.Restore(context.Background(), "b@ok.test", []int64{1}, []int64{9}, nil, "enabled", noCheck)
+	if err != nil || st.Existing || st.Status != "enabled" || f.subs[st.ID].lists() != "1:unconfirmed" {
+		t.Fatalf("state = %+v, err = %v", st, err)
+	}
+}
+
+// 500 с нарушением другого уникального ограничения — не конфликт email.
+func TestNonEmailUniqueViolationNotConflict(t *testing.T) {
+	f, c := newFake(t)
+	id := f.add("a@ok.test", "enabled", "1")
+	f.patchErr = func(int64) (int, string) {
+		return 500, `{"message":"pq: duplicate key value violates unique constraint \"subscribers_uuid_key\""}`
+	}
+	_, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &id, noCheck)
+	var le *Error
+	if !errors.As(err, &le) || le.Conflict || len(f.calls) != 2 {
+		t.Fatalf("err = %v, calls = %v", err, f.calls)
 	}
 }
 

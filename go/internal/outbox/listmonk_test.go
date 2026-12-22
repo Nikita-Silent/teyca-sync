@@ -73,7 +73,7 @@ func (l *lmStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			write(out(id))
 		} else {
 			w.WriteHeader(http.StatusBadRequest) // так Listmonk 6.2 отвечает на несуществующий id
-			_, _ = io.WriteString(w, `{"message":"not found"}`)
+			_, _ = fmt.Fprintf(w, `{"message":"Subscriber (%d: ) not found"}`, id)
 		}
 	case http.MethodPost:
 		l.next++
