@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -32,14 +33,29 @@ type sub struct {
 }
 
 // fake — Listmonk 6.2 в памяти (cmd/subscribers.go v6.2.0): GET по id (нет — 400) и по query email, POST,
-// PATCH (только присланные поля, attribs сливаются по ключам, lists заменяют подписки), PUT
-// /api/subscribers/lists (add перезаписывает статус), DELETE; журнал запросов «METHOD path тело».
+// PATCH (только присланные поля, attribs сливаются по ключам, lists — SQL update-subscriber-with-lists),
+// DELETE; журнал запросов «METHOD path тело».
 type fake struct {
-	mu       sync.Mutex
-	subs     map[int64]*sub
-	next     int64
-	calls    []string
-	patchErr func(id int64) (int, string) // ответ на PATCH вместо записи
+	mu         sync.Mutex
+	subs       map[int64]*sub
+	next       int64
+	calls      []string
+	patchErr   func(id int64) (int, string) // ответ на PATCH вместо записи
+	onPatch    func(s *sub)                 // перед применением PATCH (под блокировкой фейка)
+	afterPatch func(id int64)               // после применения PATCH
+	noList     map[int64]bool               // таких списков в Listmonk нет
+	noManage   map[int64]bool               // на эти списки у API-пользователя нет manage (роль на списки)
+}
+
+// usable — списки, которые Listmonk примет от API-пользователя: существующие и с правом manage.
+func (f *fake) usable(lists []int64) []int64 {
+	var out []int64
+	for _, l := range lists {
+		if !f.noList[l] && !f.noManage[l] {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 func newFake(t *testing.T) (*fake, *Client) {
@@ -145,7 +161,7 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if in.Pre {
 			st = "confirmed"
 		}
-		for _, l := range *in.Lists {
+		for _, l := range f.usable(*in.Lists) {
 			s.setList(l, st)
 		}
 		f.subs[s.ID] = s
@@ -173,21 +189,41 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if in.Status != nil {
 			s.Status = *in.Status
 		}
+		if f.onPatch != nil {
+			f.onPatch(s)
+		}
 		maps.Copy(s.Attribs, in.Attribs)
-		if in.Lists != nil { // overwriteSubs: подписки не из запроса удаляются
-			s.Lists = nil
-			for _, l := range *in.Lists {
-				s.setList(l, "confirmed")
+		if in.Lists != nil { // overwriteSubs, queries/subscribers.sql update-subscriber-with-lists
+			ids := f.usable(*in.Lists)
+			kept := s.Lists[:0]
+			for _, l := range s.Lists { // удаление — только в пределах списков с manage
+				if f.noManage[l.ID] || slices.Contains(ids, l.ID) {
+					kept = append(kept, l)
+				}
+			}
+			s.Lists = kept
+			for _, l := range ids {
+				cur := ""
+				for _, x := range s.Lists {
+					if x.ID == l {
+						cur = x.SubscriptionStatus
+					}
+				}
+				switch {
+				case s.Status == "blocklisted":
+					s.setList(l, "unsubscribed")
+				case cur == "confirmed" || cur == "unsubscribed": // allowResubscribe=false
+				case in.Pre:
+					s.setList(l, "confirmed")
+				default:
+					s.setList(l, "unconfirmed")
+				}
 			}
 		}
 		write(s)
-	case r.Method == http.MethodPut && r.URL.Path == "/api/subscribers/lists" && in.Action == "add":
-		for _, sid := range in.IDs {
-			for _, l := range in.Targets {
-				f.subs[sid].setList(l, *in.Status)
-			}
+		if f.afterPatch != nil {
+			f.afterPatch(id)
 		}
-		write(true)
 	case r.Method == http.MethodDelete:
 		if f.subs[id] == nil {
 			w.WriteHeader(http.StatusNotFound)
@@ -215,8 +251,8 @@ func TestCreate(t *testing.T) {
 	}
 }
 
-// Обновление: PATCH только наших полей (без lists и status), целевые списки — отдельным add; чужие
-// подписки остаются, blocklist не снимается, подписки заблокированного — unsubscribed.
+// Обновление: один PATCH с lists = текущие ∪ целевые, без status; blocklist не снимается, подписки
+// заблокированного — unsubscribed.
 func TestUpdateKeepsStatusAndForeignLists(t *testing.T) {
 	f, c := newFake(t)
 	id := f.add("a@ok.test", "blocklisted", "5")
@@ -224,51 +260,90 @@ func TestUpdateKeepsStatusAndForeignLists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	patch, add := f.calls[1], f.calls[2]
-	if !strings.HasPrefix(patch, fmt.Sprintf("PATCH /api/subscribers/%d ", id)) || strings.Contains(patch, `"lists"`) ||
+	patch := f.calls[1]
+	if !strings.HasPrefix(patch, fmt.Sprintf("PATCH /api/subscribers/%d ", id)) || !strings.Contains(patch, `"lists":[1,5]`) ||
 		strings.Contains(patch, `"status"`) || !strings.Contains(patch, `"preconfirm_subscriptions":true`) || !strings.Contains(patch, `"name":"Ann Lee"`) {
 		t.Fatalf("patch = %s", patch)
 	}
-	if add != fmt.Sprintf(`PUT /api/subscribers/lists {"action":"add","ids":[%d],"status":"unsubscribed","target_list_ids":[1]}`, id) {
-		t.Fatalf("add = %s", add)
+	if len(f.calls) != 3 { // GET, PATCH, GET
+		t.Fatalf("calls = %v", f.calls)
 	}
-	if st.ID != id || st.Status != "blocklisted" || !st.Blocked || fmt.Sprint(st.ListIDs) != "[1 5]" || f.subs[id].lists() != "1:unsubscribed 5:confirmed" {
+	if st.ID != id || st.Status != "blocklisted" || !st.Blocked || fmt.Sprint(st.ListIDs) != "[1 5]" || f.subs[id].lists() != "1:unsubscribed 5:unsubscribed" {
 		t.Fatalf("state = %+v, lists = %s", st, f.subs[id].lists())
 	}
 }
 
-// Целевые списки: новые и неподтверждённые — confirmed, unsubscribed и confirmed не трогаем; чужой
-// неподтверждённый остаётся как был. Всё уже подписано — запроса списков нет.
-func TestUpdateAddsOnlyMissingTargetLists(t *testing.T) {
+// Статусы подписок — как у прежнего PUT с preconfirm: новые и unconfirmed — confirmed, unsubscribed остаётся.
+func TestUpdateListStatuses(t *testing.T) {
 	f, c := newFake(t)
-	id := f.add("a@ok.test", "enabled", "1:unconfirmed", "2:unsubscribed", "4:confirmed", "5:unconfirmed")
+	id := f.add("a@ok.test", "enabled", "1:unconfirmed", "2:unsubscribed", "4:confirmed")
 	if _, err := c.Upsert(context.Background(), "a@ok.test", []int64{1, 2, 3, 4}, nil, &id, noCheck); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.subs[id].lists(); got != "1:confirmed 2:unsubscribed 3:confirmed 4:confirmed 5:unconfirmed" {
+	if got := f.subs[id].lists(); got != "1:confirmed 2:unsubscribed 3:confirmed 4:confirmed" {
 		t.Fatalf("lists = %s, calls = %v", got, f.calls)
 	}
-	f.calls = nil
-	if _, err := c.Upsert(context.Background(), "a@ok.test", []int64{1, 3}, nil, &id, noCheck); err != nil {
+}
+
+// Человек отписался между нашим GET и PATCH: подписка не восстанавливается.
+func TestUnsubscribeBetweenGetAndWriteKept(t *testing.T) {
+	f, c := newFake(t)
+	id := f.add("a@ok.test", "enabled", "1:unconfirmed")
+	f.onPatch = func(s *sub) { s.setList(1, "unsubscribed") }
+	if _, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &id, noCheck); err != nil {
 		t.Fatal(err)
 	}
-	for _, call := range f.calls {
-		if strings.HasPrefix(call, "PUT ") {
-			t.Fatalf("lists PUT without changes: %v", f.calls)
+	if got := f.subs[id].lists(); got != "1:unsubscribed" {
+		t.Fatalf("lists = %s", got)
+	}
+}
+
+// Чужой список без права manage остаётся как был; целевой список без manage или несуществующий не ломает
+// запись (нет 500), но итог без него — ошибка до маппинга и бонуса.
+func TestForeignAndMissingLists(t *testing.T) {
+	f, c := newFake(t)
+	f.noManage = map[int64]bool{5: true, 6: true}
+	f.noList = map[int64]bool{3: true}
+	id := f.add("a@ok.test", "enabled", "1", "5:unconfirmed")
+	if _, err := c.Upsert(context.Background(), "a@ok.test", []int64{1, 2}, map[string]any{"fio": "Ann"}, &id, noCheck); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.subs[id].lists(); got != "1:confirmed 2:confirmed 5:unconfirmed" {
+		t.Fatalf("lists = %s", got)
+	}
+	for _, missing := range []int64{3, 6} {
+		_, err := c.Upsert(context.Background(), "a@ok.test", []int64{1, missing}, map[string]any{"fio": fmt.Sprint("Ann ", missing)}, &id, noCheck)
+		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("lacks target lists [%d]", missing)) {
+			t.Fatalf("list %d: err = %v", missing, err)
+		}
+		if f.subs[id].Name != fmt.Sprint("Ann ", missing) || !strings.Contains(f.subs[id].lists(), "5:unconfirmed") {
+			t.Fatalf("list %d: sub = %+v", missing, f.subs[id])
 		}
 	}
 }
 
-// attribs: PATCH шлёт только наши ключи, Listmonk сливает их с текущими — ручные ключи остаются.
+// attribs: наши ключи перезаписываются, управляемые, пропавшие у Teyca, — null, ручные остаются;
+// управляемый ключ, которого нет нигде, не шлётся.
 func TestUpdateMergesAttribs(t *testing.T) {
 	f, c := newFake(t)
 	id := f.add("a@ok.test", "enabled", "1")
-	f.subs[id].Attribs = map[string]any{"manual": "x", "a": 1.0}
-	if _, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, map[string]any{"a": 2, "b": "y"}, &id, noCheck); err != nil {
+	f.subs[id].Attribs = map[string]any{"manual": "x", "a": 1.0, "city": "Msk", "phone": "1", "gender": nil}
+	if _, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, map[string]any{"a": 2, "b": "y", "phone": "2"}, &id, noCheck); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(f.calls[1], `"attribs":{"a":2,"b":"y"}`) || fmt.Sprint(f.subs[id].Attribs) != "map[a:2 b:y manual:x]" {
+	if !strings.Contains(f.calls[1], `"attribs":{"a":2,"b":"y","city":null,"phone":"2"}`) ||
+		fmt.Sprint(f.subs[id].Attribs) != "map[a:2 b:y city:<nil> gender:<nil> manual:x phone:2]" {
 		t.Fatalf("patch = %s, attribs = %v", f.calls[1], f.subs[id].Attribs)
+	}
+}
+
+// Подписчик пропал сразу после записи — ошибка для повтора, а не синтетический успех.
+func TestDisappearedAfterWriteFails(t *testing.T) {
+	f, c := newFake(t)
+	id := f.add("a@ok.test", "enabled", "1")
+	f.afterPatch = func(id int64) { delete(f.subs, id) }
+	if _, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &id, noCheck); err == nil || !strings.Contains(err.Error(), "disappeared") {
+		t.Fatalf("err = %v", err)
 	}
 }
 
@@ -305,6 +380,48 @@ func TestMissingSubscriberRecreated(t *testing.T) {
 	st, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &gone, noCheck)
 	if err != nil || st.ID == gone || st.ID == 0 || !strings.HasPrefix(f.calls[0], "GET /api/subscribers/7 ") || !strings.HasPrefix(f.calls[1], "POST ") {
 		t.Fatalf("state = %+v, err = %v, calls = %v", st, err, f.calls)
+	}
+	// Неположительный id не запрашивается — сразу создание (адрес уже занят — привязка найденного).
+	f.calls = nil
+	zero := int64(0)
+	if st, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &zero, noCheck); err != nil || !st.Existing || !strings.HasPrefix(f.calls[0], "POST ") {
+		t.Fatalf("state = %+v, err = %v, calls = %v", st, err, f.calls)
+	}
+}
+
+// 400 не от Listmonk (прокси) и 404 — ошибка, а не «подписчика удалили».
+func TestUnrecognizedNotFoundIsError(t *testing.T) {
+	for _, resp := range []struct {
+		code int
+		body string
+	}{{400, "<html>Bad Request</html>"}, {404, `{"message":"Not Found"}`}} {
+		var posts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				posts.Add(1)
+			}
+			w.WriteHeader(resp.code)
+			_, _ = io.WriteString(w, resp.body)
+		}))
+		c := &Client{BaseURL: srv.URL, User: "api", Password: "pw", HTTP: &http.Client{Timeout: 5 * time.Second}}
+		id := int64(7)
+		_, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &id, noCheck)
+		srv.Close()
+		if err == nil || posts.Load() != 0 {
+			t.Fatalf("%d: err = %v, posts = %d", resp.code, err, posts.Load())
+		}
+	}
+}
+
+// 409 на PATCH (не от Listmonk: прокси) — не конфликт email, поиска по email нет.
+func TestPatch409NotEmailConflict(t *testing.T) {
+	f, c := newFake(t)
+	id := f.add("a@ok.test", "enabled", "1")
+	f.patchErr = func(int64) (int, string) { return 409, `{"message":"conflict"}` }
+	_, err := c.Upsert(context.Background(), "a@ok.test", []int64{1}, nil, &id, noCheck)
+	var le *Error
+	if !errors.As(err, &le) || le.Conflict || len(f.calls) != 2 {
+		t.Fatalf("err = %v, calls = %v", err, f.calls)
 	}
 }
 
@@ -384,7 +501,7 @@ func TestConflictFallbackChecksBeforePut(t *testing.T) {
 	}
 }
 
-// Проверка держится до конца записи: release — после POST и после PATCH с добавлением списков, не до них.
+// Проверка держится до конца записи: release — после POST и после PATCH, не до них.
 func TestCheckHeldUntilRequestDone(t *testing.T) {
 	f, c := newFake(t)
 	stale := f.add("a@ok.test", "enabled", "1")
@@ -402,7 +519,7 @@ func TestCheckHeldUntilRequestDone(t *testing.T) {
 	if _, err := c.Upsert(context.Background(), "b@ok.test", []int64{1}, nil, nil, check); err != nil {
 		t.Fatal(err)
 	}
-	want := fmt.Sprintf("[check %d release %d after 2 requests check 0 release 0 after 1 requests]", stale, stale)
+	want := fmt.Sprintf("[check %d release %d after 1 requests check 0 release 0 after 1 requests]", stale, stale)
 	if got := fmt.Sprint(log); got != want {
 		t.Fatalf("log = %s, want %s", got, want)
 	}

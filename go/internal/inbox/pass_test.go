@@ -3,7 +3,10 @@ package inbox
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
+
+	"github.com/Nikita-Silent/teyca-sync/go/internal/listmonk"
 )
 
 func parse(t *testing.T, passJSON string) (Pass, error) {
@@ -112,5 +115,17 @@ func TestAttributesKeepUnknownAndDropNull(t *testing.T) {
 	want := `{"extra":12345678901234567890,"phone":"79001234567","tags":[1],"user_id":7}`
 	if string(got) != want {
 		t.Fatalf("attributes = %s, want %s", got, want)
+	}
+}
+
+// Каждый разбираемый ключ pass, который уходит в attribs Listmonk, — в listmonk.ManagedAttribs: иначе
+// обнулённое в Teyca значение не очистится в Listmonk.
+func TestManagedAttribsCoverPassFields(t *testing.T) {
+	for _, group := range [][]string{strFields, floatFields, floatStrFields, intStrFields, {"tags", "user_id"}} {
+		for _, k := range group {
+			if !slices.Contains(listmonk.ManagedAttribs, k) {
+				t.Errorf("%s not in listmonk.ManagedAttribs", k)
+			}
+		}
 	}
 }

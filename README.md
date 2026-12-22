@@ -18,12 +18,17 @@ Webhook-to-Postgres sync service for Teyca CRM loyalty. Replaces n8n Current-Loy
 
 ### Listmonk
 
-Нужен Listmonk **6.2** (PATCH `/api/subscribers/:id` появился в 6.1; 7.x не проверялся). `LISTMONK_USER` — имя API-пользователя (Users → New → API), `LISTMONK_PASSWORD` — его токен (показывается один раз при создании). Права:
+Нужен Listmonk **6.2** (PATCH `/api/subscribers/:id` появился в 6.1; 7.x не проверялся). `LISTMONK_USER` — имя API-пользователя (Users → New → API), `LISTMONK_PASSWORD` — его токен (показывается один раз при создании). Права (сверено с `cmd/handlers.go`, `cmd/subscribers.go`, `internal/auth/models.go` v6.2.0):
 
-- роль пользователя: `subscribers:get`, `subscribers:manage`, `subscribers:sql_query` (поиск по email и по id через `query`);
-- роль списков: `manage` (и `get`) на каждый список из `LISTMONK_LIST_IDS`.
+- `subscribers:get_all` — поиск по email и пакетная проверка id (`query`) по всем подписчикам; с одним `subscribers:get` выборка ограничена списками роли;
+- `lists:get_all` — GET и PATCH подписчика, у которого нет ни одного списка роли (иначе 403);
+- `subscribers:manage` — POST и PATCH;
+- `subscribers:sql_query` — поиск по email и пакетный по id (`query`); прямой GET по id его не требует;
+- роль списков: `manage` на каждый список из `LISTMONK_LIST_IDS` (или `lists:manage_all`).
 
-Обновление подписчика — PATCH только наших полей (email, имя, attribs), status не передаётся (blocklist не снимается); списки добавляются отдельным `PUT /api/subscribers/lists` (`add`), чужие подписки не удаляются. Attribs сливаются по ключам верхнего уровня: ручные ключи в Listmonk сохраняются, а ключ, который Teyca перестала присылать, остаётся со старым значением. С ролью на отдельные списки подписчик, у которого не осталось ни одного списка из `LISTMONK_LIST_IDS`, сервису не виден (Listmonk отвечает 403) — задача outbox уходит в повторы; `lists:get_all` это снимает.
+С ограниченной ролью (без `subscribers:get_all`/`lists:get_all`) сервис не видит подписчиков вне своих списков: конфликт email с таким подписчиком (409 на создании, а поиск по email пуст), подписчик, у которого не осталось наших списков (403), и сверка, считающая его пропавшим, — задачи outbox уходят в повторы с ошибкой. Целевой список без `manage` или несуществующий id в `LISTMONK_LIST_IDS` Listmonk молча отбрасывает; сервис проверяет итог и возвращает ошибку до маппинга и бонуса — задача повторяется, пока не исправлены права или список.
+
+Обновление подписчика — один PATCH: email, имя, attribs и `lists` = текущие списки подписчика ∪ целевые, `status` не передаётся (blocklist не снимается). Listmonk применяет тот же SQL, что у полного PUT: `unsubscribed` не восстанавливается, новые и неподтверждённые подписки — `confirmed`, у заблокированного — `unsubscribed`; списки без права `manage` не трогаются. Attribs сливаются по ключам: ручные ключи сохраняются, ключи, которыми владеет сервис (`listmonk.ManagedAttribs`), пропавшие или обнулённые в Teyca, перезаписываются `null`.
 
 ### Сеть и reverse proxy
 

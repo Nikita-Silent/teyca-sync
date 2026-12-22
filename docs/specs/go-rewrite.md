@@ -93,13 +93,14 @@
 
 **Upsert подписчика Listmonk** (`app/clients/listmonk.py:592-796`, SDK `update_subscriber`):
 - **Создание** — `POST` с `preconfirm_subscriptions=false`.
-- **Обновление** (Listmonk 6.2, `cmd/subscribers.go` v6.2.0) — `GET /api/subscribers/:id`, затем `PATCH` и `PUT /api/subscribers/lists`:
-  - `PATCH` шлёт только `email` (если есть), `name`, `attribs` и `preconfirm_subscriptions=true`; `status` не шлёт — остаётся текущий (подписчика из blocklist не разблокируем). `lists` не шлёт: с ними PATCH удаляет подписки, которых нет в запросе;
-  - `attribs` Listmonk сливает с текущими по ключам верхнего уровня: ручные ключи сохраняются (раньше `PUT` их стирал), ключ, который мы перестали присылать, остаётся со старым значением;
-  - целевые списки — `PUT /api/subscribers/lists` (`action=add`) только там, где статус должен измениться: новые и `unconfirmed` → `confirmed`, `unsubscribed` не трогаем; у заблокированного подписчика — `unsubscribed`. Чужие списки не трогаются (прежний `PUT` подтверждал и их);
+- **Обновление** (Listmonk 6.2, `cmd/subscribers.go` v6.2.0) — `GET /api/subscribers/:id`, затем один `PATCH`:
+  - `lists` = текущие ∪ целевые, `preconfirm_subscriptions=true`: PATCH с `lists` идёт тем же SQL `update-subscriber-with-lists`, что прежний `PUT` — `unsubscribed` не восстанавливается (и если человек отписался после нашего GET), несуществующие списки отбрасываются, у `blocklisted` подписки — `unsubscribed`, удаление подписок — только в пределах списков с правом `manage`. Окно, как у прежнего `PUT`: список, добавленный подписчику между GET и PATCH, удалится;
+  - `status` не шлём — остаётся текущий (подписчика из blocklist не разблокируем);
+  - `attribs` Listmonk сливает по ключам: шлём наши и `null` для ключей `listmonk.ManagedAttribs`, которые есть в Listmonk, но пропали или обнулены у Teyca; ручные ключи не трогаем;
+  - после записи — GET: подписчик пропал или нет какого-то из целевых списков (нет такого списка или права `manage`) — ошибка до маппинга и бонуса;
   - `name` = `fio`, иначе `last first pat`, иначе email (`listmonk.py:1250`).
-- Ответ 409 на создание или 409/500 с текстом конфликта email на `PATCH` по сохранённому id → найти подписчика по email и обновить его так же (`listmonk.py:668-690`).
-- Сохранённый `subscriber_id` не найден (`GET /api/subscribers/:id` → 400 в 6.2, 404 тоже) → создать заново, как в проде; в первой версии так и остаётся (Н4 — раздел 9). Поиск по email — `query`, точного поиска по email в API нет.
+- Ответ 409 (или 500 с текстом конфликта email) на `POST`, 500 с текстом конфликта email на `PATCH` по сохранённому id → найти подписчика по email и обновить его так же (`listmonk.py:668-690`); 409 на PATCH (прокси) — обычная ошибка.
+- Сохранённый `subscriber_id` не найден (`GET /api/subscribers/:id` → 400 с JSON `message` в 6.2; id < 1 не запрашивается; 404 и 400 не от Listmonk — ошибка) → создать заново, как в проде; в первой версии так и остаётся (Н4 — раздел 9). Поиск по email — `query`, точного поиска по email в API нет.
 - После записи состояние подписчика перечитывается. При разборе статуса подписки в списке `subscription_status` важнее статуса самого списка (`listmonk.py:1078-1114`).
 - Авторизация: basic auth с `LISTMONK_USER`/`LISTMONK_PASSWORD`, как у SDK (`listmonk.py:336-369`).
 

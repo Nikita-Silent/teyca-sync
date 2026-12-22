@@ -44,7 +44,7 @@ type lmSub struct {
 }
 
 // fakeLM — Listmonk 6.2 в памяти: выдача по 500 с total, list_id, query по IN (...) и email; GET по id
-// (нет — 400), POST, PATCH (attribs сливаются по ключам), PUT /api/subscribers/lists (add).
+// (нет — 400), POST, PATCH (attribs сливаются по ключам, lists — как SQL update-subscriber-with-lists).
 type fakeLM struct {
 	mu      gosync.Mutex
 	subs    map[int64]*lmSub
@@ -104,6 +104,7 @@ func (f *fakeLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				write(s)
 			} else {
 				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"message":"not found"}`)
 			}
 			return
 		}
@@ -175,29 +176,25 @@ func (f *fakeLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.Attribs = map[string]any{}
 		}
 		maps.Copy(s.Attribs, in.Attribs)
-		s.UpdatedAt = time.Now().UTC()
-		write(s)
-	case http.MethodPut: // /api/subscribers/lists, action add
-		var req struct {
-			IDs     []int64 `json:"ids"`
-			Targets []int64 `json:"target_list_ids"`
-			Status  string  `json:"status"`
-		}
-		_ = json.Unmarshal(body, &req)
-		for _, id := range req.IDs {
-			s := f.subs[id]
-		next:
-			for _, l := range req.Targets {
-				for i := range s.Lists {
-					if s.Lists[i].ID == l {
-						s.Lists[i].SubscriptionStatus = req.Status
-						continue next
-					}
+		if in.Lists != nil { // update-subscriber-with-lists: preconfirm, unsubscribed и confirmed не меняются
+			old := map[int64]string{}
+			for _, l := range s.Lists {
+				old[l.ID] = l.SubscriptionStatus
+			}
+			s.Lists = nil
+			for _, l := range in.Lists {
+				st := old[l]
+				switch {
+				case s.Status == "blocklisted":
+					st = "unsubscribed"
+				case st != "confirmed" && st != "unsubscribed":
+					st = "confirmed"
 				}
-				s.Lists = append(s.Lists, lmList{ID: l, SubscriptionStatus: req.Status, Status: "active"})
+				s.Lists = append(s.Lists, lmList{ID: l, SubscriptionStatus: st, Status: "active"})
 			}
 		}
-		write(true)
+		s.UpdatedAt = time.Now().UTC()
+		write(s)
 	}
 }
 
